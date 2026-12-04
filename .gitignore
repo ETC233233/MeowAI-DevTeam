@@ -1,0 +1,16 @@
+.venv/
+.meowteam/
+__pycache__/
+*.py[cod]
+*.sqlite3*
+*.local.json
+.env
+.env.*
+
+.meowteam-*/
+claude-acceptance/
+neon-acceptance/
+*.token
+*.log
+*.jsonl
+*.jsonl.zstd

@@ -1,0 +1,5 @@
+{
+  "mode": "mock",
+  "agent_timeout_seconds": 20,
+  "bridge_lease_seconds": 90
+}

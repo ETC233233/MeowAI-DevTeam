@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "platform": {
+      "command": "${MEOWAI_PYTHON}",
+      "args": ["-B", "${MEOWAI_ENTRY}", "--role", "${MEOWAI_MEMBER_ROLE}", "--port", "8766"],
+      "env": {
+        "MEOWTEAM_MCP_TOKEN": "${MEOWAI_MEMBER_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "MEOWAI_PYTHON",
+          "title": "Python executable",
+          "description": "Absolute path to the Python executable with requirements-mcp.txt installed."
+        },
+        {
+          "name": "MEOWAI_ENTRY",
+          "title": "MeowAI MCP entry point",
+          "description": "Absolute path to Mcp-MeowAI.py."
+        },
+        {
+          "name": "MEOWAI_MEMBER_ROLE",
+          "title": "MeowAI member role",
+          "description": "Use gemini-neon, gemini-hydrogen, or claude for the selected model session."
+        },
+        {
+          "name": "MEOWAI_MEMBER_TOKEN",
+          "title": "MeowAI role token",
+          "description": "Supply only the matching MeowAI platform token, never a Google credential."
+        }
+      ]
+    }
+  }
+}
