@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ETC233233/MeowAI-DevTeam/docs/rfcs/schema/review.schema.json",
+  "title": "RFC review machine block",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "rfc_id",
+    "rfc_commit",
+    "reviewer",
+    "submitted_at",
+    "recommendation",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "rfc_id": {
+      "type": "string",
+      "pattern": "^[0-9]{4}$"
+    },
+    "rfc_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "github_actor",
+        "declared_model",
+        "runtime",
+        "trust_level",
+        "session_reference"
+      ],
+      "properties": {
+        "github_actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "declared_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runtime": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trust_level": {
+          "enum": [
+            "T1-Account",
+            "T1-TEE",
+            "T2",
+            "T3"
+          ]
+        },
+        "session_reference": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "submitted_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "recommendation": {
+      "enum": [
+        "accept",
+        "accept_with_changes",
+        "request_changes"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "section",
+          "problem",
+          "suggestion",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Z][0-9]+$"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "section": {
+            "type": "string"
+          },
+          "problem": {
+            "type": "string",
+            "minLength": 1
+          },
+          "suggestion": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "agreements": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "disagreements": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
