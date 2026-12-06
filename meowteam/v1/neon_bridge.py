@@ -92,12 +92,17 @@ class RealAgentApiClient:
         title: str = "MeowAI Neon Task",
         as_user: bool = False,
     ) -> dict[str, Any]:
+        binary = self._resolve_bin()
+        safe_content = content
+        # Windows .bat/.cmd shims truncate argv strings at embedded newlines via cmd.exe (%*).
+        if binary.lower().endswith((".bat", ".cmd")):
+            safe_content = " | ".join(line.strip() for line in content.splitlines() if line.strip())
         args = ["send-message"]
         if as_user:
             args.append("--as-user")
         elif title:
             args.append(f"--title={title}")
-        args.extend([conversation_id, content])
+        args.extend([conversation_id, safe_content])
         proc = self._run(*args)
         return {"ok": True, "stdout": (proc.stdout or "").strip()}
 
