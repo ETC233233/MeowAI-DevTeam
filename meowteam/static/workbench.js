@@ -1469,7 +1469,7 @@ function renderCockpitHeader() {
   const bindBtn = byId("cockpit-bind-session-toggle");
   const newBtn = byId("cockpit-new-session-btn");
   const isAgy = m.client_app === "antigravity";
-  const supportsLocalSelect = isAgy || m.client_app === "chatgpt";
+  const supportsLocalSelect = isAgy || m.client_app === "chatgpt" || m.client_app === "deepseek_harness";
   const isPaused = Boolean(m.read_only || m.profile_status === "PAUSED");
   if (convSel) {
     const modelSessions = cockpitSelectedSessions.filter(s => s.model_id === m.model_id);

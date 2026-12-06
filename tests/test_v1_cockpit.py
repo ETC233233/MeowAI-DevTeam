@@ -20,7 +20,24 @@ from starlette.testclient import TestClient
 from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
-from meowteam.v1.cockpit import AntigravityTranscriptReader, CodexTranscriptReader
+from meowteam.v1.cockpit import (
+    AntigravityTranscriptReader,
+    CodexTranscriptReader,
+    DeepSeekZstdTranscriptReader,
+    _SQLiteReaderCursorStore,
+)
+
+
+def _compress_zstd_frame(*events: dict) -> bytes:
+    payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+    try:
+        import compression.zstd as _czstd
+
+        return _czstd.compress(payload)
+    except ImportError:
+        import zstandard as _zstandard
+
+        return _zstandard.ZstdCompressor().compress(payload)
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = "p2-cockpit-owner-secret-" + "a" * 24
@@ -51,6 +68,8 @@ class CockpitClosureTests(unittest.TestCase):
         self.brain.mkdir()
         self.codex_dir = self.root / "codex-sessions"
         (self.codex_dir / "2026" / "12" / "06").mkdir(parents=True)
+        self.deepseek_dir = self.root / "dsh-sessions"
+        (self.deepseek_dir / "ws-alpha").mkdir(parents=True)
         self._seed_codex_rollout(
             "codex-thread-0001",
             model="gpt-6.2-sol",
@@ -115,6 +134,7 @@ class CockpitClosureTests(unittest.TestCase):
             owner_token=OWNER_TOKEN,
             cockpit_brain_dir=self.brain,
             cockpit_codex_dir=self.codex_dir,
+            cockpit_deepseek_dir=self.deepseek_dir,
             cockpit_agy_driver=self.agy_driver,
         )
         self.hub = TestClient(self.hub_app, base_url=ORIGIN)
@@ -638,11 +658,16 @@ class CockpitClosureTests(unittest.TestCase):
         finally:
             conn.close()
 
-        # Upgrading existing v2 DB through V1ControlEngine applies v3 cleanly and keeps all rows intact
+        # Upgrading existing v2 DB through V1ControlEngine applies v3 & v4 cleanly and keeps all rows intact
         eng = V1ControlEngine(db_path)
         self.addCleanup(eng.close)
         self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
-        self.assertEqual(CURRENT_SCHEMA_VERSION, 3)
+        self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
+
+        cur_table = eng._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='cockpit_reader_cursors'"
+        ).fetchone()
+        self.assertIsNotNone(cur_table)
 
         msg_row = eng._conn.execute(
             "SELECT message_id, content, progress_summary FROM cockpit_messages WHERE message_id='msg-v2-old-1'"
@@ -729,6 +754,238 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertEqual(body_on["messages"][1]["summary_source"], "Codex 公开摘要")
         self.assertNotIn("ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK", m_on.text)
         self.assertNotIn("encrypted_content", m_on.text)
+
+    def test_deepseek_zstd_partial_frame_append_and_zero_raw_reasoning(self) -> None:
+        sess = self._login("p2-dsh-partial-0001")
+
+        # Seed an unselected DeepSeek session -> MUST NEVER be auto-scanned or mirrored
+        unselected_path = self.deepseek_dir / "ws-alpha" / "session-dsh-9999" / "session.v4.jsonl.zstd"
+        unselected_path.parent.mkdir(parents=True, exist_ok=True)
+        unselected_path.write_bytes(
+            _compress_zstd_frame(
+                {
+                    "type": "user/message",
+                    "seq": 1,
+                    "time": 1796580000000,
+                    "data": {"id": "u-unselected", "content": [{"type": "text", "text": "PRIVATE_UNSELECTED_DSH_CONTENT"}]},
+                }
+            )
+        )
+
+        ov0 = self.hub.get("/api/v1/cockpit/overview", headers=sess)
+        self.assertEqual(ov0.status_code, 200)
+        self.assertNotIn("PRIVATE_UNSELECTED_DSH_CONTENT", ov0.text)
+
+        dreader = DeepSeekZstdTranscriptReader(self.deepseek_dir)
+        self.assertEqual(dreader.read_visible_messages("../outside"), [])
+        unsel_msgs = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=deepseek-v4.1-flash-1017&conversation_id=session-dsh-9999",
+            headers=sess,
+        )
+        self.assertEqual(unsel_msgs.status_code, 200)
+        self.assertEqual(unsel_msgs.json()["messages"], [])
+        self.assertNotIn("PRIVATE_UNSELECTED_DSH_CONTENT", unsel_msgs.text)
+
+        # Prepare target selected session with Frame 1 complete + Frame 2 half-written
+        target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-0001" / "session.v4.jsonl.zstd"
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        frame1 = _compress_zstd_frame(
+            {"type": "model/selection", "seq": 1, "time": 1796581000000, "data": {"provider": "deepseek", "model": "deepseek-flash"}},
+            {"type": "session/title", "seq": 2, "time": 1796581000100, "data": {"title": "DeepSeek 只读适配验收"}},
+            {"type": "turn/start", "seq": 3, "time": 1796581000200, "data": {"turn": 1}},
+            {
+                "type": "user/message",
+                "seq": 4,
+                "time": 1796581000300,
+                "data": {
+                    "id": "u-msg-1",
+                    "content": [{"type": "text", "text": "请检查半帧追加，并忽略 Bearer secret-dsh-77777777"}],
+                },
+            },
+        )
+        frame2 = _compress_zstd_frame(
+            {
+                "type": "assistant/message",
+                "seq": 5,
+                "time": 1796581002000,
+                "data": {
+                    "turn": 1,
+                    "step": 1,
+                    "usage": {"inputTokens": 3100, "outputTokens": 220},
+                    "stream": [{"type": "reasoning-delta", "text": "DSH_STREAM_THOUGHT_MUST_NEVER_LEAK"}],
+                    "message": {
+                        "id": "a-msg-1",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "reasoning", "text": "DSH_RAW_REASONING_MUST_NEVER_LEAK"},
+                            {"type": "tool-call", "id": "call-dsh-1", "name": "read_file", "arguments": "{}"},
+                            {"type": "text", "text": "半帧补齐后已正常解析可见回复。"},
+                        ],
+                    },
+                },
+            },
+            # Standalone tool/call with SAME callId must be deduplicated against assistant/message tool-call
+            {"type": "tool/call", "seq": 6, "time": 1796581002100, "data": {"turn": 1, "step": 1, "callId": "call-dsh-1", "name": "read_file"}},
+            {"type": "tool/result", "seq": 7, "time": 1796581002500, "data": {"turn": 1, "step": 1, "message": {"toolCallId": "call-dsh-1", "isError": False}}},
+            {"type": "turn/end", "seq": 8, "time": 1796581003000, "data": {"turn": 1}},
+        )
+
+        # Write Frame 1 + partial Frame 2 (cut in the middle)
+        cut = len(frame2) // 2
+        target_path.write_bytes(frame1 + frame2[:cut])
+
+        sel = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "deepseek-v4.1-flash-1017", "conversation_id": "dsh-0001"},
+            headers=sess,
+        )
+        self.assertEqual(sel.status_code, 201, sel.text)
+
+        cockpit_svc = self.hub_app.state.cockpit
+        sig_partial = cockpit_svc.state_signature()
+
+        m_partial = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=deepseek-v4.1-flash-1017&conversation_id=dsh-0001",
+            headers=sess,
+        )
+        self.assertEqual(m_partial.status_code, 200)
+        body_partial = m_partial.json()
+        self.assertEqual(body_partial["event_source"], "DeepSeek 本地会话日志（只读）")
+        self.assertTrue(body_partial["last_updated"])
+        self.assertEqual(len(body_partial["messages"]), 1)
+        self.assertEqual(body_partial["messages"][0]["role"], "user")
+        self.assertNotIn("secret-dsh-77777777", m_partial.text)
+        self.assertIn("[REDACTED]", m_partial.text)
+
+        summ_partial = cockpit_svc.deepseek_reader.summarize_conversation("dsh-0001")
+        self.assertIsNotNone(summ_partial)
+        self.assertEqual(summ_partial["byte_offset"], len(frame1))
+        self.assertEqual(summ_partial["partial_tail_bytes"], cut)
+
+        # Append remaining bytes of Frame 2 -> complete frame parsed, SSE signature changes, zero raw reasoning!
+        with target_path.open("ab") as fh:
+            fh.write(frame2[cut:])
+
+        sig_complete = cockpit_svc.state_signature()
+        self.assertNotEqual(sig_partial, sig_complete)
+
+        m_full = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=deepseek-v4.1-flash-1017&conversation_id=dsh-0001",
+            headers=sess,
+        )
+        self.assertEqual(m_full.status_code, 200)
+        body_full = m_full.json()
+        self.assertEqual(len(body_full["messages"]), 2)
+        asst = body_full["messages"][1]
+        self.assertEqual(asst["role"], "assistant")
+        self.assertIn("半帧补齐后已正常解析可见回复", asst["content"])
+        # Tool call deduplicated (1 entry, not 2) and updated with tool/result status "ok"
+        self.assertEqual(len(asst["tool_calls"]), 1)
+        self.assertEqual(asst["tool_calls"][0]["name"], "read_file")
+        self.assertEqual(asst["tool_calls"][0]["summary"], "ok")
+        # STRICT ZERO-RAW-REASONING BOUNDARY (API + persisted SQLite cursor!)
+        self.assertNotIn("DSH_RAW_REASONING_MUST_NEVER_LEAK", m_full.text)
+        self.assertNotIn("DSH_STREAM_THOUGHT_MUST_NEVER_LEAK", m_full.text)
+        cursor_rows = self.hub_app.state.v1_engine._conn.execute("SELECT state_json FROM cockpit_reader_cursors").fetchall()
+        self.assertTrue(len(cursor_rows) >= 1)
+        all_cursor_json = "\n".join(str(r["state_json"]) for r in cursor_rows)
+        self.assertNotIn("DSH_RAW_REASONING_MUST_NEVER_LEAK", all_cursor_json)
+        self.assertNotIn("DSH_STREAM_THOUGHT_MUST_NEVER_LEAK", all_cursor_json)
+
+        ov = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
+        ds = next(m for m in ov["models"] if m["model_id"] == "deepseek-v4.1-flash-1017")
+        self.assertEqual(ds["observed_model"], "deepseek-flash")
+        self.assertEqual(ds["input_tokens"], 3100)
+        self.assertEqual(ds["output_tokens"], 220)
+        self.assertEqual(ds["channel_label"], "DeepSeek 选定日志镜像")
+
+    def test_deepseek_zstd_reconnect_resume_truncation_rotation_and_dedup(self) -> None:
+        target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-resume" / "session.v4.jsonl.zstd"
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        store = _SQLiteReaderCursorStore(self.hub_app.state.v1_engine)
+
+        f1 = _compress_zstd_frame(
+            {"type": "model/selection", "seq": 1, "time": 1796582000000, "data": {"model": "deepseek-flash"}},
+            {"type": "user/message", "seq": 2, "time": 1796582000100, "data": {"id": "u-1", "content": [{"type": "text", "text": "第一轮消息"}]}},
+        )
+        f2 = _compress_zstd_frame(
+            {
+                "type": "assistant/message",
+                "seq": 3,
+                "time": 1796582000500,
+                "data": {"message": {"id": "a-1", "content": [{"type": "text", "text": "第一轮回复"}]}},
+            }
+        )
+        target_path.write_bytes(f1 + f2)
+
+        # 1. Reader 1 reads f1 + f2 and persists confirmed cursor
+        r1 = DeepSeekZstdTranscriptReader(self.deepseek_dir, cursor_store=store)
+        s1 = r1.sync_session("dsh-resume")
+        self.assertIsNotNone(s1)
+        self.assertEqual(s1["byte_offset"], len(f1) + len(f2))
+        self.assertEqual(len(r1.read_visible_messages("dsh-resume")), 2)
+
+        # Repeated refresh produces exact same 2 messages (no duplicates)
+        self.assertEqual(len(r1.read_visible_messages("dsh-resume")), 2)
+
+        # 2. Simulate disconnect & reconnect with a brand-new reader instance; append f3 + duplicate replay of f2!
+        f3 = _compress_zstd_frame(
+            {"type": "user/message", "seq": 4, "time": 1796582002000, "data": {"id": "u-2", "content": [{"type": "text", "text": "重连后新消息"}]}}
+        )
+        with target_path.open("ab") as fh:
+            fh.write(f2)  # duplicate replayed frame!
+            fh.write(f3)
+
+        r2 = DeepSeekZstdTranscriptReader(self.deepseek_dir, cursor_store=store)
+        s2 = r2.sync_session("dsh-resume")
+        self.assertIsNotNone(s2)
+        self.assertEqual(s2["reset_reason"], "")
+        self.assertEqual(s2["resets_count"], 0)
+        self.assertEqual(s2["byte_offset"], len(f1) + len(f2) + len(f2) + len(f3))
+        self.assertGreaterEqual(s2["duplicates_skipped"], 1)
+        msgs_after_reconnect = r2.read_visible_messages("dsh-resume")
+        self.assertEqual([m["content"] for m in msgs_after_reconnect], ["第一轮消息", "第一轮回复", "重连后新消息"])
+
+        # 3. Log truncation (file shrinks below confirmed byte_offset) -> detected & cleanly reset
+        f_trunc = _compress_zstd_frame(
+            {"type": "user/message", "seq": 1, "time": 1796582010000, "data": {"id": "u-trunc", "content": [{"type": "text", "text": "截断后的新会话"}]}}
+        )
+        self.assertLess(len(f_trunc), s2["byte_offset"])
+        target_path.write_bytes(f_trunc)
+
+        s3 = r2.sync_session("dsh-resume")
+        self.assertIsNotNone(s3)
+        self.assertEqual(s3["reset_reason"], "truncated")
+        self.assertEqual(s3["resets_count"], 1)
+        self.assertEqual([m["content"] for m in r2.read_visible_messages("dsh-resume")], ["截断后的新会话"])
+
+        # 4. Log rotation/replacement (DIFFERENT header AND larger size than previous byte_offset!) -> detected via prefix hash/inode
+        f_rot = _compress_zstd_frame(
+            {"type": "model/selection", "seq": 1, "time": 1796582020000, "data": {"model": "deepseek-v4.1-flash"}},
+            {"type": "user/message", "seq": 2, "time": 1796582020100, "data": {"id": "u-rot-1", "content": [{"type": "text", "text": "轮换后的新日志文件，体积更大以确保通过前缀哈希识别轮换而非仅靠长度"}]}},
+            {
+                "type": "assistant/message",
+                "seq": 3,
+                "time": 1796582020500,
+                "data": {"message": {"id": "a-rot-1", "content": [{"type": "text", "text": "轮换识别成功，旧内容已清空，仅展示新日志事件。"}]}},
+            },
+        )
+        self.assertGreater(len(f_rot), s3["byte_offset"])
+        tmp_rot = target_path.with_suffix(".zstd.new")
+        tmp_rot.write_bytes(f_rot)
+        tmp_rot.replace(target_path)
+
+        s4 = r2.sync_session("dsh-resume")
+        self.assertIsNotNone(s4)
+        self.assertEqual(s4["reset_reason"], "rotated")
+        self.assertEqual(s4["resets_count"], 2)
+        self.assertEqual(
+            [m["content"] for m in r2.read_visible_messages("dsh-resume")],
+            [
+                "轮换后的新日志文件，体积更大以确保通过前缀哈希识别轮换而非仅靠长度",
+                "轮换识别成功，旧内容已清空，仅展示新日志事件。",
+            ],
+        )
 
 
 if __name__ == "__main__":
