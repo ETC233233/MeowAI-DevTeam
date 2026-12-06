@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://meowai.dev/contracts/gha-verifier/v1/envelope.schema.json",
   "title": "GitHub Actions verifier envelope v1",
+  "description": "Produced by the control-plane verifier service after cross-checking result.json against provider facts. The signing key never leaves the verifier service.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -21,7 +22,8 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "alg": {
-      "const": "hmac-sha256"
+      "enum": ["hmac-sha256", "ed25519"],
+      "description": "hmac-sha256 in MVP; ed25519 after the control plane key is approved (Owner D10)."
     },
     "key_id": {
       "type": "string",
@@ -29,7 +31,8 @@
     },
     "signature_hex": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^([0-9a-f]{64}|[0-9a-f]{128})$",
+      "description": "64 hex for hmac-sha256, 128 hex for ed25519."
     },
     "signed_at": {
       "type": "integer",
