@@ -1,0 +1,118 @@
+{
+  "schema_version": "1",
+  "phase": "stage_1",
+  "active_route_models": ["gemini-neon"],
+  "models": [
+    {
+      "provider": "google_ai_pro",
+      "model_id": "gemini-neon",
+      "pool": "gemini",
+      "role": "tech_lead",
+      "status": "ACTIVE",
+      "default_effort": "high",
+      "supported_efforts": ["medium", "high", "xhigh"],
+      "escalation": {
+        "on_consecutive_failures": 2,
+        "next_effort": "xhigh",
+        "fallback_model_id": "gpt-6.2-sol"
+      },
+      "allowed_task_types": ["core_engine", "bridge", "integration", "bugfix", "regression_test"]
+    },
+    {
+      "provider": "google_ai_pro",
+      "model_id": "gemini-hydrogen",
+      "pool": "gemini",
+      "role": "worker",
+      "status": "STANDBY_STAGE_1",
+      "default_effort": "medium",
+      "supported_efforts": ["low", "medium", "high"],
+      "escalation": {
+        "on_consecutive_failures": 2,
+        "next_effort": "high",
+        "fallback_model_id": "gemini-neon"
+      },
+      "allowed_task_types": ["module_impl", "unit_test", "ui_incremental", "repo_scan"]
+    },
+    {
+      "provider": "google_ai_pro",
+      "model_id": "gemini-carbon",
+      "pool": "gemini",
+      "role": "specialist",
+      "status": "STANDBY",
+      "default_effort": "high",
+      "supported_efforts": ["high", "xhigh"],
+      "escalation": null,
+      "allowed_task_types": ["architecture_escalation"]
+    },
+    {
+      "provider": "openai_plus",
+      "model_id": "gpt-6.2-sol",
+      "pool": "work_codex",
+      "role": "leader_reviewer",
+      "status": "STANDBY_STAGE_1",
+      "default_effort": "medium",
+      "supported_efforts": ["medium", "high"],
+      "escalation": {
+        "on_consecutive_failures": 2,
+        "next_effort": "high",
+        "fallback_model_id": "gpt-6.2-astra"
+      },
+      "allowed_task_types": ["design", "review", "task_planning"]
+    },
+    {
+      "provider": "openai_plus",
+      "model_id": "gpt-6.2-astra",
+      "pool": "work_codex",
+      "role": "chief_escalation",
+      "status": "STANDBY",
+      "default_effort": "high",
+      "supported_efforts": ["high", "max"],
+      "escalation": null,
+      "allowed_task_types": ["architecture_escalation", "security_review"]
+    },
+    {
+      "provider": "openai_plus",
+      "model_id": "gpt-6-luna",
+      "pool": "work_codex",
+      "role": "lightweight",
+      "status": "STANDBY",
+      "default_effort": "low",
+      "supported_efforts": ["low"],
+      "escalation": null,
+      "allowed_task_types": ["classification", "summary"]
+    },
+    {
+      "provider": "deepseek_api",
+      "model_id": "deepseek-v4.1-flash-1017",
+      "pool": "deepseek",
+      "role": "overflow_worker",
+      "status": "DISABLED_STAGE_1",
+      "default_effort": "low",
+      "supported_efforts": ["low", "medium"],
+      "escalation": null,
+      "allowed_task_types": ["batch", "unit_test", "api_channel_validation"]
+    },
+    {
+      "provider": "anthropic",
+      "model_id": "claude-sonnet-5.5",
+      "pool": "claude",
+      "role": "senior_worker",
+      "status": "PAUSED",
+      "default_effort": "medium",
+      "supported_efforts": ["medium", "high"],
+      "escalation": null,
+      "allowed_task_types": ["complex_engineering", "review"]
+    },
+    {
+      "provider": "anthropic",
+      "model_id": "claude-opus-5.5",
+      "pool": "claude",
+      "role": "chief_fallback",
+      "status": "PAUSED",
+      "default_effort": "high",
+      "supported_efforts": ["high"],
+      "escalation": null,
+      "allowed_task_types": ["architecture_escalation"]
+    }
+  ]
+}

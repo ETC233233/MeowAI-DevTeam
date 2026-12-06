@@ -59,7 +59,7 @@ class S0WorkbenchSecurityTests(unittest.TestCase):
         )
         self.hub = TestClient(hub_app, base_url=ORIGIN)
         self.addCleanup(self.hub.close)
-        for attr in ("gate", "org"):
+        for attr in ("gate", "org", "v1_engine"):
             obj = getattr(hub_app.state, attr, None)
             if obj is not None:
                 self.addCleanup(obj.close)

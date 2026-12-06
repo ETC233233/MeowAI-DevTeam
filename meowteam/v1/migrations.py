@@ -1,0 +1,243 @@
+"""Versioned SQLite schema migrations for the MeowAI V1 single-DB control engine."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import sqlite3
+
+CURRENT_SCHEMA_VERSION = 1
+
+_MIGRATION_V1_SQL = """
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    objective TEXT NOT NULL,
+    context TEXT NOT NULL DEFAULT '',
+    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+    repo_ref TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    verify_cmd_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'VERIFIED', 'MERGED', 'CLOSED')),
+    active_attempt_id TEXT,
+    dispatch_frozen INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_frozen IN (0, 1)),
+    freeze_reason TEXT,
+    verified_attempt_id TEXT,
+    verified_commit_sha TEXT,
+    verified_evidence_ref TEXT,
+    merged_sha TEXT,
+    close_reason TEXT,
+    legacy_status TEXT,
+    legacy_source TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at, task_id);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    adapter_id TEXT NOT NULL,
+    provider_account_ref TEXT NOT NULL DEFAULT '',
+    external_session_ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('BINDING', 'ACTIVE', 'LOST', 'CLOSED')),
+    trust_level TEXT NOT NULL CHECK (trust_level IN ('L1', 'L2', 'L3')),
+    requested_model TEXT NOT NULL DEFAULT '',
+    requested_effort TEXT NOT NULL DEFAULT '',
+    verified_model TEXT,
+    verified_effort TEXT,
+    verification_basis TEXT NOT NULL DEFAULT '',
+    session_token_hash TEXT,
+    token_expires_at REAL,
+    last_heartbeat_at REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_adapter_status ON sessions(adapter_id, status);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    session_id TEXT REFERENCES sessions(session_id),
+    dispatch_id TEXT NOT NULL UNIQUE,
+    request_hash TEXT NOT NULL,
+    pool_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'QUEUED', 'DISPATCHING', 'RUNNING', 'RECONCILING',
+            'SUBMITTED', 'VERIFIED', 'FAILED', 'CANCELLED'
+        )
+    ),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    workspace_path TEXT,
+    lease_expires_at REAL,
+    infra_heartbeat_at REAL,
+    task_progress_at REAL,
+    commit_sha TEXT,
+    evidence_ref TEXT,
+    override_id TEXT,
+    failure_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_attempts_pool_status ON attempts(pool_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_attempt_per_task
+    ON attempts(task_id)
+    WHERE status IN ('QUEUED', 'DISPATCHING', 'RUNNING', 'RECONCILING', 'SUBMITTED');
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    task_id TEXT REFERENCES tasks(task_id),
+    attempt_id TEXT REFERENCES attempts(attempt_id),
+    session_id TEXT REFERENCES sessions(session_id),
+    dispatch_id TEXT,
+    report_id TEXT,
+    payload_hash TEXT,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_summary TEXT NOT NULL,
+    evidence_ref TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_unique_report
+    ON events(task_id, attempt_id, dispatch_id, report_id)
+    WHERE report_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS trg_v1_events_no_update
+    BEFORE UPDATE ON events
+    BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_v1_events_no_delete
+    BEFORE DELETE ON events
+    BEGIN SELECT RAISE(ABORT, 'events table is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS pool_states (
+    pool_id TEXT PRIMARY KEY,
+    availability TEXT NOT NULL CHECK (
+        availability IN ('AVAILABLE', 'LOW', 'COOLDOWN', 'EXHAUSTED', 'UNKNOWN')
+    ),
+    max_slots INTEGER NOT NULL CHECK (max_slots >= 0),
+    checked_at TEXT,
+    expires_at REAL,
+    source TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_overrides (
+    override_id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    account_ref TEXT NOT NULL,
+    pool_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    target_attempt_id TEXT,
+    expires_at REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    consumed_attempt_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_overrides_task_pool ON audit_overrides(task_id, pool_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    commit_sha TEXT NOT NULL,
+    evidence_ref TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('MERGE', 'CLOSE')),
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    merged_sha TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+MIGRATIONS: tuple[tuple[int, str, str], ...] = (
+    (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def apply_migrations(conn: sqlite3.Connection) -> int:
+    """Apply all pending versioned migrations inside explicit transactions. Returns current version."""
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    applied = {
+        int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    for version, name, sql in MIGRATIONS:
+        if version in applied:
+            continue
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in _split_sql_statements(sql):
+                conn.execute(statement)
+            now_iso = _utc_now_iso()
+            # Seed Stage-1 default pool states (fail-closed UNKNOWN until observed; single slot for gemini).
+            conn.execute(
+                "INSERT OR IGNORE INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at) "
+                "VALUES ('gemini', 'UNKNOWN', 1, NULL, NULL, 'default', ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at) "
+                "VALUES ('work_codex', 'UNKNOWN', 0, NULL, NULL, 'default', ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at) "
+                "VALUES ('deepseek', 'UNKNOWN', 0, NULL, NULL, 'default', ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at) "
+                "VALUES ('claude', 'EXHAUSTED', 0, NULL, NULL, 'paused_policy', ?)",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (version, name, now_iso),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split DDL containing BEGIN ... END trigger blocks safely."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_trigger = False
+    for raw_line in sql.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        buf.append(raw_line)
+        upper = stripped.upper()
+        if upper.startswith("CREATE TRIGGER"):
+            in_trigger = True
+        if in_trigger:
+            if upper.endswith("END;"):
+                statements.append("\n".join(buf))
+                buf = []
+                in_trigger = False
+        elif stripped.endswith(";"):
+            statements.append("\n".join(buf))
+            buf = []
+    if buf:
+        statements.append("\n".join(buf))
+    return statements

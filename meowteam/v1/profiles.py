@@ -1,0 +1,153 @@
+"""Strict frozen loader and validator for V1 model_profiles.json."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PROFILES_PATH = Path(__file__).with_name("model_profiles.json")
+
+REQUIRED_MODEL_FIELDS = (
+    "provider",
+    "model_id",
+    "pool",
+    "role",
+    "status",
+    "default_effort",
+    "escalation",
+    "allowed_task_types",
+)
+
+MODEL_ALIASES: dict[str, str] = {
+    "neon": "gemini-neon",
+    "gemini-neon": "gemini-neon",
+    "hydrogen": "gemini-hydrogen",
+    "gemini-hydrogen": "gemini-hydrogen",
+    "carbon": "gemini-carbon",
+    "gemini-carbon": "gemini-carbon",
+    "sol": "gpt-6.2-sol",
+    "gpt-6.2-sol": "gpt-6.2-sol",
+    "astra": "gpt-6.2-astra",
+    "gpt-6.2-astra": "gpt-6.2-astra",
+    "luna": "gpt-6-luna",
+    "gpt-6-luna": "gpt-6-luna",
+    "deepseek": "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
+    "claude": "claude-sonnet-5.5",
+    "claude-sonnet-5.5": "claude-sonnet-5.5",
+    "claude-opus-5.5": "claude-opus-5.5",
+}
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    provider: str
+    model_id: str
+    pool: str
+    role: str
+    status: str
+    default_effort: str
+    supported_efforts: tuple[str, ...]
+    escalation: dict[str, Any] | None
+    allowed_task_types: tuple[str, ...]
+
+
+class ModelProfilesRegistry:
+    """Read-only registry validating explicit model/effort requests without silent swapping."""
+
+    def __init__(
+        self,
+        *,
+        schema_version: str,
+        phase: str,
+        active_route_models: tuple[str, ...],
+        profiles: dict[str, ModelProfile],
+    ) -> None:
+        self.schema_version = schema_version
+        self.phase = phase
+        self.active_route_models = active_route_models
+        self._profiles = dict(profiles)
+
+    def get(self, raw_model: str) -> ModelProfile | None:
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            return None
+        key = raw_model.strip().lower()
+        canonical = MODEL_ALIASES.get(key, key)
+        return self._profiles.get(canonical)
+
+    def resolve_for_dispatch(
+        self,
+        requested_model: str,
+        requested_effort: str | None = None,
+    ) -> tuple[ModelProfile, str]:
+        """Resolve model and effort strictly; raises ValueError with machine code on any mismatch."""
+        profile = self.get(requested_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{requested_model}")
+        if profile.status == "PAUSED":
+            raise ValueError(f"MODEL_PAUSED:{profile.model_id}")
+        if profile.model_id not in self.active_route_models or profile.status != "ACTIVE":
+            raise ValueError(f"ROUTE_NOT_ENABLED_IN_STAGE_1:{profile.model_id}")
+        effort = (requested_effort or profile.default_effort).strip().lower()
+        if effort not in profile.supported_efforts:
+            raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{effort}")
+        return profile, effort
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        out = []
+        for p in self._profiles.values():
+            out.append(
+                {
+                    "provider": p.provider,
+                    "model_id": p.model_id,
+                    "pool": p.pool,
+                    "role": p.role,
+                    "status": p.status,
+                    "default_effort": p.default_effort,
+                    "supported_efforts": list(p.supported_efforts),
+                    "escalation": p.escalation,
+                    "allowed_task_types": list(p.allowed_task_types),
+                }
+            )
+        return out
+
+
+def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
+    target = path or DEFAULT_PROFILES_PATH
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or str(raw.get("schema_version", "")).strip() != "1":
+        raise ValueError("Invalid model_profiles.json schema_version")
+    models_raw = raw.get("models")
+    if not isinstance(models_raw, list) or not models_raw:
+        raise ValueError("model_profiles.json must define non-empty models list")
+    profiles: dict[str, ModelProfile] = {}
+    for item in models_raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid model entry in model_profiles.json")
+        for field in REQUIRED_MODEL_FIELDS:
+            if field not in item:
+                raise ValueError(f"Missing required model profile field: {field}")
+        model_id = str(item["model_id"]).strip().lower()
+        default_effort = str(item["default_effort"]).strip().lower()
+        supported = tuple(str(e).strip().lower() for e in (item.get("supported_efforts") or [default_effort]))
+        if default_effort not in supported:
+            raise ValueError(f"default_effort {default_effort} not in supported_efforts for {model_id}")
+        profiles[model_id] = ModelProfile(
+            provider=str(item["provider"]).strip(),
+            model_id=model_id,
+            pool=str(item["pool"]).strip(),
+            role=str(item["role"]).strip(),
+            status=str(item["status"]).strip(),
+            default_effort=default_effort,
+            supported_efforts=supported,
+            escalation=item["escalation"],
+            allowed_task_types=tuple(str(t).strip() for t in item["allowed_task_types"]),
+        )
+    active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
+    return ModelProfilesRegistry(
+        schema_version=str(raw["schema_version"]).strip(),
+        phase=str(raw.get("phase") or "stage_1").strip(),
+        active_route_models=active,
+        profiles=profiles,
+    )

@@ -262,6 +262,8 @@ def build_hub(
     bootstrap_dir: Path | None = None,
     require_default_leader: bool = True,
     collector_secret: bytes | None = None,
+    v1_db_path: Path | None = None,
+    owner_token: str | None = None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
@@ -289,6 +291,12 @@ def build_hub(
             collector_secret=effective_collector_secret,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
+    from .v1.engine import EngineError as V1EngineError, V1ControlEngine
+    from .v1.hub_routes import build_v1_engine_routes
+
+    env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
+    resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
+    v1_engine = V1ControlEngine(resolved_v1_db)
 
     def mount(r: Request) -> BridgeMount:
         m = by_id.get(r.path_params["bridge"])
@@ -699,9 +707,20 @@ def build_hub(
                 gate.close()
             if org is not None:
                 org.close()
+            v1_engine.close()
 
+    v1_routes = build_v1_engine_routes(
+        v1_engine,
+        resolve_auth=resolve_auth,
+        owner_only=owner_only,
+        idem_regex=IDEMPOTENCY_KEY,
+        owner_token=owner_token,
+    )
     app = Starlette(
-        exception_handlers={Problem: lambda _, e: JSONResponse({"detail": e.detail}, status_code=e.status)},
+        exception_handlers={
+            Problem: lambda _, e: JSONResponse({"detail": e.detail}, status_code=e.status),
+            V1EngineError: lambda _, e: JSONResponse(e.to_dict(), status_code=e.status),
+        },
         lifespan=lifespan,
         routes=[
             Route("/", lambda _: FileResponse(STATIC / "workbench.html")),
@@ -728,6 +747,7 @@ def build_hub(
             Route("/api/hub/{bridge}/tasks/{task_id}/events", events),
             Route("/api/hub/{bridge}/tasks/{task_id}/verdict/{stage}", verdict, methods=["POST"]),
             Route("/api/hub/{bridge}/tasks/{task_id}/decision", decide, methods=["POST"]),
+            *v1_routes,
         ],
     )
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -753,6 +773,7 @@ def build_hub(
 
     app.state.gate = gate
     app.state.org = org
+    app.state.v1_engine = v1_engine
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 

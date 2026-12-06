@@ -1,0 +1,225 @@
+"""Starlette route bindings exposing V1ControlEngine on the existing 8770 hub."""
+from __future__ import annotations
+
+import secrets
+from typing import Any, Callable
+
+from pydantic import Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from ..protocol import LongText, ShortText, StrictModel
+from ..server import Problem, integer, payload
+from .engine import EngineError, V1ControlEngine
+
+
+class V1TaskCreateInput(StrictModel):
+    objective: ShortText
+    context: LongText | None = None
+    acceptance_criteria: list[ShortText] = Field(
+        default_factory=lambda: ["完成任务并通过确定性验证"],
+        min_length=1,
+        max_length=12,
+    )
+    repo_ref: str = Field(default="", max_length=500)
+    base_sha: str = Field(default="", max_length=64)
+    verify_cmd_id: str = Field(default="", max_length=128)
+
+
+class V1DispatchInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    model: str = Field(default="gemini-neon", min_length=1, max_length=64)
+    effort: str | None = Field(default=None, max_length=32)
+    workspace_path: str | None = Field(default=None, max_length=500)
+    lease_seconds: float = Field(default=300.0, gt=0, le=86400)
+    override_id: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+class V1ClientReportInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    attempt_id: str = Field(min_length=1, max_length=64)
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    report_id: str = Field(min_length=1, max_length=128)
+    event_type: str = Field(min_length=1, max_length=64)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    evidence_ref: str | None = Field(default=None, max_length=500)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+class V1OverrideInput(StrictModel):
+    reason: ShortText
+    account_ref: ShortText
+    pool_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    ttl_seconds: float = Field(default=300.0, gt=0, le=86400)
+
+
+class V1ApproveMergeInput(StrictModel):
+    attempt_id: str = Field(min_length=1, max_length=64)
+    commit_sha: str = Field(min_length=1, max_length=64)
+    evidence_ref: str = Field(min_length=1, max_length=500)
+    merged_sha: str = Field(min_length=1, max_length=64)
+    reason: ShortText = "Owner approved merge"
+
+
+class V1CloseTaskInput(StrictModel):
+    close_reason: ShortText
+
+
+def build_v1_engine_routes(
+    engine: V1ControlEngine,
+    *,
+    resolve_auth: Callable[[Request], tuple[str, Any]],
+    owner_only: Callable[[str, Any], None],
+    idem_regex,
+    owner_token: str | None = None,
+) -> list[Route]:
+    def require_owner(bearer: str, sess: Any) -> None:
+        owner_only(bearer, sess)
+        if owner_token:
+            _, _, supplied = bearer.partition(" ")
+            if not secrets.compare_digest(supplied, owner_token):
+                raise Problem(403, "Owner 令牌无效")
+
+    async def tasks_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        if r.method == "GET":
+            status_filter = r.query_params.get("status")
+            limit = integer(r, "limit", 50, 1, 200)
+            return JSONResponse({"tasks": engine.list_tasks(status=status_filter, limit=limit)})
+        body = await payload(r, V1TaskCreateInput)
+        actor = sess.role if sess is not None else "owner"
+        task = engine.create_task(
+            actor=actor,
+            objective=body.objective,
+            context=body.context or "",
+            acceptance_criteria=body.acceptance_criteria,
+            repo_ref=body.repo_ref,
+            base_sha=body.base_sha,
+            verify_cmd_id=body.verify_cmd_id,
+        )
+        return JSONResponse(task, status_code=201)
+
+    async def task_detail(r: Request):
+        resolve_auth(r)
+        tid = r.path_params["task_id"]
+        task = engine.get_task(tid)
+        attempts = engine.list_attempts(task_id=tid)
+        events = engine.list_events(task_id=tid)
+        return JSONResponse({"task": task, "attempts": attempts, "events": events})
+
+    async def dispatch_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        idem_key = r.headers.get("idempotency-key", "")
+        if not idem_key or not idem_regex.fullmatch(idem_key):
+            raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
+        body = await payload(r, V1DispatchInput)
+        actor = sess.role if sess is not None else "owner"
+        result = engine.dispatch_attempt(
+            actor=actor,
+            task_id=body.task_id,
+            dispatch_id=idem_key,
+            model=body.model,
+            effort=body.effort,
+            workspace_path=body.workspace_path,
+            lease_seconds=body.lease_seconds,
+            override_id=body.override_id,
+            session_id=body.session_id,
+        )
+        status_code = 201 if result["outcome"] == "ACCEPTED" else 200
+        return JSONResponse(result, status_code=status_code)
+
+    async def client_report_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        if sess is not None or not bearer:
+            raise Problem(403, "客户端回报入口仅接受已认证 Bridge/Client 令牌")
+        body = await payload(r, V1ClientReportInput)
+        res = engine.receive_client_report(
+            task_id=body.task_id,
+            attempt_id=body.attempt_id,
+            dispatch_id=body.dispatch_id,
+            report_id=body.report_id,
+            event_type=body.event_type,
+            payload=body.payload,
+            commit_sha=body.commit_sha,
+            evidence_ref=body.evidence_ref,
+            session_id=body.session_id,
+            source="bridge_client",
+        )
+        return JSONResponse(res, status_code=200)
+
+    async def pool_state_endpoint(r: Request):
+        resolve_auth(r)
+        return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
+
+    async def override_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        require_owner(bearer, sess)
+        body = await payload(r, V1OverrideInput)
+        rec = engine.grant_audit_override(
+            actor="owner",
+            reason=body.reason,
+            account_ref=body.account_ref,
+            pool_id=body.pool_id,
+            task_id=body.task_id,
+            ttl_seconds=body.ttl_seconds,
+        )
+        return JSONResponse(rec, status_code=201)
+
+    async def approve_merge_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        require_owner(bearer, sess)
+        body = await payload(r, V1ApproveMergeInput)
+        task = engine.approve_merge(
+            actor="owner",
+            task_id=r.path_params["task_id"],
+            attempt_id=body.attempt_id,
+            commit_sha=body.commit_sha,
+            evidence_ref=body.evidence_ref,
+            merged_sha=body.merged_sha,
+            reason=body.reason,
+        )
+        return JSONResponse(task, status_code=200)
+
+    async def close_task_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        require_owner(bearer, sess)
+        body = await payload(r, V1CloseTaskInput)
+        task = engine.close_task(
+            actor="owner",
+            task_id=r.path_params["task_id"],
+            close_reason=body.close_reason,
+        )
+        return JSONResponse(task, status_code=200)
+
+    async def reconcile_endpoint(r: Request):
+        resolve_auth(r)
+        moved = engine.reconcile_timeouts()
+        return JSONResponse({"reconciling": moved})
+
+    async def profiles_endpoint(r: Request):
+        resolve_auth(r)
+        return JSONResponse(
+            {
+                "schema_version": engine.profiles.schema_version,
+                "phase": engine.profiles.phase,
+                "active_route_models": list(engine.profiles.active_route_models),
+                "models": engine.profiles.list_profiles(),
+            }
+        )
+
+    return [
+        Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
+        Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET"]),
+        Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/pools/{pool_id}", pool_state_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/overrides", override_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/tasks/{task_id}/approve-merge", approve_merge_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/tasks/{task_id}/close", close_task_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/reconcile-timeouts", reconcile_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
+    ]
