@@ -240,13 +240,15 @@ class S102NeonBridgeTests(unittest.TestCase):
 
         client = RealAgentApiClient(binary="agentapi.bat")
         with patch("subprocess.run", side_effect=fake_run):
-            client.send_message("conv-1", "hello", title="Ignored When As User", as_user=True)
-            client.send_message("conv-1", "hello", title="System Title", as_user=False)
+            client.send_message("conv-1", "line1\nline2\nline3", title="Ignored When As User", as_user=True)
+            client.send_message("conv-1", "line1\nline2", title="System Title", as_user=False)
 
         self.assertIn("--as-user", captured[0])
         self.assertFalse(any(a.startswith("--title=") for a in captured[0]))
+        self.assertEqual(captured[0][-1], "line1 | line2 | line3")
         self.assertNotIn("--as-user", captured[1])
         self.assertIn("--title=System Title", captured[1])
+        self.assertEqual(captured[1][-1], "line1 | line2")
 
 
 if __name__ == "__main__":

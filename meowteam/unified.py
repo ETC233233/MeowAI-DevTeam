@@ -264,6 +264,9 @@ def build_hub(
     collector_secret: bytes | None = None,
     v1_db_path: Path | None = None,
     owner_token: str | None = None,
+    repo_paths: dict[str, Path | str] | None = None,
+    worktrees_root: Path | None = None,
+    evidence_root: Path | None = None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
@@ -293,10 +296,21 @@ def build_hub(
         org = OrgStore(hub_state_dir / "org.sqlite3")
     from .v1.engine import EngineError as V1EngineError, V1ControlEngine
     from .v1.hub_routes import build_v1_engine_routes
+    from .v1.orchestrator import V1Orchestrator
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
     v1_engine = V1ControlEngine(resolved_v1_db)
+    neon_mount = by_id.get("neon")
+    v1_orchestrator = V1Orchestrator(
+        v1_engine,
+        worktrees_root=worktrees_root or (hub_state_dir / "v1-worktrees"),
+        evidence_root=evidence_root or (hub_state_dir / "v1-evidence"),
+        repo_paths=repo_paths,
+        bridge_url=neon_mount.url if neon_mount is not None else None,
+        bridge_leader_token=leader_tokens.get("neon"),
+        transport=transport,
+    )
 
     def mount(r: Request) -> BridgeMount:
         m = by_id.get(r.path_params["bridge"])
@@ -715,6 +729,7 @@ def build_hub(
         owner_only=owner_only,
         idem_regex=IDEMPOTENCY_KEY,
         owner_token=owner_token,
+        orchestrator=v1_orchestrator,
     )
     app = Starlette(
         exception_handlers={
@@ -774,6 +789,7 @@ def build_hub(
     app.state.gate = gate
     app.state.org = org
     app.state.v1_engine = v1_engine
+    app.state.v1_orchestrator = v1_orchestrator
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 
