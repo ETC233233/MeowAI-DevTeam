@@ -10,9 +10,13 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
+from meowteam.budget import BudgetGate
 from meowteam.protocol import Config, TaskInput, Verdict
+from meowteam.quota_center import write_signed_observations
 from meowteam.server import build_app
 from meowteam.store import Store
+
+TEST_COLLECTOR_SECRET = b"test-only-collector-signing-secret"
 
 
 SPEC = {
@@ -30,14 +34,17 @@ class ApiTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         now_iso = datetime.now(timezone.utc).isoformat()
-        (self.root / "quota_observations.json").write_text(json.dumps({
+        write_signed_observations(self.root / "quota_observations.json", {
             "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
             "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
             "antigravity_claude_gpt": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
-        }), encoding="utf-8")
+        }, TEST_COLLECTOR_SECRET)
 
     def client(self, **options):
-        return TestClient(build_app(self.root, Config(**options)), base_url="http://127.0.0.1:8765")
+        return TestClient(
+            build_app(self.root, Config(**options), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        )
 
     def auth(self, role):
         tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
@@ -165,7 +172,8 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(client.post("/api/v1/agent/claim", headers=self.auth("claude")).status_code, 409)
 
     def test_concurrent_claim_expiry_and_append_only_events(self):
-        store = Store(self.root / "test.sqlite3")
+        gate = BudgetGate(self.root / "budget.sqlite3", self.root / "quota_observations.json", collector_secret=TEST_COLLECTOR_SECRET)
+        store = Store(self.root / "test.sqlite3", budget_gate=gate)
         self.addCleanup(store.close)
         task_id = store.create("leader", TaskInput(**SPEC))["task_id"]
         with ThreadPoolExecutor(max_workers=8) as pool:

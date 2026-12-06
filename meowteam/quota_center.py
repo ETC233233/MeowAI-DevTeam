@@ -16,6 +16,8 @@ and hardened for Issue #11 + PR #12 review (B1, B3):
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import math
 from pathlib import Path
@@ -84,8 +86,54 @@ def _valid_metric_value(value, unit: str) -> bool:
     return 0 <= value <= upper
 
 
-def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
-    """Read and validate quota observations from disk (strictly fail-closed)."""
+def sign_observation(pool: str, row: dict, secret: bytes) -> str:
+    """Compute canonical HMAC-SHA256 signature for one pool observation row."""
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        raise ValueError("collector secret must be non-empty bytes")
+    payload = {"pool": pool, **{k: v for k, v in row.items() if k != "signature"}}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(bytes(secret), canonical, hashlib.sha256).hexdigest()
+
+
+def write_signed_observations(path: Path, observations: dict, secret: bytes) -> None:
+    """Trusted collector write helper: signs every pool row before writing JSON."""
+    signed = {}
+    for pool, row in observations.items():
+        if isinstance(row, dict):
+            signed[pool] = {**row, "signature": sign_observation(pool, row, secret)}
+        else:
+            signed[pool] = row
+    Path(path).write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+
+
+def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
+    if not secret:
+        return False
+    sig = row.get("signature")
+    if not isinstance(sig, str) or len(sig) != 64:
+        return False
+    try:
+        expected = sign_observation(pool, row, secret)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, sig)
+
+
+def read_quota_center(
+    path: Path,
+    *,
+    now: datetime | None = None,
+    collector_secret: bytes | None = None,
+) -> dict:
+    """Read and validate quota observations from disk (strictly fail-closed).
+
+    An observation is only trusted (`status="snapshot"`) when BOTH:
+    1. `source` is in `TRUSTED_COLLECTOR_SOURCES[pool]`, AND
+    2. `signature` verifies against `collector_secret` (HMAC-SHA256).
+    Unsigned raw JSON—even with a registered collector source string—is rejected as `unverified`.
+    """
     now = datetime.now(timezone.utc) if now is None else now
     try:
         with Path(path).open("rb") as fd:
@@ -136,6 +184,7 @@ def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
             expires_invalid = True
 
         trusted_src = _trusted_source(key, row.get("source"))
+        sig_valid = _verify_signature(key, row, collector_secret)
 
         metrics = []
         valid_fields: set[str] = set()
@@ -157,7 +206,7 @@ def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
             status = "invalid_ttl"
         elif not has_all_required:
             status = "unknown"
-        elif trusted_src is None:
+        elif trusted_src is None or not sig_valid:
             status = "unverified"
         elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
             status = "historical"

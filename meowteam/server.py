@@ -14,7 +14,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from .protocol import (
-    AGENTS, ROLES, AlertInput, ApprovalInput, Config, Decision,
+    AGENTS, ROLES, AccountBindingInput, AlertInput, ApprovalInput, Config, Decision,
     PreflightInput, Submission, TaskInput, Verdict,
 )
 from .runner import GitWorkspace, MockAdapter, Runner
@@ -105,7 +105,8 @@ def integer(request, name, default, lower, upper):
     return value
 
 
-def build_app(data_dir: Path, config: Config, *, port=8765, budget_config: dict | None = None):
+def build_app(data_dir: Path, config: Config, *, port=8765,
+              budget_config: dict | None = None, collector_secret: bytes | None = None):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -118,6 +119,7 @@ def build_app(data_dir: Path, config: Config, *, port=8765, budget_config: dict 
                 data_dir / "budget.sqlite3",
                 data_dir / "quota_observations.json",
                 config=budget_config,
+                collector_secret=collector_secret,
             )
             app.state.store = Store(data_dir / "meowteam.sqlite3", budget_gate=gate)
             app.state.store.reconcile_orphan_reservations()
@@ -263,6 +265,22 @@ def build_app(data_dir: Path, config: Config, *, port=8765, budget_config: dict 
             status_code=201,
         )
 
+    async def budget_account_binding(request):
+        role = actor(request)
+        require_role(role, "owner")
+        body = await payload(request, AccountBindingInput)
+        return JSONResponse(
+            await asyncio.to_thread(
+                request.app.state.store.budget.register_account_binding,
+                assignee=body.assignee,
+                pool=body.pool,
+                account_id=body.account_id,
+                confirmed_by="owner",
+                note=body.note,
+            ),
+            status_code=201,
+        )
+
     async def index(request):
         return FileResponse(STATIC / "index.html")
 
@@ -286,6 +304,7 @@ def build_app(data_dir: Path, config: Config, *, port=8765, budget_config: dict 
         Route("/api/v1/budget/preflight", budget_preflight, methods=["POST"]),
         Route("/api/v1/budget/approvals", budget_approval, methods=["POST"]),
         Route("/api/v1/budget/alerts", budget_alert, methods=["POST"]),
+        Route("/api/v1/budget/account-bindings", budget_account_binding, methods=["POST"]),
     ])
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
 

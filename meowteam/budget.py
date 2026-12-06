@@ -207,11 +207,13 @@ class BudgetGate:
     _BALANCE_LABEL_HINTS = ("balance", "余额")
 
     def __init__(self, db_path: Path | str, observations_path: Path | str,
-                 config: dict | None = None, *, clock=time.time):
+                 config: dict | None = None, *, clock=time.time,
+                 collector_secret: bytes | None = None):
         self.db_path = str(db_path)
         self.observations_path = Path(observations_path)
         self.config = _merge_config(config)
         self._clock = clock
+        self._collector_secret = bytes(collector_secret) if collector_secret else None
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -704,7 +706,11 @@ class BudgetGate:
     def _read_observation(self, pool: str, now: float) -> dict:
         now_dt = datetime.fromtimestamp(now, timezone.utc)
         try:
-            data = read_quota_center(self.observations_path, now=now_dt)
+            data = read_quota_center(
+                self.observations_path,
+                now=now_dt,
+                collector_secret=self._collector_secret,
+            )
         except (OSError, ValueError):
             data = {"groups": []}
         for group in data.get("groups", []):

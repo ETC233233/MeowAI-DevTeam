@@ -14,7 +14,10 @@ from threading import Thread
 import uvicorn
 
 from meowteam.protocol import ROLES, Config
+from meowteam.quota_center import write_signed_observations
 from meowteam.server import build_app
+
+TEST_COLLECTOR_SECRET = b"test-only-mcp-collector-secret"
 
 try:
     from mcp import ClientSession, StdioServerParameters
@@ -34,11 +37,11 @@ class McpGatewayTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         now_iso = datetime.now(timezone.utc).isoformat()
-        (root / "quota_observations.json").write_text(json.dumps({
+        write_signed_observations(root / "quota_observations.json", {
             "work_codex": {"checked_at": now_iso, "source": "collector:openai_usage", "five_hour_pct": 80, "weekly_pct": 80},
             "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
             "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
-        }), encoding="utf-8")
+        }, TEST_COLLECTOR_SECRET)
         self.tokens_path = root / "roles.local.json"
         previous = {role: secrets.token_urlsafe(32) for role in ROLES if role != "codex"}
         self.tokens_path.write_text(json.dumps(previous), encoding="utf-8")
@@ -50,6 +53,7 @@ class McpGatewayTest(unittest.TestCase):
             build_app(
                 root, Config(mode="bridge"), port=self.port,
                 budget_config={"targets": {"work_codex": True}, "assignees": {"codex": True}},
+                collector_secret=TEST_COLLECTOR_SECRET,
             ),
             log_level="error",
             access_log=False,

@@ -13,12 +13,19 @@ from starlette.testclient import TestClient
 
 from meowteam.budget import BudgetGate
 from meowteam.protocol import AGENTS, Config, Report, Finding, TaskInput
+from meowteam.quota_center import write_signed_observations
 from meowteam.server import build_app
 from meowteam.store import Problem, Store
 
+TEST_COLLECTOR_SECRET = b"test-only-budget-gate-secret"
 
-def _write_obs(path: Path, payload: dict) -> None:
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+def _write_obs(path: Path, payload: dict, *, signed: bool = True,
+               secret: bytes = TEST_COLLECTOR_SECRET) -> None:
+    if signed:
+        write_signed_observations(path, payload, secret)
+    else:
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
 def _fresh_obs(*, now: datetime | None = None, gemini_pct: float = 80.0,
@@ -80,8 +87,11 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.obs_path = self.root / "quota_observations.json"
         self.db_path = self.root / "budget.sqlite3"
 
-    def make_gate(self, config: dict | None = None) -> BudgetGate:
-        gate = BudgetGate(self.db_path, self.obs_path, config=config)
+    def make_gate(self, config: dict | None = None, *,
+                  collector_secret: bytes | None = TEST_COLLECTOR_SECRET) -> BudgetGate:
+        gate = BudgetGate(
+            self.db_path, self.obs_path, config=config, collector_secret=collector_secret,
+        )
         self.addCleanup(gate.close)
         return gate
 
@@ -93,8 +103,34 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.assertFalse(r_missing["allow"])
         self.assertEqual(r_missing["code"], "QUOTA_UNKNOWN")
 
-        # 2. Arbitrary, manual, or fixture sources MUST be rejected (B1 allowlist)
+        # 2a. Raw unsigned JSON with registered collector source MUST be rejected (QUOTA_UNVERIFIED)
         now = datetime.now(timezone.utc)
+        _write_obs(self.obs_path, {
+            "gemini": {
+                "checked_at": now.isoformat(),
+                "source": "collector:antigravity_usage",
+                "five_hour_pct": 90,
+                "weekly_pct": 90,
+            }
+        }, signed=False)
+        r_unsigned = gate.preflight(assignee="gemini-neon")
+        self.assertFalse(r_unsigned["allow"])
+        self.assertEqual(r_unsigned["code"], "QUOTA_UNVERIFIED")
+
+        # 2b. Wrong-secret forged signature MUST be rejected (QUOTA_UNVERIFIED)
+        _write_obs(self.obs_path, {
+            "gemini": {
+                "checked_at": now.isoformat(),
+                "source": "collector:antigravity_usage",
+                "five_hour_pct": 90,
+                "weekly_pct": 90,
+            }
+        }, signed=True, secret=b"attacker-wrong-secret")
+        r_forged = gate.preflight(assignee="gemini-neon")
+        self.assertFalse(r_forged["allow"])
+        self.assertEqual(r_forged["code"], "QUOTA_UNVERIFIED")
+
+        # 2c. Arbitrary, manual, or fixture sources even if signed MUST be rejected (QUOTA_UNVERIFIED)
         for bad_source in ("self_reported", "arbitrary-collector", "manual:owner", "fixture:antigravity"):
             _write_obs(self.obs_path, {
                 "gemini": {
@@ -338,9 +374,18 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def test_claim_denied_keeps_task_untouched_and_audits(self):
-        store = Store(self.root / "meowteam.sqlite3")
+    def _make_store(self) -> Store:
+        gate = BudgetGate(
+            self.root / "budget.sqlite3",
+            self.root / "quota_observations.json",
+            collector_secret=TEST_COLLECTOR_SECRET,
+        )
+        store = Store(self.root / "meowteam.sqlite3", budget_gate=gate)
         self.addCleanup(store.close)
+        return store
+
+    def test_claim_denied_keeps_task_untouched_and_audits(self):
+        store = self._make_store()
         created = store.create("leader", _task_input("gemini-neon"))
         task_id = created["task_id"]
 
@@ -358,8 +403,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
 
     def test_reserve_then_store_failure_releases_reservation(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
-        store = Store(self.root / "meowteam.sqlite3")
-        self.addCleanup(store.close)
+        store = self._make_store()
         created = store.create("leader", _task_input("gemini-neon"))
         task_id = created["task_id"]
 
@@ -374,8 +418,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
 
     def test_orphan_reservation_reconciliation(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
-        store = Store(self.root / "meowteam.sqlite3")
-        self.addCleanup(store.close)
+        store = self._make_store()
 
         # Create one real running task with valid reservation
         store.create("leader", _task_input("gemini-neon"))
@@ -393,8 +436,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
 
     def test_reconcile_commits_completed_task_when_budget_commit_failed(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
-        store = Store(self.root / "meowteam.sqlite3")
-        self.addCleanup(store.close)
+        store = self._make_store()
 
         task_id = store.create("leader", _task_input("gemini-neon"))["task_id"]
         _, run_id = store.claim("gemini-neon", 90, runner="bridge")
@@ -432,8 +474,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
 
     def test_complete_commits_and_fail_expire_release_by_reservation_id(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
-        store = Store(self.root / "meowteam.sqlite3")
-        self.addCleanup(store.close)
+        store = self._make_store()
 
         # Claim -> complete => committed
         t1 = store.create("leader", _task_input("gemini-neon"))["task_id"]
@@ -456,7 +497,10 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
         self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
 
     def test_http_agent_claim_and_deepseek_reminder_only(self):
-        with TestClient(build_app(self.root, Config(mode="bridge")), base_url="http://127.0.0.1:8765") as client:
+        with TestClient(
+            build_app(self.root, Config(mode="bridge"), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
             tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
             auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
 
@@ -521,7 +565,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
             r_claude_ok = client.post("/api/v1/agent/claim", headers=auth("claude"))
             self.assertEqual(r_claude_ok.status_code, 200)
 
-            # GPT preflight without Owner account_binding -> QUOTA_UNKNOWN
+            # GPT preflight without Owner account_binding -> QUOTA_UNKNOWN (does not write binding)
             r_gpt = client.post(
                 "/api/v1/budget/preflight",
                 headers=auth("leader"),
@@ -531,10 +575,43 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
             self.assertFalse(r_gpt.json()["allow"])
             self.assertEqual(r_gpt.json()["code"], "QUOTA_UNKNOWN")
 
+            # account-bindings endpoint is strictly owner-only (leader/deepseek/gemini-neon all 403)
+            binding_body = {
+                "assignee": "gpt",
+                "pool": "antigravity_claude_gpt",
+                "account_id": "ag-owner-verified-1",
+            }
+            for non_owner in ("leader", "deepseek", "gemini-neon"):
+                r_forbid = client.post(
+                    "/api/v1/budget/account-bindings",
+                    headers=auth(non_owner),
+                    json=binding_body,
+                )
+                self.assertEqual(r_forbid.status_code, 403, f"{non_owner} must not write account_bindings")
+
+            # Owner confirms binding -> 201, then GPT preflight resolves to antigravity_claude_gpt
+            r_bind_ok = client.post(
+                "/api/v1/budget/account-bindings",
+                headers=auth("owner"),
+                json=binding_body,
+            )
+            self.assertEqual(r_bind_ok.status_code, 201)
+            r_gpt_ok = client.post(
+                "/api/v1/budget/preflight",
+                headers=auth("leader"),
+                json={"assignee": "gpt"},
+            )
+            self.assertEqual(r_gpt_ok.status_code, 200)
+            self.assertTrue(r_gpt_ok.json()["allow"])
+            self.assertEqual(r_gpt_ok.json()["pool"], "antigravity_claude_gpt")
+
     def test_hydrogen_paused_by_default_while_neon_claims_normally(self):
         """B2: server-side assignee policy blocks gemini-hydrogen even if preflight passes target_enabled=True."""
         _write_obs(self.root / "quota_observations.json", _fresh_obs(gemini_pct=80.0))
-        with TestClient(build_app(self.root, Config(mode="bridge")), base_url="http://127.0.0.1:8765") as client:
+        with TestClient(
+            build_app(self.root, Config(mode="bridge"), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
             tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
             auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
 

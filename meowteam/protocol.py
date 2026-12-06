@@ -92,3 +92,10 @@ class PreflightInput(StrictModel):
     estimated_cost: float | None = Field(default=None, ge=0)
     require_approval: bool = False
     target_enabled: bool = True
+
+
+class AccountBindingInput(StrictModel):
+    assignee: Literal["codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude", "gpt"]
+    pool: Literal["gemini", "antigravity_claude_gpt", "deepseek", "work_codex", "dot"]
+    account_id: ShortText
+    note: ShortText = "Owner confirmed shared account"
