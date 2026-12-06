@@ -3,187 +3,299 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MeowAI 工作台</title>
+  <title>MeowAI DevTeam · 控制台</title>
   <link rel="stylesheet" href="/workbench.css">
   <script src="/workbench.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="hdr">
-      <div>
-        <h1>MeowAI 工作台</h1>
-        <p class="meta">一句话派单 · 统一查看真实进度与结果</p>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 5c-4.5 0-8 3-8 7.5 0 3.6 2.8 6.5 8 6.5s8-2.9 8-6.5C20 8 16.5 5 12 5Z"/>
+          <path d="M6 7 4.5 3.5 9 5.5"/>
+          <path d="M18 7l1.5-3.5L15 5.5"/>
+          <circle cx="9.2" cy="12" r="1" fill="white"/>
+          <circle cx="14.8" cy="12" r="1" fill="white"/>
+        </svg>
       </div>
-      <span id="conn" class="pill">连接中</span>
-    </header>
+      <div>
+        <span class="brand-title">MeowAI DevTeam</span>
+        <span class="brand-sub">V1 Control Plane · Local-First</span>
+      </div>
+    </div>
 
-    <section id="unlock-card" class="panel unlock" aria-label="本机解锁提示" hidden>
-      <h2>需要先解锁本机工作台</h2>
-      <p id="unlock-reason">尚未建立本机授权会话。请通过本机 <code>Start-MeowAI.cmd</code> 打开已授权链接，无需手动粘贴令牌。</p>
+    <nav class="view-switch" role="tablist" aria-label="主工作区切换">
+      <button id="nav-v1" type="button" class="view-btn" role="tab" aria-selected="true" data-view="v1">V1 任务与验收</button>
+      <button id="nav-legacy-queue" type="button" class="view-btn" role="tab" aria-selected="false" data-view="bridge">经典双桥队列</button>
+      <button id="nav-quota" type="button" class="view-btn" role="tab" aria-selected="false" data-view="quota">额度快照</button>
+    </nav>
+
+    <div class="topbar-right">
+      <span id="conn" class="pill">连接中</span>
+      <button id="v1-refresh" type="button" class="secondary btn-sm">刷新</button>
+      <a class="legacy-link" href="/legacy">/legacy</a>
+    </div>
+  </header>
+
+  <section id="unlock-card" class="unlock-wrap" aria-label="本机解锁提示" hidden>
+    <div class="panel">
+      <h2>需要解锁本机控制台</h2>
+      <p id="unlock-reason" class="meta">尚未建立本机授权会话。请通过本机 <code>Start-MeowAI.cmd</code> 打开已授权链接，无需手动粘贴令牌。</p>
       <div class="row">
         <button id="retry-auth" type="button">重新检查会话</button>
+        <a class="legacy-link" href="http://127.0.0.1:8766/">8766 入口</a>
+        <a class="legacy-link" href="http://127.0.0.1:18765/">18765 入口</a>
       </div>
-      <details class="recovery">
-        <summary>高级 / 故障恢复（旧版入口）</summary>
-        <p class="meta">仅在排障或 Owner 本人逐单审批时使用，本页不保存任何角色令牌：</p>
-        <div class="row">
-          <a href="http://127.0.0.1:8766/">旧版 Gemini / Claude 入口（8766）</a>
-          <a href="http://127.0.0.1:18765/">旧版 DeepSeek 入口（18765）</a>
-        </div>
-      </details>
-    </section>
+    </div>
+  </section>
 
-    <div id="workbench" hidden>
+  <div id="workbench" class="shell" hidden>
+    <!-- LEFT RAIL: Navigation, Project Baseline, Real Fleet Status -->
+    <aside class="rail-left">
+      <section class="panel panel-compact">
+        <div class="panel-kicker">工作台视图</div>
+        <div class="nav-stack">
+          <button type="button" class="nav-item" aria-selected="true" data-view="v1">
+            <span>V1 任务与验收</span>
+            <span id="nav-v1-count" class="pill st-wait">0</span>
+          </button>
+          <button type="button" class="nav-item" aria-selected="false" data-view="bridge">
+            <span>经典双桥队列</span>
+            <span class="pill">8766/18765</span>
+          </button>
+          <button type="button" class="nav-item" aria-selected="false" data-view="quota">
+            <span>额度快照中心</span>
+            <span class="pill">只读</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel panel-compact">
+        <div class="panel-kicker">当前验收项目</div>
+        <div class="kv-list">
+          <div class="kv-row"><span>目标项目</span><strong>MeowLauncher</strong></div>
+          <div class="kv-row"><span>干净基线</span><code>f67848a</code></div>
+          <div class="kv-row"><span>阶段路由</span><span class="pill st-run">Neon · high</span></div>
+          <div class="kv-row"><span>白名单验证</span><code>test_resource_filters</code></div>
+        </div>
+      </section>
+
+      <section class="panel panel-compact">
+        <div class="panel-kicker">模型与真实通道</div>
+        <ul class="roster-list" id="v1-roster-list">
+          <li><span><span class="dot dot-ok"></span> Gemini Neon</span><span class="pill st-ok">ACTIVE</span></li>
+          <li><span><span class="dot dot-mute"></span> Gemini Hydrogen</span><span class="pill">STANDBY</span></li>
+          <li><span><span class="dot dot-wait"></span> GPT-6.2 Sol</span><span class="pill st-wait">LEADER</span></li>
+          <li><span><span class="dot dot-bad"></span> Claude 5.5</span><span class="pill st-bad">PAUSED</span></li>
+        </ul>
+      </section>
+
+      <section class="panel panel-compact">
+        <div class="panel-kicker">独立旧版入口</div>
+        <div class="kv-list">
+          <a class="legacy-link" href="http://127.0.0.1:8766/">8766 · Antigravity 桥</a>
+          <a class="legacy-link" href="http://127.0.0.1:18765/">18765 · DeepSeek 桥</a>
+        </div>
+      </section>
+    </aside>
+
+    <!-- CENTER STAGE: Primary Workspace -->
+    <main class="stage-center">
       <section id="partial-banner" class="panel warn-banner" role="alert" hidden></section>
 
-      <details class="panel" id="team-overview">
-        <summary><strong>团队状态</strong></summary>
-        <p class="meta">任务数取自当前工作台最近任务，不代表厂商用量。</p>
-        <p class="meta" id="team-note">等待读取最近任务…</p>
-        <ul id="team-members"></ul>
-      </details>
-
-      <details class="panel" id="quota-center" open>
-        <summary><strong>额度中心</strong></summary>
-        <p class="meta">按实际套餐和共享额度组显示。这里是只读快照，不参与派单；历史读数不代表当前额度。</p>
-        <div class="row"><p class="meta" id="quota-status" role="status">等待读取额度…</p><button class="secondary" id="quota-refresh" type="button">刷新工作台快照</button></div>
-        <div class="quota-grid" id="quota-groups"></div>
-      </details>
-
-      <section class="panel hero" aria-label="快捷派单">
-        <form id="quick-form">
-          <label for="quick-objective">一句话描述任务</label>
-          <div class="quick-row">
-            <textarea id="quick-objective" name="objective" rows="2" required maxlength="600"
-              placeholder="例如：审查导航栏在 390px 窄屏下的换行问题（Ctrl/Cmd + Enter 发送）"></textarea>
-            <button id="quick-submit" type="submit">派发任务</button>
-          </div>
-          <p class="meta">默认交给 Gemini Neon。DeepSeek 需要手动唤醒；Claude 按需审批；Codex 暂停派单。</p>
-          <details id="advanced-box" class="advanced">
-            <summary>高级选项（可选：补充说明 / 验收标准 / 指定模型）</summary>
-            <div class="adv-stack">
-              <label>补充上下文（可选）
-                <textarea name="context" rows="2" maxlength="12000" placeholder="可留空，由后端补全默认约束"></textarea>
-              </label>
-              <label>验收标准（可选，每行一项）
-                <textarea name="criteria" rows="2" placeholder="可留空"></textarea>
-              </label>
-              <label>执行模型（默认交给后端路由）
-                <select id="model-select" name="model">
-                  <option value="default" selected>自动分配（默认 Gemini Neon）</option>
-                  <option value="gemini-neon">Gemini Neon · 自动唤醒</option>
-                  <option value="gemini-hydrogen">Gemini Hydrogen · 自动唤醒</option>
-                  <option value="deepseek">DeepSeek · 手动唤醒</option>
-                  <option value="claude">Claude Sonnet · 按需使用，逐单审批</option>
-                  <option value="codex" disabled>Codex · 额度不足时暂停</option>
-                </select>
-              </label>
-              <div class="checks">
-                <label id="manual-wrap" hidden><input type="checkbox" name="explicitManual">我会到原 DeepSeek Harness 会话启动这张任务</label>
-                <label><input type="checkbox" name="complex">复杂开发或重构（指定 Claude 时必选）</label>
-              </div>
-            </div>
-          </details>
-          <p id="notice" role="status" aria-live="polite"></p>
-        </form>
-      </section>
-
-      <div class="split">
-        <section class="panel inbox" aria-label="统一任务列表">
-          <div class="title-row">
-            <div class="tabs" role="tablist" aria-label="任务筛选">
-              <button id="tab-all" type="button" role="tab" aria-selected="true" class="tab">全部</button>
-              <button id="tab-attention" type="button" role="tab" aria-selected="false" class="tab">需我处理 <span id="attn-count" class="pill st-warn" hidden>0</span></button>
-            </div>
-            <button id="refresh" type="button" class="secondary">刷新</button>
-          </div>
-          <div id="tasks" role="list"></div>
-        </section>
-
-        <section class="panel detail" aria-label="任务详情" id="detail">
-          <p class="meta">选择左侧任务查看结果报告、真实状态或待处理提示。</p>
-        </section>
-      </div>
-
+      <!-- VIEW 1: V1 Tasks & Verification (Default) -->
       <section class="panel" id="v1-tasks-panel" aria-label="V1 任务与验收">
-        <div class="title-row">
-          <strong>V1 任务与验收（单库四表 · 阶段 1 Neon）</strong>
-          <button id="v1-refresh" type="button" class="secondary">刷新 V1 状态</button>
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">V1 任务与验收控制台</h2>
+            <p class="meta">单库四表唯一事实源 · 客户端最高回报 SUBMITTED · 验证与合并严格由服务端裁决</p>
+          </div>
+          <span class="pill st-run">Stage 1 · Single-Slot</span>
         </div>
-        <p class="meta">所有状态、验证与合并资格均由服务端控制引擎裁决，界面展示不替代服务端判定。</p>
-        <form id="v1-create-form" class="adv-stack">
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">V1 任务总数</div>
+            <div id="kpi-total" class="kpi-val">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">待处理 / 进行中</div>
+            <div id="kpi-open" class="kpi-val warn">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">已通过验证</div>
+            <div id="kpi-verified" class="kpi-val ok">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Gemini 并发槽位</div>
+            <div id="kpi-slot" class="kpi-val accent">0/1</div>
+          </div>
+        </div>
+
+        <form id="v1-create-form" class="composer">
           <div class="quick-row">
-            <input id="v1-objective" name="objective" type="text" required maxlength="600" placeholder="V1 任务目标（例如：MeowLauncher 离线资源过滤回归测试）">
+            <input id="v1-objective" name="objective" type="text" required maxlength="600" placeholder="输入新 V1 工程任务目标（例如：为 MeowLauncher 资源筛选增加离线边界回归测试）">
             <button id="v1-create-btn" type="submit">创建 V1 任务</button>
           </div>
-          <div class="row">
+          <div class="meta-inputs">
             <input id="v1-repo-ref" name="repo_ref" type="text" maxlength="500" placeholder="仓库标识（如 meowlauncher）">
-            <input id="v1-base-sha" name="base_sha" type="text" maxlength="64" placeholder="基准 SHA（如 f67848a）">
-            <input id="v1-verify-cmd" name="verify_cmd_id" type="text" maxlength="128" placeholder="白名单测试命令 ID（如 test_resource_filters）">
+            <input id="v1-base-sha" name="base_sha" type="text" maxlength="64" placeholder="干净基准 SHA（如 f67848a）">
+            <input id="v1-verify-cmd" name="verify_cmd_id" type="text" maxlength="128" placeholder="白名单命令 ID（如 test_resource_filters）">
           </div>
+          <p id="v1-notice" role="status" aria-live="polite"></p>
         </form>
+
+        <div class="panel-kicker">任务队列（点击任务查看执行链并自动填充右侧审批参数）</div>
         <div id="v1-task-list" class="adv-stack" role="list"></div>
-        <details id="v1-owner-approval-box">
-          <summary>Owner 审批合并 / 关闭（需输入 Owner 令牌，绝不写入浏览器存储）</summary>
-          <form id="v1-merge-form" class="adv-stack">
-            <input id="v1-owner-token" type="password" autocomplete="off" placeholder="Owner Bearer 令牌（仅本次请求内存使用）">
+
+        <div id="v1-selected-detail" class="detail-card" hidden>
+          <div class="title-row">
+            <strong id="v1-sel-title">任务详情</strong>
             <div class="row">
-              <input id="v1-merge-task-id" type="text" required placeholder="Task ID">
-              <input id="v1-merge-attempt-id" type="text" required placeholder="已验证 Attempt ID">
+              <span id="v1-sel-status" class="pill">OPEN</span>
+              <button id="v1-sel-dispatch-btn" type="button" class="btn-sm">派发 Neon 尝试</button>
             </div>
-            <div class="row">
-              <input id="v1-merge-commit-sha" type="text" required placeholder="已验证 Commit SHA">
-              <input id="v1-merge-evidence-ref" type="text" required placeholder="已验证 Evidence Ref">
-            </div>
-            <div class="row">
-              <input id="v1-merge-sha" type="text" required placeholder="实际合并 Merged SHA">
-              <input id="v1-merge-reason" type="text" value="Owner approved merge" required placeholder="审批说明">
-              <button id="v1-merge-submit" type="submit">Owner 审批合并</button>
-            </div>
-          </form>
-        </details>
-        <p id="v1-notice" class="meta" role="status" aria-live="polite"></p>
+          </div>
+          <div class="stepper" id="v1-sel-stepper">
+            <div class="step-node" data-step="OPEN">1. OPEN</div>
+            <div class="step-node" data-step="SUBMITTED">2. SUBMITTED</div>
+            <div class="step-node" data-step="VERIFIED">3. VERIFIED</div>
+            <div class="step-node" data-step="MERGED">4. MERGED</div>
+          </div>
+          <div id="v1-sel-meta" class="kv-list"></div>
+        </div>
       </section>
 
-      <section class="panel" id="v1-pools-panel" aria-label="V1 资源与门禁">
-        <div class="title-row">
-          <strong>V1 资源池与门禁（五态 + 单槽位）</strong>
+      <!-- VIEW 2: Legacy Dual-Bridge Queue -->
+      <div id="view-bridge" hidden>
+        <section class="panel" aria-label="经典快捷派单">
+          <div class="panel-head">
+            <h2 class="panel-title">经典双桥队列派单（8766 / 18765）</h2>
+            <button id="refresh" type="button" class="secondary btn-sm">刷新双桥列表</button>
+          </div>
+          <form id="quick-form">
+            <label for="quick-objective">一句话描述任务</label>
+            <div class="quick-row">
+              <textarea id="quick-objective" name="objective" rows="2" required maxlength="600" placeholder="例如：审查导航栏在 390px 窄屏下的换行问题（Ctrl/Cmd + Enter 发送）"></textarea>
+              <button id="quick-submit" type="submit">派发任务</button>
+            </div>
+            <details id="advanced-box">
+              <summary>高级选项（补充上下文 / 验收标准 / 指定模型）</summary>
+              <div class="adv-stack">
+                <label>补充上下文<textarea name="context" rows="2" maxlength="12000" placeholder="可留空"></textarea></label>
+                <label>验收标准（每行一项）<textarea name="criteria" rows="2" placeholder="可留空"></textarea></label>
+                <label>执行模型
+                  <select id="model-select" name="model">
+                    <option value="default" selected>自动分配（默认 Gemini Neon）</option>
+                    <option value="gemini-neon">Gemini Neon · 自动唤醒</option>
+                    <option value="gemini-hydrogen">Gemini Hydrogen · 自动唤醒</option>
+                    <option value="deepseek">DeepSeek · 手动唤醒</option>
+                    <option value="claude">Claude Sonnet · 按需逐单审批</option>
+                    <option value="codex" disabled>Codex · 暂停派单</option>
+                  </select>
+                </label>
+                <div class="checks">
+                  <label id="manual-wrap" hidden><input type="checkbox" name="explicitManual">我会到原 DeepSeek Harness 会话启动这张任务</label>
+                  <label><input type="checkbox" name="complex">复杂开发或重构（指定 Claude 时必选）</label>
+                </div>
+              </div>
+            </details>
+            <p id="notice" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+
+        <div class="split">
+          <section class="panel inbox" aria-label="统一任务列表">
+            <div class="title-row">
+              <div class="tabs" role="tablist" aria-label="任务筛选">
+                <button id="tab-all" type="button" role="tab" aria-selected="true" class="tab">全部</button>
+                <button id="tab-attention" type="button" role="tab" aria-selected="false" class="tab">需我处理 <span id="attn-count" class="pill st-warn" hidden>0</span></button>
+              </div>
+            </div>
+            <div id="tasks" role="list"></div>
+          </section>
+          <section class="panel detail" aria-label="任务详情" id="detail">
+            <p class="meta">选择左侧任务查看结果报告、真实状态或待处理提示。</p>
+          </section>
         </div>
-        <p class="meta">未知或过期默认阻断自动派单；仅允许 Owner 一次性审计放行（COOLDOWN / EXHAUSTED / PAUSED 不可绕过）。</p>
-        <ul id="v1-pool-list"></ul>
+
+        <details class="panel" id="team-overview">
+          <summary>经典队列最近任务统计</summary>
+          <p class="meta" id="team-note">等待读取最近任务…</p>
+          <ul id="team-members" class="roster-list"></ul>
+        </details>
+      </div>
+
+      <!-- VIEW 3: Read-Only Quota Snapshots -->
+      <div id="view-quota" hidden>
+        <section class="panel" id="quota-center">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">多账户只读额度快照中心</h2>
+              <p class="meta">共享额度组单独计数，过期读数自动屏蔽，不直接替代服务端实时门禁。</p>
+            </div>
+            <button class="secondary btn-sm" id="quota-refresh" type="button">刷新快照</button>
+          </div>
+          <p class="meta" id="quota-status" role="status">等待读取额度…</p>
+          <div class="quota-grid" id="quota-groups"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- RIGHT RAIL: Resource Gate, Owner Approval, Live Immutable Audit Stream -->
+    <aside class="rail-right">
+      <section class="panel panel-compact" id="v1-pools-panel" aria-label="V1 资源与门禁">
+        <div class="panel-head">
+          <h3 class="panel-title">资源池与门禁</h3>
+          <span class="pill st-warn">Fail-Closed</span>
+        </div>
+        <ul id="v1-pool-list" class="pool-list"></ul>
+
         <details id="v1-override-box">
-          <summary>Owner 一次性审计放行（仅针对 UNKNOWN / 过期订阅池）</summary>
+          <summary>Owner 一次性审计放行（仅 UNKNOWN / 过期）</summary>
           <form id="v1-override-form" class="adv-stack">
-            <div class="row">
-              <input id="v1-ov-task-id" type="text" required placeholder="目标 Task ID">
-              <input id="v1-ov-pool-id" type="text" value="gemini" required placeholder="Pool ID（默认 gemini）">
+            <input id="v1-ov-task-id" type="text" required placeholder="目标 Task ID（点击左侧任务自动填入）">
+            <div class="form-2col">
+              <input id="v1-ov-pool-id" type="text" value="gemini" required placeholder="Pool ID">
               <input id="v1-ov-account" type="text" value="google-ai-pro" required placeholder="账户引用">
             </div>
-            <div class="row">
-              <input id="v1-ov-reason" type="text" required placeholder="放行原因（写入审计日志）">
-              <button id="v1-ov-submit" type="submit" class="secondary">签发一次性放行</button>
-            </div>
+            <input id="v1-ov-reason" type="text" required placeholder="放行原因（写入不可变审计）">
+            <button id="v1-ov-submit" type="submit" class="secondary">签发一次性放行</button>
           </form>
         </details>
       </section>
 
-      <section class="panel" id="v1-ops-panel" aria-label="V1 运维与事件流">
-        <div class="title-row">
-          <strong>V1 运维与不可变事件流</strong>
-          <button id="v1-reconcile-btn" type="button" class="secondary">检查超时并转对账</button>
-        </div>
-        <ul id="v1-event-list"></ul>
-      </section>
-
-      <details class="panel recovery-footer">
-        <summary>高级 / Owner 审批与旧版入口</summary>
-        <p class="meta">普通工作台会话不提供 Owner 审批按钮。需逐单批准 Claude 或执行故障恢复时，请使用独立身份访问旧版入口：</p>
-        <div class="row">
-          <a href="http://127.0.0.1:8766/">旧版 8766（Gemini / Claude · Owner 审批）</a>
-          <a href="http://127.0.0.1:18765/">旧版 18765（DeepSeek 独立队列）</a>
-        </div>
+      <details class="panel panel-compact" id="v1-owner-approval-box" aria-label="Owner 合并审批">
+        <summary>
+          <span class="panel-title">Owner 审批门禁</span>
+          <span class="pill st-rev">SHA 强绑定</span>
+        </summary>
+        <p class="meta">仅 <code>VERIFIED</code> 任务可合并；Owner 令牌仅本次请求内存使用，不写入存储。</p>
+        <form id="v1-merge-form" class="adv-stack">
+          <input id="v1-owner-token" type="password" autocomplete="off" placeholder="Owner Bearer 令牌">
+          <div class="form-2col">
+            <input id="v1-merge-task-id" type="text" required placeholder="Task ID">
+            <input id="v1-merge-attempt-id" type="text" required placeholder="Verified Attempt ID">
+          </div>
+          <input id="v1-merge-commit-sha" type="text" required placeholder="Verified Commit SHA">
+          <input id="v1-merge-evidence-ref" type="text" required placeholder="Verified Evidence Ref">
+          <div class="form-2col">
+            <input id="v1-merge-sha" type="text" required placeholder="Merged SHA">
+            <input id="v1-merge-reason" type="text" value="Owner approved merge" required placeholder="审批说明">
+          </div>
+          <button id="v1-merge-submit" type="submit">Owner 审批合并</button>
+        </form>
       </details>
-    </div>
-  </main>
+
+      <section class="panel panel-compact" id="v1-ops-panel" aria-label="V1 运维与事件流">
+        <div class="panel-head">
+          <h3 class="panel-title">不可变审计事件流</h3>
+          <button id="v1-reconcile-btn" type="button" class="secondary btn-sm">超时对账</button>
+        </div>
+        <ul id="v1-event-list" class="event-feed"></ul>
+      </section>
+    </aside>
+  </div>
 </body>
 </html>

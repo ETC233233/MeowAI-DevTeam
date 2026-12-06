@@ -471,21 +471,125 @@ function renderTeamOverview(allTasks, incomplete) {
     return item;
   }));
 }
-// --- S1-04: Incremental V1 Engine Three-Panel Bindings (server-authoritative) ---
-function v1Notice(msg) {
+// --- S1-04: Modern 3-Column V1 Control Plane Bindings (server-authoritative) ---
+let v1SelectedTaskId = null;
+let v1CachedTasks = [];
+let v1ActiveView = "v1";
+
+function switchWorkspaceView(view) {
+  v1ActiveView = view;
+  const views = {
+    v1: byId("v1-tasks-panel"),
+    bridge: byId("view-bridge"),
+    quota: byId("view-quota"),
+  };
+  Object.entries(views).forEach(([k, node]) => {
+    if (node) node.hidden = k !== view;
+  });
+  document.querySelectorAll("[data-view]").forEach((btn) => {
+    btn.setAttribute("aria-selected", String(btn.dataset.view === view));
+  });
+  if (view === "quota") loadQuotaCenter();
+  if (view === "bridge") refresh();
+  if (view === "v1") loadV1Overview();
+}
+
+document.querySelectorAll("[data-view]").forEach((btn) => {
+  btn.addEventListener("click", () => switchWorkspaceView(btn.dataset.view));
+});
+
+function v1Notice(msg, tone = "") {
   const node = byId("v1-notice");
-  if (node) node.textContent = msg || "";
+  if (!node) return;
+  node.textContent = msg || "";
+  node.className = tone ? `notice-${tone}` : "";
+}
+
+function v1StatusClass(st) {
+  if (st === "VERIFIED" || st === "MERGED" || st === "AVAILABLE") return "st-ok";
+  if (st === "RUNNING" || st === "DISPATCHING" || st === "ACTIVE") return "st-run";
+  if (st === "OPEN" || st === "LOW" || st === "RECONCILING" || st === "UNKNOWN") return "st-warn";
+  if (st === "SUBMITTED") return "st-rev";
+  if (st === "FAILED" || st === "EXHAUSTED" || st === "COOLDOWN" || st === "PAUSED") return "st-bad";
+  return "";
 }
 
 async function loadV1Overview() {
   if (!authed) return;
   try {
     const data = await api("/api/v1/engine/overview");
-    renderV1Tasks(data.tasks || []);
+    v1CachedTasks = data.tasks || [];
+    renderV1Kpis(v1CachedTasks, data.pools || []);
+    renderV1Tasks(v1CachedTasks);
     renderV1Pools(data.pools || [], data.overrides || []);
     renderV1Events(data.events || []);
+    if (v1SelectedTaskId) {
+      const found = v1CachedTasks.find((t) => t.task_id === v1SelectedTaskId);
+      if (found) renderV1Selected(found);
+    } else if (v1CachedTasks.length) {
+      selectV1Task(v1CachedTasks[0]);
+    }
   } catch (err) {
-    v1Notice(`V1 状态读取失败：${err.message}`);
+    v1Notice(`V1 状态读取失败：${err.message}`, "err");
+  }
+}
+
+function renderV1Kpis(tasks, pools) {
+  const setTxt = (id, v) => { const n = byId(id); if (n) n.textContent = String(v); };
+  setTxt("kpi-total", tasks.length);
+  setTxt("nav-v1-count", tasks.length);
+  setTxt("kpi-open", tasks.filter((t) => t.status === "OPEN").length);
+  setTxt("kpi-verified", tasks.filter((t) => t.status === "VERIFIED" || t.status === "MERGED").length);
+  const gem = pools.find((p) => p.pool_id === "gemini");
+  setTxt("kpi-slot", gem ? `${gem.in_use_slots}/${gem.max_slots}` : "0/1");
+}
+
+function selectV1Task(task) {
+  v1SelectedTaskId = task.task_id;
+  if (byId("v1-ov-task-id")) byId("v1-ov-task-id").value = task.task_id;
+  if (byId("v1-merge-task-id")) byId("v1-merge-task-id").value = task.task_id;
+  if (byId("v1-merge-attempt-id")) byId("v1-merge-attempt-id").value = task.verified_attempt_id || task.active_attempt_id || "";
+  if (byId("v1-merge-commit-sha")) byId("v1-merge-commit-sha").value = task.verified_commit_sha || "";
+  if (byId("v1-merge-evidence-ref")) byId("v1-merge-evidence-ref").value = task.verified_evidence_ref || "";
+  renderV1Tasks(v1CachedTasks);
+  renderV1Selected(task);
+}
+
+function renderV1Selected(task) {
+  const box = byId("v1-selected-detail");
+  if (!box) return;
+  box.hidden = false;
+  byId("v1-sel-title").textContent = `${task.task_id.slice(0, 8)} · ${task.objective}`;
+  const pill = byId("v1-sel-status");
+  pill.textContent = task.dispatch_frozen ? `${task.status} · FROZEN` : task.status;
+  pill.className = `pill ${v1StatusClass(task.status)}`;
+
+  const order = ["OPEN", "SUBMITTED", "VERIFIED", "MERGED"];
+  const currentIdx = task.status === "MERGED" ? 3 : task.status === "VERIFIED" ? 2 : task.active_attempt_id ? 1 : 0;
+  document.querySelectorAll("#v1-sel-stepper .step-node").forEach((node) => {
+    const idx = order.indexOf(node.dataset.step);
+    node.className = "step-node" + (idx < currentIdx ? " done" : idx === currentIdx ? " active" : "");
+  });
+
+  const meta = byId("v1-sel-meta");
+  const rows = [
+    ["完整 Task ID", task.task_id],
+    ["目标仓库 / 基准 SHA", `${task.repo_ref || "未指定"} @ ${(task.base_sha || "-").slice(0, 12)}`],
+    ["白名单验证命令", task.verify_cmd_id || "未指定"],
+    ["在途 Attempt", task.active_attempt_id || "无"],
+    ["已验证 SHA", task.verified_commit_sha || "尚未通过确定性验证"],
+    ["验证证据引用", task.verified_evidence_ref || "无"],
+  ];
+  if (task.dispatch_frozen) rows.push(["冻结原因", task.freeze_reason || "历史任务默认冻结"]);
+  meta.replaceChildren(...rows.map(([k, v]) => {
+    const r = el("div", "", "kv-row");
+    r.append(el("span", k), el("code", String(v)));
+    return r;
+  }));
+
+  const dispBtn = byId("v1-sel-dispatch-btn");
+  if (dispBtn) {
+    dispBtn.disabled = task.status !== "OPEN" || Boolean(task.dispatch_frozen) || Boolean(task.active_attempt_id);
   }
 }
 
@@ -493,20 +597,29 @@ function renderV1Tasks(tasks) {
   const box = byId("v1-task-list");
   if (!box) return;
   if (!tasks.length) {
-    box.replaceChildren(el("p", "暂无 V1 任务。", "meta"));
+    box.replaceChildren(el("p", "暂无 V1 任务，在上方输入框创建第一条任务。", "meta"));
     return;
   }
   box.replaceChildren(...tasks.slice(0, 20).map((t) => {
-    const row = el("div", "", "task-item");
-    const frozenTag = t.dispatch_frozen ? " [冻结派单]" : "";
-    const verInfo = t.verified_commit_sha
-      ? ` · VERIFIED SHA: ${t.verified_commit_sha.slice(0, 12)}`
-      : "";
-    row.append(
-      el("strong", `${t.task_id.slice(0, 8)} · ${t.status}${frozenTag}`),
-      el("span", ` ${t.objective}${verInfo}`, "meta")
-    );
-    return row;
+    const card = el("div", "", "v1-task-card" + (t.task_id === v1SelectedTaskId ? " selected" : ""));
+    const head = el("div", "", "v1-task-head");
+    const pills = el("div", "", "row");
+    pills.append(el("span", t.status, `pill ${v1StatusClass(t.status)}`));
+    if (t.dispatch_frozen) pills.append(el("span", "冻结派单", "pill st-bad"));
+    if (t.verify_cmd_id) pills.append(el("code", t.verify_cmd_id));
+    head.append(el("code", t.task_id.slice(0, 8)), pills);
+
+    const obj = el("div", t.objective, "v1-task-obj");
+    const foot = el("div", "", "v1-task-foot");
+    const leftMeta = `${t.repo_ref || "local"} · base=${(t.base_sha || "-").slice(0, 7)}`;
+    const rightMeta = t.verified_commit_sha
+      ? `VERIFIED ${t.verified_commit_sha.slice(0, 10)}`
+      : (t.active_attempt_id ? `Attempt ${t.active_attempt_id.slice(0, 8)}` : "待派发");
+    foot.append(el("span", leftMeta), el("span", rightMeta, "mono"));
+
+    card.append(head, obj, foot);
+    card.addEventListener("click", () => selectV1Task(t));
+    return card;
   }));
 }
 
@@ -514,18 +627,27 @@ function renderV1Pools(pools, overrides) {
   const list = byId("v1-pool-list");
   if (!list) return;
   list.replaceChildren(...pools.map((p) => {
-    const li = el("li");
-    const exp = p.expired ? "（已过期）" : "";
-    li.append(
-      el("strong", p.pool_id),
-      el("span", ` · 有效状态: ${p.effective_availability}${exp} · 槽位: ${p.in_use_slots}/${p.max_slots}`, "meta")
-    );
+    const li = el("li", "", "pool-card");
+    const top = el("div", "", "pool-top");
+    const st = p.effective_availability || "UNKNOWN";
+    const dotCls = st === "AVAILABLE" ? "dot-ok" : st === "EXHAUSTED" || st === "COOLDOWN" ? "dot-bad" : "dot-warn";
+    const nameWrap = el("span", "", "pool-name");
+    nameWrap.append(el("span", "", `dot ${dotCls}`), el("span", ` ${p.pool_id}`));
+    top.append(nameWrap, el("span", p.expired ? `${st} (过期)` : st, `pill ${v1StatusClass(st)}`));
+
+    const pct = p.max_slots > 0 ? Math.min(100, Math.round((p.in_use_slots / p.max_slots) * 100)) : 0;
+    const track = el("div", "", "slot-bar-track");
+    const fill = el("div", "", "slot-bar-fill" + (p.max_slots === 0 ? " disabled" : pct >= 100 ? " full" : ""));
+    fill.style.width = `${p.max_slots === 0 ? 100 : pct}%`;
+    track.append(fill);
+
+    const sub = el("div", `并发槽位 ${p.in_use_slots}/${p.max_slots} · 来源 ${p.source || "default"}`, "meta");
+    li.append(top, track, sub);
     return li;
   }));
   if (overrides.length) {
-    const ovNote = el("li");
-    ovNote.append(el("span", `最近放行审计记录：${overrides.length} 条`, "meta"));
-    list.append(ovNote);
+    const note = el("li", `最近一次性审计放行：${overrides.length} 条`, "meta");
+    list.append(note);
   }
 }
 
@@ -533,22 +655,29 @@ function renderV1Events(events) {
   const list = byId("v1-event-list");
   if (!list) return;
   if (!events.length) {
-    list.replaceChildren(el("li", "暂无事件记录。", "meta"));
+    list.replaceChildren(el("li", "暂无审计事件。", "meta"));
     return;
   }
-  list.replaceChildren(...events.slice(-20).reverse().map((ev) => {
-    const li = el("li");
-    li.append(
-      el("strong", `#${ev.seq} ${ev.event_type}`),
-      el("span", ` (${ev.source}) · task=${(ev.task_id || "-").slice(0, 8)}`, "meta")
-    );
+  list.replaceChildren(...events.slice(-25).reverse().map((ev) => {
+    const tone = ev.event_type.includes("reject") || ev.event_type.includes("fail")
+      ? "ev-bad"
+      : ev.event_type.includes("passed") || ev.event_type.includes("merged")
+        ? "ev-ok"
+        : ev.event_type.includes("reconcil") || ev.event_type.includes("override")
+          ? "ev-warn"
+          : "";
+    const li = el("li", "", `event-row ${tone}`);
+    const top = el("div", "", "event-top");
+    top.append(el("strong", `#${ev.seq} ${ev.event_type}`, "mono"), el("span", ev.source, "pill"));
+    const sub = el("span", `task=${(ev.task_id || "-").slice(0, 8)} · ${ev.created_at || ""}`, "meta mono");
+    li.append(top, sub);
     return li;
   }));
 }
 
 async function v1OwnerPost(path, body) {
   const token = (byId("v1-owner-token")?.value || "").trim();
-  if (!token) throw new Error("请先在表单中输入 Owner Bearer 令牌");
+  if (!token) throw new Error("请先在右侧审批区输入 Owner Bearer 令牌");
   const res = await fetch(path, {
     method: "POST",
     headers: {
@@ -562,7 +691,12 @@ async function v1OwnerPost(path, body) {
   return data;
 }
 
-byId("v1-refresh")?.addEventListener("click", loadV1Overview);
+byId("v1-refresh")?.addEventListener("click", () => {
+  loadV1Overview();
+  if (v1ActiveView === "bridge") refresh();
+  if (v1ActiveView === "quota") loadQuotaCenter();
+});
+
 byId("v1-create-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
@@ -576,10 +710,27 @@ byId("v1-create-form")?.addEventListener("submit", async (e) => {
       },
     });
     byId("v1-create-form").reset();
-    v1Notice(`已创建 V1 任务：${created.task_id}`);
+    v1SelectedTaskId = created.task_id;
+    v1Notice(`已创建 V1 任务：${created.task_id.slice(0, 8)}`);
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`创建 V1 任务失败：${err.message}`);
+    v1Notice(`创建任务失败：${err.message}`, "err");
+  }
+});
+
+byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
+  if (!v1SelectedTaskId) return;
+  try {
+    const res = await api("/api/v1/engine/dispatch", {
+      method: "POST",
+      headers: { "Idempotency-Key": `ui-${newUuid().replace(/-/g, "").slice(0, 20)}` },
+      body: { task_id: v1SelectedTaskId, model: "gemini-neon", effort: "high" },
+    });
+    v1Notice(`派单结果：${res.outcome}（Attempt ${res.attempt?.attempt_id?.slice(0, 8) || "-"}）`);
+    await loadV1Overview();
+  } catch (err) {
+    v1Notice(`派单被门禁拦截：${err.message}`, "warn");
+    await loadV1Overview();
   }
 });
 
@@ -592,10 +743,10 @@ byId("v1-override-form")?.addEventListener("submit", async (e) => {
       account_ref: byId("v1-ov-account").value.trim(),
       reason: byId("v1-ov-reason").value.trim(),
     });
-    v1Notice(`已签发一次性审计放行：${rec.override_id}`);
+    v1Notice(`已签发一次性审计放行：${rec.override_id.slice(0, 12)}`);
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`放行失败：${err.message}`);
+    v1Notice(`放行失败：${err.message}`, "err");
   }
 });
 
@@ -613,7 +764,7 @@ byId("v1-merge-form")?.addEventListener("submit", async (e) => {
     v1Notice(`任务 ${res.task_id.slice(0, 8)} 已审批合并（${res.status}）`);
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`合并审批被服务端拒绝：${err.message}`);
+    v1Notice(`合并审批被服务端拒绝：${err.message}`, "err");
   }
 });
 
@@ -623,8 +774,10 @@ byId("v1-reconcile-btn")?.addEventListener("click", async () => {
     v1Notice(`对账扫描完成：转入 RECONCILING 的 Attempt 数 = ${(res.reconciling || []).length}`);
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`对账扫描失败：${err.message}`);
+    v1Notice(`对账扫描失败：${err.message}`, "err");
   }
 });
 
+// Trigger initial V1 load right after bootstrap login finishes
+setTimeout(() => { if (authed) loadV1Overview(); }, 350);
 setInterval(() => { if (authed) loadV1Overview(); }, 5000);
