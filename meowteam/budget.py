@@ -22,6 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .quota_center import read_quota_center
@@ -182,12 +183,19 @@ def _day_key(now: float) -> str:
     return datetime.fromtimestamp(now, timezone.utc).date().isoformat()
 
 
+def _to_decimal(value) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
 def _merge_config(config: dict | None) -> dict:
     merged = {
         "default_reserve": dict(DEFAULTS["default_reserve"]),
         "daily_cap": dict(DEFAULTS["daily_cap"]),
         "member_daily_cap": DEFAULTS["member_daily_cap"],
         "task_cap": DEFAULTS["task_cap"],
+        "deepseek_currency": "CNY",
         "targets": {},
         "assignees": dict(DEFAULT_ASSIGNEE_ENABLED),
         "approval_assignees": ["claude"],
@@ -603,6 +611,12 @@ class BudgetGate:
                 pool, cost, needs_approval, observation,
             )
             return result, None
+        if status == "exhausted" or group.get("is_available") is False:
+            result = self._result(
+                False, "QUOTA_EXHAUSTED", f"quota for {pool} reports unavailable/exhausted",
+                pool, cost, needs_approval, observation,
+            )
+            return result, None
         if status != "snapshot":
             result = self._result(
                 False, "QUOTA_STALE", f"quota observation for {pool} is stale ({status})",
@@ -610,40 +624,59 @@ class BudgetGate:
             )
             return result, None
 
-        available = self._available(pool, group)
+        if group.get("connection_status") == "NOT_CONNECTED":
+            result = self._result(
+                False, "QUOTA_UNVERIFIED",
+                f"{pool} collector account does not match agent account (NOT_CONNECTED)",
+                pool, cost, needs_approval, observation,
+            )
+            return result, None
+
+        target_currency = str(self.config.get("deepseek_currency", "CNY")).upper() if pool == "deepseek" else None
+        if pool == "deepseek" and group.get("currency") and group.get("currency") != target_currency:
+            result = self._result(
+                False, "QUOTA_UNKNOWN",
+                f"deepseek observation currency {group.get('currency')!r} does not match target {target_currency!r}",
+                pool, cost, needs_approval, observation,
+            )
+            return result, None
+
+        available = self._available(pool, group, target_currency=target_currency)
         if available is None:
             result = self._result(
                 False, "QUOTA_UNKNOWN", f"quota metric for {pool} is empty",
                 pool, cost, needs_approval, observation,
             )
             return result, None
-        if available <= 0:
+        cost_dec = _to_decimal(cost)
+        if available <= Decimal("0"):
             result = self._result(
                 False, "QUOTA_EXHAUSTED", f"quota for {pool} is exhausted",
                 pool, cost, needs_approval, observation,
             )
             return result, None
 
-        pool_reserved = self._reserved_units(now=now, pool=pool)
-        if pool_reserved + cost > available + _TOLERANCE:
+        pool_reserved = self._reserved_decimal(now=now, pool=pool)
+        if pool_reserved + cost_dec > available:
             result = self._result(
                 False, "QUOTA_EXHAUSTED",
-                f"reserved ({pool_reserved}) + estimated ({cost}) exceeds remaining quota {available} for {pool}",
+                f"reserved ({pool_reserved}) + estimated ({cost_dec}) exceeds remaining quota {available} for {pool}",
                 pool, cost, needs_approval, observation,
             )
             return result, None
 
-        if cost > float(self.config["task_cap"]) + _TOLERANCE:
+        task_cap_dec = _to_decimal(self.config["task_cap"])
+        if cost_dec > task_cap_dec:
             result = self._result(
                 False, "BUDGET_TASK",
-                f"estimated cost {cost} exceeds task cap {self.config['task_cap']}",
+                f"estimated cost {cost_dec} exceeds task cap {task_cap_dec}",
                 pool, cost, needs_approval, observation,
             )
             return result, None
 
-        member_cap = float(self.config["member_daily_cap"])
-        member_used = self._member_used(assignee, now)
-        if member_used + cost > member_cap + _TOLERANCE:
+        member_cap = _to_decimal(self.config["member_daily_cap"])
+        member_used = self._member_used_decimal(assignee, now)
+        if member_used + cost_dec > member_cap:
             result = self._result(
                 False, "BUDGET_MEMBER",
                 f"member {assignee!r} daily budget would exceed {member_cap}",
@@ -651,9 +684,9 @@ class BudgetGate:
             )
             return result, None
 
-        pool_cap = float(self.config["daily_cap"][pool])
-        pool_used = self._pool_used(pool, now)
-        if pool_used + cost > pool_cap + _TOLERANCE:
+        pool_cap = _to_decimal(self.config["daily_cap"][pool])
+        pool_used = self._pool_used_decimal(pool, now)
+        if pool_used + cost_dec > pool_cap:
             result = self._result(
                 False, "BUDGET_GLOBAL",
                 f"pool {pool} daily budget would exceed {pool_cap}",
@@ -732,21 +765,67 @@ class BudgetGate:
         }
 
     @classmethod
-    def _available(cls, pool: str, group: dict):
+    def _available(cls, pool: str, group: dict, *, target_currency: str | None = None) -> Decimal | None:
         metrics = [
             metric
             for metric in (group.get("metrics") or [])
             if metric.get("value") is not None
         ]
         if POOL_UNITS.get(pool) == "pct":
-            values = [float(metric["value"]) for metric in metrics]
+            values = [_to_decimal(metric["value"]) for metric in metrics]
             return min(values) if values else None
+        if pool == "deepseek":
+            expected_field = "balance_usd" if (target_currency or "CNY").upper() == "USD" else "balance_cny"
+            for metric in metrics:
+                if metric.get("field") == expected_field:
+                    return _to_decimal(metric["value"])
+            return None
         balances = [
-            float(metric["value"])
+            _to_decimal(metric["value"])
             for metric in metrics
             if any(hint in str(metric.get("label", "")).lower() for hint in cls._BALANCE_LABEL_HINTS)
         ]
         return min(balances) if balances else None
+
+    def _reserved_decimal(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> Decimal:
+        query = (
+            "SELECT estimated FROM reservations"
+            " WHERE state = 'reserved' AND created_at >= ?"
+        )
+        params = [_day_start(now)]
+        if pool is not None:
+            query += " AND pool = ?"
+            params.append(pool)
+        if assignee is not None:
+            query += " AND assignee = ?"
+            params.append(assignee)
+        rows = self._conn.execute(query, params).fetchall()
+        return sum((_to_decimal(row[0]) for row in rows), Decimal("0"))
+
+    def _committed_decimal(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> Decimal:
+        query = (
+            "SELECT units FROM ledger"
+            " WHERE kind = 'commit' AND at >= ?"
+        )
+        params = [_day_start(now)]
+        if pool is not None:
+            query += " AND pool = ?"
+            params.append(pool)
+        if assignee is not None:
+            query += " AND assignee = ?"
+            params.append(assignee)
+        rows = self._conn.execute(query, params).fetchall()
+        return sum((_to_decimal(row[0]) for row in rows), Decimal("0"))
+
+    def _member_used_decimal(self, assignee: str, now: float) -> Decimal:
+        return self._reserved_decimal(now=now, assignee=assignee) + self._committed_decimal(
+            now=now, assignee=assignee
+        )
+
+    def _pool_used_decimal(self, pool: str, now: float) -> Decimal:
+        return self._reserved_decimal(now=now, pool=pool) + self._committed_decimal(
+            now=now, pool=pool
+        )
 
     def _reserved_units(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> float:
         query = (

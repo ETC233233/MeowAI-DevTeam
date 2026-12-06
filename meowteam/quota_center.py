@@ -16,11 +16,14 @@ and hardened for Issue #11 + PR #12 review (B1, B3):
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
+from tempfile import mkstemp
 
 GROUPS = (
     ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
@@ -28,8 +31,9 @@ GROUPS = (
     ("antigravity_claude_gpt", "Claude 与 GPT · 共享额度", "Antigravity", "Google AI Pro",
      "Claude（按需逐单审批）、经 Owner 确认绑定关系的 Antigravity GPT",
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
-    ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
-     "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
+    ("deepseek", "DeepSeek · 钱包", "DeepSeek API", "账户钱包", "DeepSeek V4.1 Flash",
+     "DeepSeek 官方 GET /user/balance",
+     (("balance_cny", "钱包余额 (CNY)", "CNY"), ("balance_usd", "钱包余额 (USD)", "USD"), ("today_cny", "今日已用", "CNY"))),
     ("work_codex", "Work / Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
      "OpenAI 账户用量读取", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("dot", "Dot · 独立额度", "OpenAI", "未核实", "Dot（协调入口）",
@@ -79,11 +83,31 @@ def _parse_iso(raw) -> datetime | None:
     return stamp
 
 
-def _valid_metric_value(value, unit: str) -> bool:
-    if type(value) not in (int, float) or not math.isfinite(value):
-        return False
-    upper = 100 if unit == "%" else 1_000_000_000
-    return 0 <= value <= upper
+def _parse_decimal_metric(value, unit: str) -> Decimal | None:
+    """Parse a valid non-negative finite Decimal metric (accepts Decimal strings for currency)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if unit == "%":
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        dec = Decimal(str(value))
+        return dec if Decimal("0") <= dec <= Decimal("100") else None
+    # Monetary units: prefer exact string or int; allow finite float only for legacy numeric fixtures.
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dec = Decimal(text)
+        except InvalidOperation:
+            return None
+    elif type(value) in (int, float) and math.isfinite(value):
+        dec = Decimal(str(value))
+    else:
+        return None
+    if not dec.is_finite() or not (Decimal("0") <= dec <= Decimal("1000000000")):
+        return None
+    return dec
 
 
 def sign_observation(pool: str, row: dict, secret: bytes) -> str:
@@ -97,15 +121,43 @@ def sign_observation(pool: str, row: dict, secret: bytes) -> str:
     return hmac.new(bytes(secret), canonical, hashlib.sha256).hexdigest()
 
 
+def _atomic_write_json(path: Path, data: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = mkstemp(prefix=".quota-obs-", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        tmp_path.replace(target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def write_signed_observations(path: Path, observations: dict, secret: bytes) -> None:
-    """Trusted collector write helper: signs every pool row before writing JSON."""
+    """Trusted collector write helper: signs every pool row and writes atomically."""
     signed = {}
     for pool, row in observations.items():
         if isinstance(row, dict):
             signed[pool] = {**row, "signature": sign_observation(pool, row, secret)}
         else:
             signed[pool] = row
-    Path(path).write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(path, signed)
+
+
+def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> None:
+    """Atomically sign and update a single pool entry without clobbering other pools."""
+    target = Path(path)
+    existing: dict = {}
+    try:
+        if target.exists():
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+    except (OSError, ValueError):
+        existing = {}
+    existing[pool] = {**row, "signature": sign_observation(pool, row, secret)}
+    _atomic_write_json(target, existing)
 
 
 def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
@@ -187,29 +239,57 @@ def read_quota_center(
         sig_valid = _verify_signature(key, row, collector_secret)
 
         metrics = []
-        valid_fields: set[str] = set()
+        valid_fields: dict[str, Decimal] = {}
         for field, label, unit in fields:
-            value = row.get(field)
-            is_valid = checked_iso is not None and _valid_metric_value(value, unit)
-            if is_valid:
-                valid_fields.add(field)
+            dec_val = _parse_decimal_metric(row.get(field), unit) if checked_iso is not None else None
+            if dec_val is not None:
+                valid_fields[field] = dec_val
             metrics.append({
+                "field": field,
                 "label": label,
                 "unit": unit,
-                "value": value if is_valid else None,
+                "value": format(dec_val, "f") if dec_val is not None else None,
             })
 
-        required = REQUIRED_FIELDS.get(key, ())
+        if key == "deepseek":
+            currency_raw = row.get("currency")
+            currency = currency_raw.strip().upper() if isinstance(currency_raw, str) and currency_raw.strip() else "CNY"
+            required = ("balance_usd",) if currency == "USD" else ("balance_cny",)
+        else:
+            currency = None
+            required = REQUIRED_FIELDS.get(key, ())
+
         has_all_required = bool(required) and all(f in valid_fields for f in required)
+
+        # Optional DeepSeek official API fields: is_available and account_binding
+        is_available = row.get("is_available")
+        if not isinstance(is_available, bool):
+            is_available = None
+
+        binding_raw = row.get("account_binding")
+        if isinstance(binding_raw, dict):
+            matched = binding_raw.get("matched") is True and binding_raw.get("connection_status") == "CONNECTED"
+            connection_status = "CONNECTED" if matched else "NOT_CONNECTED"
+            account_binding = {
+                "api_account_id": binding_raw.get("api_account_id"),
+                "agent_account_id": binding_raw.get("agent_account_id"),
+                "matched": matched,
+                "connection_status": connection_status,
+            }
+        else:
+            account_binding = None
+            connection_status = None
 
         if ttl_invalid or expires_invalid:
             status = "invalid_ttl"
-        elif not has_all_required:
-            status = "unknown"
         elif trusted_src is None or not sig_valid:
-            status = "unverified"
+            status = "unverified" if (has_all_required or checked_iso is not None or row) else "unknown"
         elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
             status = "historical"
+        elif is_available is False:
+            status = "exhausted"
+        elif not has_all_required:
+            status = "unknown"
         else:
             status = "snapshot"
 
@@ -222,10 +302,14 @@ def read_quota_center(
             "models": models,
             "source": trusted_src,
             "source_hint": default_source_hint,
-            "checked_at": checked_iso if has_all_required else None,
-            "expires_at": expires_iso if has_all_required else None,
+            "checked_at": checked_iso if (has_all_required or is_available is False) else None,
+            "expires_at": expires_iso if (has_all_required or is_available is False) else None,
             "ttl_seconds": ttl_seconds,
             "status": status,
+            "currency": currency,
+            "is_available": is_available,
+            "account_binding": account_binding,
+            "connection_status": connection_status,
             "metrics": metrics,
         })
     return {"groups": groups}
