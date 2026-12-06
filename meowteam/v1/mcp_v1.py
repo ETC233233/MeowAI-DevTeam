@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
+import sys
 from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import httpx
 from mcp.server import MCPServer
@@ -180,10 +185,18 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--token-file", default="", help="Optional local private file containing the bound MCP token")
     args = parser.parse_args()
-    token = os.environ.get("MEOW_COCKPIT_TOKEN", "").strip()
+    token = ""
+    if args.token_file:
+        p = Path(args.token_file)
+        if not p.is_file():
+            parser.error(f"Token file not found: {p}")
+        token = p.read_text(encoding="utf-8").strip()
     if not token:
-        parser.error("Set MEOW_COCKPIT_TOKEN before starting meowteam.v1.mcp_v1")
+        token = os.environ.get("MEOW_COCKPIT_TOKEN", "").strip()
+    if not token:
+        parser.error("Set MEOW_COCKPIT_TOKEN or pass --token-file before starting meowteam.v1.mcp_v1")
     hub = CockpitHubClient(
         client_app=args.client,
         default_model=args.model,
