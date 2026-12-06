@@ -88,7 +88,7 @@ class UnifiedGateTests(unittest.TestCase):
             base_url="http://127.0.0.1:8770",
         )
         self.addCleanup(self.hub.close)
-        for attr in ("gate", "org"):
+        for attr in ("gate", "org", "v1_engine"):
             obj = getattr(self.hub.app.state, attr, None)
             if obj is not None:
                 self.addCleanup(obj.close)

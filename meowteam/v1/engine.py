@@ -1,0 +1,1323 @@
+"""V1 single-DB deterministic control engine (S1-01).
+
+Sole business writer to `tasks`, `attempts`, `sessions`, and `events`.
+All state transitions, idempotency checks, single-slot enforcement, audit overrides,
+and append-only event records commit atomically inside BEGIN IMMEDIATE transactions.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any, Callable
+from uuid import uuid4
+
+from .migrations import apply_migrations
+from .profiles import ModelProfilesRegistry, load_model_profiles
+
+ACTIVE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
+TERMINAL_ATTEMPT_STATUSES = ("VERIFIED", "FAILED", "CANCELLED")
+SUBSCRIPTION_STATES = ("AVAILABLE", "LOW", "COOLDOWN", "EXHAUSTED", "UNKNOWN")
+TRUST_LEVELS = ("L1", "L2", "L3")
+FORBIDDEN_CLIENT_STATUSES = frozenset({"VERIFIED", "MERGED", "CLOSED", "DONE"})
+
+
+class EngineError(Exception):
+    def __init__(self, status: int, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.status = int(status)
+        self.code = str(code)
+        self.detail = str(detail)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"code": self.code, "detail": self.detail}
+
+
+def _iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _canonical_hash(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _clean_text(value: Any, field: str, *, required: bool = True, max_len: int = 2000) -> str:
+    if value is None:
+        if required:
+            raise EngineError(422, "INVALID_REQUEST", f"{field} is required")
+        return ""
+    if not isinstance(value, str):
+        raise EngineError(422, "INVALID_REQUEST", f"{field} must be a string")
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise EngineError(422, "INVALID_REQUEST", f"{field} cannot be empty")
+    if len(cleaned) > max_len:
+        raise EngineError(422, "INVALID_REQUEST", f"{field} exceeds maximum length {max_len}")
+    return cleaned
+
+
+class V1ControlEngine:
+    """Single-DB V1 control engine enforcing frozen contract invariants."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        profiles: ModelProfilesRegistry | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self.profiles = profiles or load_model_profiles()
+        self._clock = clock or time.time
+        self._lock = threading.RLock()
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(
+            self.db_path,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 30000")
+            self.schema_version = apply_migrations(self._conn)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _now(self) -> float:
+        return float(self._clock())
+
+    def _now_iso(self) -> str:
+        return _iso_from_ts(self._now())
+
+    @contextmanager
+    def _tx(self):
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def _append_event(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        event_type: str,
+        source: str,
+        payload_summary: dict[str, Any],
+        task_id: str | None = None,
+        attempt_id: str | None = None,
+        session_id: str | None = None,
+        dispatch_id: str | None = None,
+        report_id: str | None = None,
+        payload_hash: str | None = None,
+        evidence_ref: str | None = None,
+    ) -> str:
+        event_id = uuid4().hex
+        conn.execute(
+            """
+            INSERT INTO events(
+                event_id, task_id, attempt_id, session_id, dispatch_id,
+                report_id, payload_hash, event_type, source, created_at,
+                payload_summary, evidence_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                task_id,
+                attempt_id,
+                session_id,
+                dispatch_id,
+                report_id,
+                payload_hash,
+                event_type,
+                source,
+                self._now_iso(),
+                json.dumps(payload_summary, ensure_ascii=False, separators=(",", ":")),
+                evidence_ref,
+            ),
+        )
+        return event_id
+
+    def _audit_rejection(
+        self,
+        *,
+        code: str,
+        detail: str,
+        source: str,
+        task_id: str | None = None,
+        attempt_id: str | None = None,
+        session_id: str | None = None,
+        dispatch_id: str | None = None,
+    ) -> None:
+        with self._tx() as conn:
+            safe_task = None
+            if task_id and conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
+                safe_task = task_id
+            safe_attempt = None
+            if attempt_id and conn.execute("SELECT 1 FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone():
+                safe_attempt = attempt_id
+            safe_session = None
+            if session_id and conn.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
+                safe_session = session_id
+            self._append_event(
+                conn,
+                event_type="audit.rejected",
+                source=source,
+                task_id=safe_task,
+                attempt_id=safe_attempt,
+                session_id=safe_session,
+                dispatch_id=dispatch_id,
+                payload_summary={"code": code, "detail": detail},
+            )
+
+    @staticmethod
+    def _task_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["acceptance_criteria"] = json.loads(d.pop("acceptance_criteria_json") or "[]")
+        d["dispatch_frozen"] = bool(d["dispatch_frozen"])
+        return d
+
+    @staticmethod
+    def _attempt_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["cancel_requested"] = bool(d["cancel_requested"])
+        return d
+
+    # ------------------------------------------------------------------ Tasks
+
+    def create_task(
+        self,
+        *,
+        actor: str,
+        objective: str,
+        context: str = "",
+        acceptance_criteria: list[str] | None = None,
+        repo_ref: str = "",
+        base_sha: str = "",
+        verify_cmd_id: str = "",
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        if actor not in ("owner", "leader"):
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner or leader can create tasks", source=actor)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 或 Leader 可创建任务")
+        obj = _clean_text(objective, "objective", max_len=600)
+        ctx = _clean_text(context, "context", required=False, max_len=12000)
+        criteria = acceptance_criteria if acceptance_criteria is not None else ["完成任务并通过确定性验证"]
+        if not isinstance(criteria, list) or not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
+            raise EngineError(422, "INVALID_REQUEST", "acceptance_criteria must be a non-empty list of strings")
+        tid = _clean_text(task_id, "task_id", required=False, max_len=64) or uuid4().hex
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks(
+                    task_id, objective, context, acceptance_criteria_json,
+                    repo_ref, base_sha, verify_cmd_id, status,
+                    active_attempt_id, dispatch_frozen, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, 0, ?, ?)
+                """,
+                (
+                    tid,
+                    obj,
+                    ctx,
+                    json.dumps([c.strip() for c in criteria], ensure_ascii=False),
+                    _clean_text(repo_ref, "repo_ref", required=False, max_len=500),
+                    _clean_text(base_sha, "base_sha", required=False, max_len=64),
+                    _clean_text(verify_cmd_id, "verify_cmd_id", required=False, max_len=128),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._append_event(
+                conn,
+                event_type="task.created",
+                source=actor,
+                task_id=tid,
+                payload_summary={"objective": obj, "repo_ref": repo_ref, "base_sha": base_sha, "verify_cmd_id": verify_cmd_id},
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
+        return self._task_dict(row)
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+        return self._task_dict(row)
+
+    def list_tasks(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tasks"
+        params: list[Any] = []
+        if status is not None:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC, task_id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 200)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._task_dict(r) for r in rows]
+
+    def list_events(self, *, task_id: str | None = None, after_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        query = "SELECT * FROM events WHERE seq > ?"
+        params: list[Any] = [int(after_seq)]
+        if task_id is not None:
+            query += " AND task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY seq ASC LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["payload_summary"] = json.loads(d["payload_summary"])
+            out.append(d)
+        return out
+
+    # --------------------------------------------------- Subscription Pool & Override
+
+    def set_pool_state(
+        self,
+        *,
+        pool_id: str,
+        availability: str,
+        max_slots: int | None = None,
+        ttl_seconds: float | None = 900.0,
+        source: str = "observation",
+    ) -> dict[str, Any]:
+        avail = availability.strip().upper()
+        if avail not in SUBSCRIPTION_STATES:
+            raise EngineError(422, "INVALID_REQUEST", f"invalid availability: {availability}")
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        expires_at = (now + float(ttl_seconds)) if (ttl_seconds is not None and avail in ("AVAILABLE", "LOW")) else None
+        with self._tx() as conn:
+            existing = conn.execute("SELECT max_slots FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
+            slots = int(max_slots) if max_slots is not None else (int(existing["max_slots"]) if existing else 1)
+            if slots < 0:
+                raise EngineError(422, "INVALID_REQUEST", "max_slots must be >= 0")
+            conn.execute(
+                """
+                INSERT INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pool_id) DO UPDATE SET
+                    availability=excluded.availability,
+                    max_slots=excluded.max_slots,
+                    checked_at=excluded.checked_at,
+                    expires_at=excluded.expires_at,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at
+                """,
+                (pool_id, avail, slots, now_iso, expires_at, source, now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="pool.state_updated",
+                source=source,
+                payload_summary={"pool_id": pool_id, "availability": avail, "max_slots": slots, "expires_at": expires_at},
+            )
+        return self.get_pool_state(pool_id)
+
+    def _effective_pool_state(self, conn: sqlite3.Connection, pool_id: str, now: float) -> dict[str, Any]:
+        row = conn.execute("SELECT * FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
+        if row is None:
+            return {
+                "pool_id": pool_id,
+                "availability": "UNKNOWN",
+                "effective_availability": "UNKNOWN",
+                "expired": False,
+                "max_slots": 0,
+                "in_use_slots": 0,
+                "checked_at": None,
+                "expires_at": None,
+                "source": "unregistered",
+            }
+        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        in_use = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM attempts WHERE pool_id=? AND status IN ({placeholders})",
+                (pool_id, *ACTIVE_ATTEMPT_STATUSES),
+            ).fetchone()[0]
+        )
+        raw_avail = str(row["availability"])
+        expires_at = row["expires_at"]
+        expired = bool(raw_avail in ("AVAILABLE", "LOW") and expires_at is not None and float(expires_at) <= now)
+        effective = "UNKNOWN" if expired else raw_avail
+        return {
+            "pool_id": pool_id,
+            "availability": raw_avail,
+            "effective_availability": effective,
+            "expired": expired,
+            "max_slots": int(row["max_slots"]),
+            "in_use_slots": in_use,
+            "checked_at": row["checked_at"],
+            "expires_at": expires_at,
+            "source": row["source"],
+        }
+
+    def get_pool_state(self, pool_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._effective_pool_state(self._conn, pool_id, self._now())
+
+    def grant_audit_override(
+        self,
+        *,
+        actor: str,
+        reason: str,
+        account_ref: str,
+        pool_id: str,
+        task_id: str,
+        ttl_seconds: float = 300.0,
+        target_attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        if actor != "owner":
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner can grant audit override", source=actor, task_id=task_id)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可执行额度审计放行")
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        clean_account = _clean_text(account_ref, "account_ref", max_len=200)
+        if ttl_seconds <= 0 or ttl_seconds > 86400:
+            raise EngineError(422, "INVALID_REQUEST", "ttl_seconds must be within (0, 86400]")
+        now = self._now()
+        override_id = uuid4().hex
+        expires_at = now + float(ttl_seconds)
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            if not conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
+                raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+            conn.execute(
+                """
+                INSERT INTO audit_overrides(
+                    override_id, actor, reason, account_ref, pool_id, task_id,
+                    target_attempt_id, expires_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (override_id, actor, clean_reason, clean_account, pool_id, task_id, target_attempt_id, expires_at, now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="gate.override_granted",
+                source=actor,
+                task_id=task_id,
+                payload_summary={
+                    "override_id": override_id,
+                    "pool_id": pool_id,
+                    "account_ref": clean_account,
+                    "reason": clean_reason,
+                    "expires_at": expires_at,
+                },
+            )
+            row = conn.execute("SELECT * FROM audit_overrides WHERE override_id=?", (override_id,)).fetchone()
+        return dict(row)
+
+    # ------------------------------------------------------------ Sessions
+
+    def bind_session(
+        self,
+        *,
+        adapter_id: str,
+        provider_account_ref: str,
+        external_session_ref: str,
+        trust_level: str,
+        requested_model: str,
+        requested_effort: str,
+        verified_model: str | None = None,
+        verified_effort: str | None = None,
+        verification_basis: str = "",
+        session_token: str | None = None,
+        token_ttl_seconds: float = 900.0,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if trust_level not in TRUST_LEVELS:
+            raise EngineError(422, "INVALID_REQUEST", f"invalid trust_level: {trust_level}")
+        # Reject binding whenever independently verifiable params contradict requested params.
+        if verified_model is not None and verified_model.strip().lower() != requested_model.strip().lower():
+            self._audit_rejection(
+                code="SESSION_MISMATCH",
+                detail=f"verified_model {verified_model} != requested_model {requested_model}",
+                source=adapter_id,
+            )
+            raise EngineError(403, "SESSION_MISMATCH", "可验证模型与请求模型不一致，拒绝会话绑定")
+        if verified_effort is not None and verified_effort.strip().lower() != requested_effort.strip().lower():
+            self._audit_rejection(
+                code="SESSION_MISMATCH",
+                detail=f"verified_effort {verified_effort} != requested_effort {requested_effort}",
+                source=adapter_id,
+            )
+            raise EngineError(403, "SESSION_MISMATCH", "可验证档位与请求档位不一致，拒绝会话绑定")
+        if trust_level == "L3" and (verified_model is None or verified_effort is None):
+            raise EngineError(422, "INVALID_REQUEST", "L3 trust requires independently verified model and effort")
+
+        sid = session_id or uuid4().hex
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest() if session_token else None
+        token_exp = (now + float(token_ttl_seconds)) if token_hash else None
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, adapter_id, provider_account_ref, external_session_ref,
+                    status, trust_level, requested_model, requested_effort,
+                    verified_model, verified_effort, verification_basis,
+                    session_token_hash, token_expires_at, last_heartbeat_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    _clean_text(adapter_id, "adapter_id", max_len=128),
+                    _clean_text(provider_account_ref, "provider_account_ref", required=False, max_len=200),
+                    _clean_text(external_session_ref, "external_session_ref", max_len=256),
+                    trust_level,
+                    requested_model.strip().lower(),
+                    requested_effort.strip().lower(),
+                    verified_model.strip().lower() if verified_model is not None else None,
+                    verified_effort.strip().lower() if verified_effort is not None else None,
+                    _clean_text(verification_basis, "verification_basis", required=False, max_len=500),
+                    token_hash,
+                    token_exp,
+                    now,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._append_event(
+                conn,
+                event_type="session.bound",
+                source=adapter_id,
+                session_id=sid,
+                payload_summary={
+                    "adapter_id": adapter_id,
+                    "trust_level": trust_level,
+                    "requested_model": requested_model,
+                    "requested_effort": requested_effort,
+                    "verified_model": verified_model,
+                    "verified_effort": verified_effort,
+                },
+            )
+            row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        return dict(row)
+
+    def mark_session_lost(self, *, session_id: str, reason: str, source: str = "bridge") -> dict[str, Any]:
+        """Mark session LOST without auto-failing or re-dispatching active attempts."""
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if row is None:
+                raise EngineError(404, "NOT_FOUND", f"session not found: {session_id}")
+            conn.execute(
+                "UPDATE sessions SET status='LOST', updated_at=? WHERE session_id=?",
+                (now_iso, session_id),
+            )
+            self._append_event(
+                conn,
+                event_type="session.lost",
+                source=source,
+                session_id=session_id,
+                payload_summary={"reason": reason},
+            )
+            updated = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        return dict(updated)
+
+    # ------------------------------------------------------------ Dispatch & Lease
+
+    def dispatch_attempt(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        dispatch_id: str,
+        model: str = "gemini-neon",
+        effort: str | None = None,
+        workspace_path: str | None = None,
+        lease_seconds: float = 300.0,
+        override_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        if actor not in ("owner", "leader", "scheduler"):
+            self._audit_rejection(code="AUTH_FAILED", detail="unauthorized dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
+            raise EngineError(403, "AUTH_FAILED", "无权派单")
+        clean_dispatch_id = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        if lease_seconds <= 0:
+            raise EngineError(422, "INVALID_REQUEST", "lease_seconds must be positive")
+
+        try:
+            profile, resolved_effort = self.profiles.resolve_for_dispatch(model, effort)
+        except ValueError as exc:
+            msg = str(exc)
+            code = msg.split(":", 1)[0]
+            status = 403 if code in ("MODEL_PAUSED", "ROUTE_NOT_ENABLED_IN_STAGE_1") else 422
+            self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+            raise EngineError(status, code, msg) from exc
+
+        req_hash = _canonical_hash(
+            {
+                "task_id": task_id,
+                "model_id": profile.model_id,
+                "effort": resolved_effort,
+                "workspace_path": workspace_path or "",
+            }
+        )
+
+        reject_info: tuple[int, str, str] | None = None
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            # 1. Dispatch idempotency check (persisted before external side-effects)
+            existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_dispatch_id,)).fetchone()
+            if existing is not None:
+                if existing["request_hash"] == req_hash:
+                    return {"outcome": "ALREADY_ACCEPTED", "attempt": self._attempt_dict(existing)}
+                reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
+            else:
+                task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                if task_row is None:
+                    reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
+                elif task_row["status"] != "OPEN":
+                    reject_info = (409, "TASK_NOT_OPEN", f"task status is {task_row['status']}, cannot dispatch")
+                elif int(task_row["dispatch_frozen"]) == 1:
+                    reject_info = (409, "DISPATCH_FROZEN", task_row["freeze_reason"] or "historical task dispatch is frozen")
+                elif task_row["active_attempt_id"] is not None:
+                    reject_info = (409, "ATTEMPT_IN_FLIGHT", "task already has an active or reconciling attempt")
+                else:
+                    pool = self._effective_pool_state(conn, profile.pool, now)
+                    eff_avail = pool["effective_availability"]
+                    used_override_id: str | None = None
+
+                    if eff_avail == "COOLDOWN":
+                        reject_info = (409, "QUOTA_COOLDOWN", f"pool {profile.pool} is in COOLDOWN")
+                    elif eff_avail == "EXHAUSTED":
+                        reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
+                    elif eff_avail == "UNKNOWN":
+                        if not override_id:
+                            code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                        else:
+                            ov = conn.execute(
+                                "SELECT * FROM audit_overrides WHERE override_id=?",
+                                (override_id,),
+                            ).fetchone()
+                            if (
+                                ov is None
+                                or ov["consumed_at"] is not None
+                                or ov["pool_id"] != profile.pool
+                                or ov["task_id"] != task_id
+                                or float(ov["expires_at"]) <= now
+                            ):
+                                reject_info = (403, "OVERRIDE_INVALID", "audit override missing, expired, mismatched, or already consumed")
+                            else:
+                                used_override_id = ov["override_id"]
+
+                    if reject_info is None:
+                        if pool["in_use_slots"] >= pool["max_slots"]:
+                            reject_info = (
+                                409,
+                                "SLOT_OCCUPIED",
+                                f"pool {profile.pool} concurrency slots full ({pool['in_use_slots']}/{pool['max_slots']})",
+                            )
+
+                    if reject_info is None and session_id is not None:
+                        srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                        if srow is None or srow["status"] != "ACTIVE":
+                            reject_info = (403, "SESSION_MISMATCH", "session missing or not ACTIVE")
+
+                    if reject_info is None:
+                        attempt_id = uuid4().hex
+                        conn.execute(
+                            """
+                            INSERT INTO attempts(
+                                attempt_id, task_id, session_id, dispatch_id, request_hash,
+                                pool_id, model_id, effort, status, cancel_requested,
+                                workspace_path, lease_expires_at, infra_heartbeat_at,
+                                override_id, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                attempt_id,
+                                task_id,
+                                session_id,
+                                clean_dispatch_id,
+                                req_hash,
+                                profile.pool,
+                                profile.model_id,
+                                resolved_effort,
+                                workspace_path,
+                                now + float(lease_seconds),
+                                now,
+                                used_override_id,
+                                now_iso,
+                                now_iso,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET active_attempt_id=?, updated_at=? WHERE task_id=?",
+                            (attempt_id, now_iso, task_id),
+                        )
+                        if used_override_id is not None:
+                            conn.execute(
+                                "UPDATE audit_overrides SET consumed_at=?, consumed_attempt_id=? WHERE override_id=?",
+                                (now_iso, attempt_id, used_override_id),
+                            )
+                        self._append_event(
+                            conn,
+                            event_type="attempt.dispatched",
+                            source=actor,
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            session_id=session_id,
+                            dispatch_id=clean_dispatch_id,
+                            payload_summary={
+                                "pool_id": profile.pool,
+                                "model_id": profile.model_id,
+                                "effort": resolved_effort,
+                                "override_id": used_override_id,
+                            },
+                        )
+                        created = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                        return {"outcome": "ACCEPTED", "attempt": self._attempt_dict(created)}
+
+        status_code, err_code, err_detail = reject_info
+        self._audit_rejection(code=err_code, detail=err_detail, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+        raise EngineError(status_code, err_code, err_detail)
+
+    def attach_attempt_session(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        session_id: str,
+        source: str = "bridge",
+    ) -> dict[str, Any]:
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        reject_info: tuple[int, str, str] | None = None
+        with self._tx() as conn:
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?", (attempt_id, dispatch_id)).fetchone()
+            if att is None:
+                reject_info = (404, "NOT_FOUND", "attempt/dispatch_id not found")
+            else:
+                sess = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                if sess is None or sess["status"] != "ACTIVE":
+                    reject_info = (403, "SESSION_MISMATCH", "session not found or not ACTIVE")
+                elif att["session_id"] is not None and att["session_id"] != session_id:
+                    reject_info = (403, "SESSION_MISMATCH", "attempt already bound to a different session")
+                else:
+                    next_status = "RUNNING" if att["status"] == "DISPATCHING" else att["status"]
+                    conn.execute(
+                        "UPDATE attempts SET session_id=?, status=?, infra_heartbeat_at=?, updated_at=? WHERE attempt_id=?",
+                        (session_id, next_status, now, now_iso, attempt_id),
+                    )
+                    self._append_event(
+                        conn,
+                        event_type="attempt.session_attached",
+                        source=source,
+                        task_id=att["task_id"],
+                        attempt_id=attempt_id,
+                        session_id=session_id,
+                        dispatch_id=dispatch_id,
+                        payload_summary={"status": next_status, "trust_level": sess["trust_level"]},
+                    )
+                    updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                    return self._attempt_dict(updated)
+        st, cd, dt = reject_info
+        self._audit_rejection(code=cd, detail=dt, source=source, attempt_id=attempt_id, session_id=session_id, dispatch_id=dispatch_id)
+        raise EngineError(st, cd, dt)
+
+    def record_infra_heartbeat(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        extend_lease_seconds: float = 300.0,
+        source: str = "bridge",
+    ) -> dict[str, Any]:
+        """Infrastructure keepalive (separate from model task progress)."""
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?", (attempt_id, dispatch_id)).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found")
+            if att["status"] not in ("DISPATCHING", "RUNNING"):
+                raise EngineError(409, "INVALID_STATE", f"cannot heartbeat attempt in status {att['status']}")
+            conn.execute(
+                "UPDATE attempts SET infra_heartbeat_at=?, lease_expires_at=?, updated_at=? WHERE attempt_id=?",
+                (now, now + float(extend_lease_seconds), now_iso, attempt_id),
+            )
+            if att["session_id"]:
+                conn.execute(
+                    "UPDATE sessions SET last_heartbeat_at=?, updated_at=? WHERE session_id=?",
+                    (now, now_iso, att["session_id"]),
+                )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return self._attempt_dict(updated)
+
+    # ------------------------------------------------- Client Reports (Max SUBMITTED)
+
+    def receive_client_report(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        report_id: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        commit_sha: str | None = None,
+        evidence_ref: str | None = None,
+        session_id: str | None = None,
+        source: str = "client",
+    ) -> dict[str, Any]:
+        clean_report_id = _clean_text(report_id, "report_id", max_len=128)
+        ev_type = _clean_text(event_type, "event_type", max_len=64).upper()
+        body = payload if isinstance(payload, dict) else {}
+
+        # Role boundary: clients/bridges can NEVER advance status to VERIFIED/MERGED/CLOSED/DONE.
+        if ev_type in FORBIDDEN_CLIENT_STATUSES or str(body.get("status", "")).upper() in FORBIDDEN_CLIENT_STATUSES:
+            self._audit_rejection(
+                code="FORBIDDEN_ROLE_TRANSITION",
+                detail=f"client cannot transition task/attempt to {ev_type}",
+                source=source,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                session_id=session_id,
+                dispatch_id=dispatch_id,
+            )
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "客户端最高仅可回报至 SUBMITTED，无权宣布验证通过或合并")
+
+        if ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED"):
+            raise EngineError(422, "INVALID_REQUEST", f"unsupported client report event_type: {ev_type}")
+
+        payload_hash = _canonical_hash(
+            {"event_type": ev_type, "payload": body, "commit_sha": commit_sha or "", "evidence_ref": evidence_ref or ""}
+        )
+
+        reject_info: tuple[int, str, str] | None = None
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
+                (attempt_id, task_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                reject_info = (404, "NOT_FOUND", "attempt/task/dispatch triplet not found")
+            else:
+                # Duplicate / conflict check on (task_id, attempt_id, dispatch_id, report_id)
+                dup = conn.execute(
+                    """
+                    SELECT payload_hash FROM events
+                    WHERE task_id=? AND attempt_id=? AND dispatch_id=? AND report_id=?
+                    """,
+                    (task_id, attempt_id, dispatch_id, clean_report_id),
+                ).fetchone()
+                if dup is not None:
+                    if dup["payload_hash"] == payload_hash:
+                        return {"outcome": "DUPLICATE", "attempt": self._attempt_dict(att)}
+                    reject_info = (409, "IDEMPOTENCY_CONFLICT", "report_id reused with different payload")
+
+                if reject_info is None and att["session_id"] is not None and session_id is not None and att["session_id"] != session_id:
+                    reject_info = (403, "SESSION_MISMATCH", "report session_id does not match attempt session_id")
+
+                if reject_info is None:
+                    if att["status"] in TERMINAL_ATTEMPT_STATUSES:
+                        reject_info = (409, "INVALID_STATE", f"attempt already terminal: {att['status']}")
+                    elif ev_type == "SUBMITTED":
+                        sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
+                        if not sha:
+                            reject_info = (422, "INVALID_REQUEST", "SUBMITTED report requires commit_sha")
+                        elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
+                            reject_info = (409, "INVALID_STATE", f"cannot submit from {att['status']}")
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE attempts
+                                SET status='SUBMITTED', commit_sha=?, evidence_ref=?, task_progress_at=?, updated_at=?
+                                WHERE attempt_id=?
+                                """,
+                                (sha, evidence_ref, now, now_iso, attempt_id),
+                            )
+                    elif ev_type == "PROGRESS":
+                        if att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
+                            reject_info = (409, "INVALID_STATE", f"cannot report progress from {att['status']}")
+                        else:
+                            conn.execute(
+                                "UPDATE attempts SET status='RUNNING', task_progress_at=?, updated_at=? WHERE attempt_id=?",
+                                (now, now_iso, attempt_id),
+                            )
+                    elif ev_type == "FAILED":
+                        reason = str(body.get("reason") or "client_failed")
+                        conn.execute(
+                            """
+                            UPDATE attempts
+                            SET status='FAILED', failure_reason=?, evidence_ref=COALESCE(?, evidence_ref), updated_at=?
+                            WHERE attempt_id=?
+                            """,
+                            (reason, evidence_ref, now_iso, attempt_id),
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                            (now_iso, task_id, attempt_id),
+                        )
+                    elif ev_type == "CANCELLED":
+                        reason = str(body.get("reason") or "confirmed_cancelled")
+                        conn.execute(
+                            """
+                            UPDATE attempts
+                            SET status='CANCELLED', failure_reason=?, updated_at=?
+                            WHERE attempt_id=?
+                            """,
+                            (reason, now_iso, attempt_id),
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                            (now_iso, task_id, attempt_id),
+                        )
+
+                if reject_info is None:
+                    self._append_event(
+                        conn,
+                        event_type=f"client.{ev_type.lower()}",
+                        source=source,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        session_id=session_id or att["session_id"],
+                        dispatch_id=dispatch_id,
+                        report_id=clean_report_id,
+                        payload_hash=payload_hash,
+                        payload_summary={"event_type": ev_type, "commit_sha": commit_sha, **body},
+                        evidence_ref=evidence_ref,
+                    )
+                    updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                    return {"outcome": "RECORDED", "attempt": self._attempt_dict(updated)}
+
+        st, cd, dt = reject_info
+        self._audit_rejection(code=cd, detail=dt, source=source, task_id=task_id, attempt_id=attempt_id, session_id=session_id, dispatch_id=dispatch_id)
+        raise EngineError(st, cd, dt)
+
+    # ---------------------------------------------- Timeout, Cancel & Reconciliation
+
+    def reconcile_timeouts(self) -> list[dict[str, Any]]:
+        """Move timed-out DISPATCHING/RUNNING attempts into RECONCILING while retaining slot & dispatch_id."""
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        moved: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM attempts
+                WHERE status IN ('DISPATCHING', 'RUNNING')
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= ?
+                """,
+                (now,),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=?",
+                    (now_iso, row["attempt_id"]),
+                )
+                self._append_event(
+                    conn,
+                    event_type="attempt.reconciling",
+                    source="engine",
+                    task_id=row["task_id"],
+                    attempt_id=row["attempt_id"],
+                    session_id=row["session_id"],
+                    dispatch_id=row["dispatch_id"],
+                    payload_summary={"previous_status": row["status"], "reason": "lease_timeout"},
+                )
+                updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (row["attempt_id"],)).fetchone()
+                moved.append(self._attempt_dict(updated))
+        return moved
+
+    def request_cancel(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Record CANCEL_REQUESTED without releasing slot; only confirmed CANCELLED ends the attempt."""
+        if actor not in ("owner", "leader", "engine"):
+            self._audit_rejection(code="AUTH_FAILED", detail="unauthorized cancel request", source=actor, task_id=task_id, attempt_id=attempt_id)
+            raise EngineError(403, "AUTH_FAILED", "无权请求取消")
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
+                (attempt_id, task_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found")
+            if att["status"] in TERMINAL_ATTEMPT_STATUSES:
+                return {"outcome": att["status"], "attempt": self._attempt_dict(att)}
+            conn.execute(
+                "UPDATE attempts SET cancel_requested=1, updated_at=? WHERE attempt_id=?",
+                (now_iso, attempt_id),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.cancel_requested",
+                source=actor,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=dispatch_id,
+                payload_summary={"reason": clean_reason},
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return {"outcome": "CANCEL_REQUESTED", "attempt": self._attempt_dict(updated)}
+
+    def resolve_reconciliation(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        observed_status: str,
+        commit_sha: str | None = None,
+        evidence_ref: str | None = None,
+        reason: str = "",
+        extend_lease_seconds: float = 300.0,
+        source: str = "adapter_status",
+    ) -> dict[str, Any]:
+        obs = observed_status.strip().upper()
+        if obs not in ("RUNNING", "SUBMITTED", "FAILED", "CANCELLED", "UNKNOWN"):
+            raise EngineError(422, "INVALID_REQUEST", f"invalid observed_status: {observed_status}")
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found")
+            if att["status"] != "RECONCILING":
+                raise EngineError(409, "INVALID_STATE", f"attempt is {att['status']}, not RECONCILING")
+            if obs == "UNKNOWN":
+                # Keep RECONCILING and hold slot; never auto-redispatch.
+                self._append_event(
+                    conn,
+                    event_type="attempt.reconcile_unknown",
+                    source=source,
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=dispatch_id,
+                    payload_summary={"observed_status": "UNKNOWN", "reason": reason},
+                )
+            elif obs == "RUNNING":
+                conn.execute(
+                    "UPDATE attempts SET status='RUNNING', lease_expires_at=?, infra_heartbeat_at=?, updated_at=? WHERE attempt_id=?",
+                    (now + float(extend_lease_seconds), now, now_iso, attempt_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type="attempt.reconciled_running",
+                    source=source,
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=dispatch_id,
+                    payload_summary={"observed_status": "RUNNING"},
+                )
+            elif obs == "SUBMITTED":
+                sha = _clean_text(commit_sha, "commit_sha", max_len=64)
+                conn.execute(
+                    "UPDATE attempts SET status='SUBMITTED', commit_sha=?, evidence_ref=?, updated_at=? WHERE attempt_id=?",
+                    (sha, evidence_ref, now_iso, attempt_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type="attempt.reconciled_submitted",
+                    source=source,
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=dispatch_id,
+                    payload_summary={"commit_sha": sha},
+                    evidence_ref=evidence_ref,
+                )
+            else:
+                # Confirmed FAILED or CANCELLED releases slot while keeping task OPEN.
+                conn.execute(
+                    "UPDATE attempts SET status=?, failure_reason=?, updated_at=? WHERE attempt_id=?",
+                    (obs, reason or f"reconciled_{obs.lower()}", now_iso, attempt_id),
+                )
+                conn.execute(
+                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                    (now_iso, att["task_id"], attempt_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type=f"attempt.reconciled_{obs.lower()}",
+                    source=source,
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=dispatch_id,
+                    payload_summary={"observed_status": obs, "reason": reason},
+                )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return self._attempt_dict(updated)
+
+    # ---------------------------------------------- Deterministic Verifier & Owner
+
+    def record_verification(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        attempt_id: str,
+        commit_sha: str,
+        verify_cmd_id: str,
+        exit_code: int,
+        evidence_ref: str,
+        log_summary: str = "",
+    ) -> dict[str, Any]:
+        if actor != "verifier":
+            self._audit_rejection(
+                code="FORBIDDEN_ROLE_TRANSITION",
+                detail="only local deterministic verifier can record verification results",
+                source=actor,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "仅本地确定性 Verifier 可提交验证结果")
+        sha = _clean_text(commit_sha, "commit_sha", max_len=64)
+        cmd_id = _clean_text(verify_cmd_id, "verify_cmd_id", max_len=128)
+        ev_ref = _clean_text(evidence_ref, "evidence_ref", max_len=500)
+        now_iso = self._now_iso()
+        reject_info: tuple[int, str, str] | None = None
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND task_id=?", (attempt_id, task_id)).fetchone()
+            if task is None or att is None:
+                reject_info = (404, "NOT_FOUND", "task or attempt not found")
+            elif att["status"] != "SUBMITTED":
+                reject_info = (409, "INVALID_STATE", f"attempt must be SUBMITTED before verification, got {att['status']}")
+            elif att["commit_sha"] != sha:
+                reject_info = (409, "SHA_MISMATCH", f"verifier SHA {sha} != submitted SHA {att['commit_sha']}")
+            elif task["verify_cmd_id"] and task["verify_cmd_id"] != cmd_id:
+                reject_info = (409, "VERIFY_CMD_MISMATCH", f"verify_cmd_id {cmd_id} != expected {task['verify_cmd_id']}")
+            else:
+                if int(exit_code) == 0:
+                    conn.execute(
+                        "UPDATE attempts SET status='VERIFIED', evidence_ref=?, updated_at=? WHERE attempt_id=?",
+                        (ev_ref, now_iso, attempt_id),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status='VERIFIED', active_attempt_id=NULL,
+                            verified_attempt_id=?, verified_commit_sha=?, verified_evidence_ref=?,
+                            updated_at=?
+                        WHERE task_id=?
+                        """,
+                        (attempt_id, sha, ev_ref, now_iso, task_id),
+                    )
+                    self._append_event(
+                        conn,
+                        event_type="verification.passed",
+                        source="verifier",
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        session_id=att["session_id"],
+                        dispatch_id=att["dispatch_id"],
+                        payload_summary={"commit_sha": sha, "verify_cmd_id": cmd_id, "exit_code": 0, "log_summary": log_summary},
+                        evidence_ref=ev_ref,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE attempts
+                        SET status='FAILED', evidence_ref=?, failure_reason=?, updated_at=?
+                        WHERE attempt_id=?
+                        """,
+                        (ev_ref, f"verifier_exit_{int(exit_code)}", now_iso, attempt_id),
+                    )
+                    conn.execute(
+                        "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                        (now_iso, task_id, attempt_id),
+                    )
+                    self._append_event(
+                        conn,
+                        event_type="verification.failed",
+                        source="verifier",
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        session_id=att["session_id"],
+                        dispatch_id=att["dispatch_id"],
+                        payload_summary={"commit_sha": sha, "verify_cmd_id": cmd_id, "exit_code": int(exit_code), "log_summary": log_summary},
+                        evidence_ref=ev_ref,
+                    )
+                t_out = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                a_out = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                return {"task": self._task_dict(t_out), "attempt": self._attempt_dict(a_out)}
+
+        st, cd, dt = reject_info
+        self._audit_rejection(code=cd, detail=dt, source=actor, task_id=task_id, attempt_id=attempt_id)
+        raise EngineError(st, cd, dt)
+
+    def approve_merge(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        attempt_id: str,
+        commit_sha: str,
+        evidence_ref: str,
+        merged_sha: str,
+        reason: str = "Owner approved merge",
+    ) -> dict[str, Any]:
+        if actor != "owner":
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner can approve merge", source=actor, task_id=task_id, attempt_id=attempt_id)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可审批合并")
+        clean_merged_sha = _clean_text(merged_sha, "merged_sha", max_len=64)
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        reject_info: tuple[int, str, str] | None = None
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                reject_info = (404, "NOT_FOUND", "task not found")
+            elif task["status"] != "VERIFIED":
+                reject_info = (409, "TASK_NOT_VERIFIED", f"merge requires VERIFIED task, got {task['status']}")
+            elif (
+                task["verified_attempt_id"] != attempt_id
+                or task["verified_commit_sha"] != commit_sha
+                or task["verified_evidence_ref"] != evidence_ref
+            ):
+                reject_info = (409, "STALE_APPROVAL", "approval binding does not match latest verified attempt/SHA/evidence")
+            else:
+                approval_id = uuid4().hex
+                conn.execute(
+                    """
+                    INSERT INTO approvals(
+                        approval_id, task_id, attempt_id, commit_sha, evidence_ref,
+                        action, actor, reason, merged_sha, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'MERGE', ?, ?, ?, ?)
+                    """,
+                    (approval_id, task_id, attempt_id, commit_sha, evidence_ref, actor, clean_reason, clean_merged_sha, now_iso),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status='MERGED', merged_sha=?, updated_at=? WHERE task_id=?",
+                    (clean_merged_sha, now_iso, task_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type="task.merged",
+                    source=actor,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    payload_summary={
+                        "approval_id": approval_id,
+                        "commit_sha": commit_sha,
+                        "merged_sha": clean_merged_sha,
+                        "reason": clean_reason,
+                    },
+                    evidence_ref=evidence_ref,
+                )
+                updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                return self._task_dict(updated)
+
+        st, cd, dt = reject_info
+        self._audit_rejection(code=cd, detail=dt, source=actor, task_id=task_id, attempt_id=attempt_id)
+        raise EngineError(st, cd, dt)
+
+    def close_task(self, *, actor: str, task_id: str, close_reason: str) -> dict[str, Any]:
+        if actor != "owner":
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner can close tasks", source=actor, task_id=task_id)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可关闭任务")
+        reason = _clean_text(close_reason, "close_reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise EngineError(404, "NOT_FOUND", "task not found")
+            if task["status"] not in ("OPEN", "VERIFIED"):
+                raise EngineError(409, "INVALID_STATE", f"cannot close task in status {task['status']}")
+            if task["active_attempt_id"] is not None:
+                raise EngineError(409, "ATTEMPT_IN_FLIGHT", "cannot close task while an attempt is still in-flight")
+            conn.execute(
+                "UPDATE tasks SET status='CLOSED', close_reason=?, updated_at=? WHERE task_id=?",
+                (reason, now_iso, task_id),
+            )
+            self._append_event(
+                conn,
+                event_type="task.closed",
+                source=actor,
+                task_id=task_id,
+                payload_summary={"close_reason": reason},
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return self._task_dict(updated)
+
+    def unfreeze_task(self, *, actor: str, task_id: str, reason: str) -> dict[str, Any]:
+        """Explicitly allow Owner to re-authorize a frozen legacy OPEN task for a new Attempt."""
+        if actor != "owner":
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner can unfreeze tasks", source=actor, task_id=task_id)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可解冻历史任务派单资格")
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise EngineError(404, "NOT_FOUND", "task not found")
+            if task["status"] != "OPEN":
+                raise EngineError(409, "INVALID_STATE", "only OPEN tasks can be unfrozen")
+            conn.execute(
+                "UPDATE tasks SET dispatch_frozen=0, freeze_reason=NULL, updated_at=? WHERE task_id=?",
+                (now_iso, task_id),
+            )
+            self._append_event(
+                conn,
+                event_type="task.unfrozen",
+                source=actor,
+                task_id=task_id,
+                payload_summary={"reason": clean_reason},
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return self._task_dict(updated)
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if row is None:
+            raise EngineError(404, "NOT_FOUND", f"attempt not found: {attempt_id}")
+        return self._attempt_dict(row)
+
+    def list_attempts(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = "SELECT * FROM attempts"
+        params: list[Any] = []
+        if task_id is not None:
+            query += " WHERE task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 200)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._attempt_dict(r) for r in rows]
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        if row is None:
+            raise EngineError(404, "NOT_FOUND", f"session not found: {session_id}")
+        return dict(row)
