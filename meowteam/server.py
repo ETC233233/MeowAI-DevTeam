@@ -107,7 +107,7 @@ def integer(request, name, default, lower, upper):
     return value
 
 
-def build_app(data_dir: Path, config: Config, *, port=8765, archive=False):
+def build_app(data_dir: Path, config: Config, *, port=8765, archive=False, v1_engine=None, agentapi_client=None):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -115,8 +115,22 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False):
         data_dir.mkdir(parents=True, exist_ok=True)
         with instance_lock(data_dir / ".instance.lock"):
             app.state.tokens = credentials(data_dir / "roles.local.json")
+            from .v1.engine import V1ControlEngine
+            from .v1.neon_bridge import NeonBridgeAdapter
+
             app.state.store = Store(data_dir / "meowteam.sqlite3")
             app.state.runner = Runner(app.state.store, GitWorkspace(data_dir), config, MockAdapter())
+            owns_v1_engine = False
+            effective_v1_engine = v1_engine
+            if effective_v1_engine is None and config.mode == "bridge" and not archive:
+                effective_v1_engine = V1ControlEngine(data_dir / "meowai_v1.sqlite3")
+                owns_v1_engine = True
+            app.state.v1_engine = effective_v1_engine
+            app.state.neon_bridge = (
+                NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client)
+                if effective_v1_engine is not None
+                else None
+            )
             worker = None if archive else asyncio.create_task(app.state.runner.worker())
             try:
                 yield
@@ -125,6 +139,8 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False):
                     worker.cancel()
                     with suppress(asyncio.CancelledError):
                         await worker
+                if owns_v1_engine and effective_v1_engine is not None:
+                    effective_v1_engine.close()
 
     async def problem_handler(request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status)
@@ -219,17 +235,44 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False):
     async def stylesheet(request):
         return FileResponse(STATIC / "style.css", media_type="text/css")
 
-    app = Starlette(lifespan=lifespan, exception_handlers={Problem: problem_handler}, routes=[
-        Route("/", index), Route("/app.js", script), Route("/style.css", stylesheet),
-        Route("/health", health), Route("/api/v1/me", whoami),
-        Route("/api/v1/tasks", tasks, methods=["GET", "POST"]),
-        Route("/api/v1/tasks/{task_id}", task),
-        Route("/api/v1/events", events), Route("/api/v1/tasks/{task_id}/events", events),
-        Route("/api/v1/tasks/{task_id}/verdict/{stage}", verdict, methods=["POST"]),
-        Route("/api/v1/tasks/{task_id}/decision", decide, methods=["POST"]),
-        Route("/api/v1/agent/claim", claim, methods=["POST"]),
-        Route("/api/v1/agent/tasks/{task_id}/outcome", outcome, methods=["POST"]),
-    ])
+    from .v1.bridge_routes import build_bridge_v1_routes
+    from .v1.engine import EngineError as V1EngineError
+
+    def require_bridge_mode():
+        if config.mode != "bridge" or archive:
+            raise Problem(409, "V1 真实桥通道仅在可写 bridge 模式下可用")
+
+    def get_neon_adapter(request: Request):
+        adapter = getattr(request.app.state, "neon_bridge", None)
+        if adapter is None:
+            raise Problem(503, "8766 V1 Neon 桥适配器未初始化")
+        return adapter
+
+    bridge_v1_routes = build_bridge_v1_routes(
+        get_adapter=get_neon_adapter,
+        require_control_actor=actor,
+        require_bridge_mode=require_bridge_mode,
+    )
+
+    app = Starlette(
+        lifespan=lifespan,
+        exception_handlers={
+            Problem: problem_handler,
+            V1EngineError: lambda _, e: JSONResponse(e.to_dict(), status_code=e.status),
+        },
+        routes=[
+            Route("/", index), Route("/app.js", script), Route("/style.css", stylesheet),
+            Route("/health", health), Route("/api/v1/me", whoami),
+            Route("/api/v1/tasks", tasks, methods=["GET", "POST"]),
+            Route("/api/v1/tasks/{task_id}", task),
+            Route("/api/v1/events", events), Route("/api/v1/tasks/{task_id}/events", events),
+            Route("/api/v1/tasks/{task_id}/verdict/{stage}", verdict, methods=["POST"]),
+            Route("/api/v1/tasks/{task_id}/decision", decide, methods=["POST"]),
+            Route("/api/v1/agent/claim", claim, methods=["POST"]),
+            Route("/api/v1/agent/tasks/{task_id}/outcome", outcome, methods=["POST"]),
+            *bridge_v1_routes,
+        ],
+    )
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     async def localhost_only(request: Request, call_next):
