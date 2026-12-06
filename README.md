@@ -35,6 +35,12 @@
 
 用 `-DataDir` 给两种模式使用不同的数据目录，可独立演练。协议、端点、权限、GitHub 接口设计和候选组长对比载于[架构与接入计划](ARCHITECTURE.md)。
 
+## 服务端 Budget Gate（Issue #11）
+
+* 正式队列领取路径（`POST /api/v1/agent/claim` / `Store.claim`）默认接入 fail-closed 服务端 Budget Gate。生产启动时必须由 Owner/协调员通过受控采集器提供最新 `quota_observations.json`，缺少合法来源、缺失必需额度窗口、过期或非法 TTL 一律拒绝（无 fallback allow）。
+* 策略默认状态：`gemini-hydrogen` 服务端暂停、`codex` 默认禁用、`claude` 需 Owner 逐单一次性审批、`gpt` 无 Owner 确认的 `account_bindings` 证据时 fail-closed 拒绝、`deepseek` 仅可创建充值提醒。
+* **计账口径说明**：当前 `Store.complete()` 不接收真实厂商 token/费用回报，真实模型 Provider 仍为 **`NOT_CONNECTED`**；因此 `budget.sqlite3` 与 `GET /api/v1/budget` 中的 `committed` 均为**按预留估算值记账（`estimated_reservation_units`）**，不可视作真实 token 或金额消耗。
+
 ## 运行测试
 
 ```powershell

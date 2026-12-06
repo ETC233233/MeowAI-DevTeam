@@ -23,38 +23,38 @@ def _write_obs(path: Path, payload: dict) -> None:
 
 def _fresh_obs(*, now: datetime | None = None, gemini_pct: float = 80.0,
                claude_pct: float = 80.0, deepseek_cny: float = 50.0,
-               codex_pct: float = 80.0, gpt_shared: bool = False) -> dict:
+               codex_pct: float = 80.0, include_json_account_evidence: bool = False) -> dict:
     now = now or datetime.now(timezone.utc)
     iso = now.isoformat()
     antigravity_row = {
         "checked_at": iso,
-        "source": "antigravity:usage-snapshot",
+        "source": "collector:antigravity_usage",
         "five_hour_pct": claude_pct,
         "weekly_pct": claude_pct,
     }
-    if gpt_shared:
+    if include_json_account_evidence:
         antigravity_row["account_evidence"] = {
             "verified": True,
-            "account_id": "ag-acct-verified-1",
+            "account_id": "forged-json-claim",
             "members": ["claude", "gpt"],
         }
     return {
         "gemini": {
             "checked_at": iso,
-            "source": "antigravity:usage-snapshot",
+            "source": "collector:antigravity_usage",
             "five_hour_pct": gemini_pct,
             "weekly_pct": gemini_pct,
         },
         "antigravity_claude_gpt": antigravity_row,
         "deepseek": {
             "checked_at": iso,
-            "source": "deepseek-harness:wallet",
+            "source": "collector:deepseek_wallet",
             "balance_cny": deepseek_cny,
             "today_cny": 0.0,
         },
         "work_codex": {
             "checked_at": iso,
-            "source": "openai:account-usage",
+            "source": "collector:openai_usage",
             "five_hour_pct": codex_pct,
             "weekly_pct": codex_pct,
         },
@@ -93,26 +93,27 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.assertFalse(r_missing["allow"])
         self.assertEqual(r_missing["code"], "QUOTA_UNKNOWN")
 
-        # 2. Unverified / forbidden source -> QUOTA_UNVERIFIED
+        # 2. Arbitrary, manual, or fixture sources MUST be rejected (B1 allowlist)
         now = datetime.now(timezone.utc)
-        _write_obs(self.obs_path, {
-            "gemini": {
-                "checked_at": now.isoformat(),
-                "source": "self_reported",
-                "five_hour_pct": 90,
-                "weekly_pct": 90,
-            }
-        })
-        r_unverified = gate.preflight(assignee="gemini-neon")
-        self.assertFalse(r_unverified["allow"])
-        self.assertEqual(r_unverified["code"], "QUOTA_UNVERIFIED")
+        for bad_source in ("self_reported", "arbitrary-collector", "manual:owner", "fixture:antigravity"):
+            _write_obs(self.obs_path, {
+                "gemini": {
+                    "checked_at": now.isoformat(),
+                    "source": bad_source,
+                    "five_hour_pct": 90,
+                    "weekly_pct": 90,
+                }
+            })
+            r_unverified = gate.preflight(assignee="gemini-neon")
+            self.assertFalse(r_unverified["allow"], f"source {bad_source!r} must be rejected")
+            self.assertEqual(r_unverified["code"], "QUOTA_UNVERIFIED")
 
         # 3. Stale (>900s) -> QUOTA_STALE
         stale_ts = (now - timedelta(seconds=1200)).isoformat()
         _write_obs(self.obs_path, {
             "gemini": {
                 "checked_at": stale_ts,
-                "source": "antigravity:usage-snapshot",
+                "source": "collector:antigravity_usage",
                 "five_hour_pct": 90,
                 "weekly_pct": 90,
             }
@@ -124,9 +125,9 @@ class BudgetGateUnitTests(unittest.TestCase):
         # 4. Expired via explicit expires_at -> QUOTA_STALE
         _write_obs(self.obs_path, {
             "gemini": {
-                "checked_at": now.isoformat(),
+                "checked_at": (now - timedelta(seconds=30)).isoformat(),
                 "expires_at": (now - timedelta(seconds=5)).isoformat(),
-                "source": "antigravity:usage-snapshot",
+                "source": "collector:antigravity_usage",
                 "five_hour_pct": 90,
                 "weekly_pct": 90,
             }
@@ -141,9 +142,69 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.assertFalse(r_zero["allow"])
         self.assertEqual(r_zero["code"], "QUOTA_EXHAUSTED")
 
+    def test_missing_required_windows_and_invalid_ttl_fail_closed(self):
+        """B3: missing five_hour_pct or weekly_pct, or invalid ttl_seconds/expires_at must fail closed."""
+        gate = self.make_gate()
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Missing weekly_pct -> QUOTA_UNKNOWN (never silently accept five_hour_pct alone)
+        _write_obs(self.obs_path, {
+            "gemini": {
+                "checked_at": now,
+                "source": "collector:antigravity_usage",
+                "five_hour_pct": 90,
+            }
+        })
+        r_no_weekly = gate.preflight(assignee="gemini-neon")
+        self.assertFalse(r_no_weekly["allow"])
+        self.assertEqual(r_no_weekly["code"], "QUOTA_UNKNOWN")
+
+        # Missing five_hour_pct -> QUOTA_UNKNOWN
+        _write_obs(self.obs_path, {
+            "gemini": {
+                "checked_at": now,
+                "source": "collector:antigravity_usage",
+                "weekly_pct": 90,
+            }
+        })
+        r_no_5h = gate.preflight(assignee="gemini-neon")
+        self.assertFalse(r_no_5h["allow"])
+        self.assertEqual(r_no_5h["code"], "QUOTA_UNKNOWN")
+
+        # Explicit but invalid ttl_seconds (0, negative, string, bool, >900) -> CONFIG_INVALID (no 900s fallback)
+        for bad_ttl in (0, -10, "900", True, 901, 3600, None):
+            _write_obs(self.obs_path, {
+                "gemini": {
+                    "checked_at": now,
+                    "source": "collector:antigravity_usage",
+                    "five_hour_pct": 90,
+                    "weekly_pct": 90,
+                    "ttl_seconds": bad_ttl,
+                }
+            })
+            r_ttl = gate.preflight(assignee="gemini-neon")
+            self.assertFalse(r_ttl["allow"], f"ttl_seconds={bad_ttl!r} must fail closed")
+            self.assertEqual(r_ttl["code"], "CONFIG_INVALID")
+
+        # Explicit but malformed expires_at -> CONFIG_INVALID
+        for bad_exp in ("", "not-a-timestamp", 12345, "2026-12-06T12:00:00"):
+            _write_obs(self.obs_path, {
+                "gemini": {
+                    "checked_at": now,
+                    "source": "collector:antigravity_usage",
+                    "five_hour_pct": 90,
+                    "weekly_pct": 90,
+                    "expires_at": bad_exp,
+                }
+            })
+            r_exp = gate.preflight(assignee="gemini-neon")
+            self.assertFalse(r_exp["allow"], f"expires_at={bad_exp!r} must fail closed")
+            self.assertEqual(r_exp["code"], "CONFIG_INVALID")
+
     def test_shared_gemini_pool_accounting(self):
         _write_obs(self.obs_path, _fresh_obs(gemini_pct=2.0))
-        gate = self.make_gate()
+        # Explicitly enable gemini-hydrogen only inside this isolated pool-math unit test
+        gate = self.make_gate(config={"assignees": {"gemini-hydrogen": True}})
 
         r1 = gate.reserve(assignee="gemini-neon", execution_id="exec-1", estimated_cost=1.0)
         self.assertTrue(r1["allow"])
@@ -158,28 +219,49 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.assertFalse(r3["allow"])
         self.assertEqual(r3["code"], "QUOTA_EXHAUSTED")
 
-    def test_gpt_requires_account_evidence_and_not_in_protocol_agents(self):
+    def test_gpt_requires_owner_binding_not_json_self_assertion(self):
+        """B1: verified:true in observation JSON cannot self-certify GPT; only Owner account_bindings can."""
         self.assertNotIn("gpt", AGENTS)
 
-        # Without account evidence -> GPT fails closed with QUOTA_UNKNOWN on dot pool
-        _write_obs(self.obs_path, _fresh_obs(claude_pct=80.0, gpt_shared=False))
+        # Even if observation JSON claims account_evidence.verified=true, GPT MUST fail closed (QUOTA_UNKNOWN)
+        _write_obs(self.obs_path, _fresh_obs(claude_pct=80.0, include_json_account_evidence=True))
         gate = self.make_gate()
-        r_no_evidence = gate.preflight(assignee="gpt")
-        self.assertFalse(r_no_evidence["allow"])
-        self.assertEqual(r_no_evidence["code"], "QUOTA_UNKNOWN")
-        self.assertEqual(r_no_evidence["pool"], "dot")
+        r_self_asserted = gate.preflight(assignee="gpt")
+        self.assertFalse(r_self_asserted["allow"])
+        self.assertEqual(r_self_asserted["code"], "QUOTA_UNKNOWN")
+        self.assertEqual(r_self_asserted["pool"], "dot")
 
-        # With verified account_evidence -> GPT shares antigravity_claude_gpt pool
-        _write_obs(self.obs_path, _fresh_obs(claude_pct=2.0, gpt_shared=True))
-        r_with_evidence = gate.reserve(assignee="gpt", execution_id="gpt-exec-1", estimated_cost=1.0)
-        self.assertTrue(r_with_evidence["allow"])
-        self.assertEqual(r_with_evidence["pool"], "antigravity_claude_gpt")
+        # Non-owner cannot register account binding
+        with self.assertRaises(PermissionError):
+            gate.register_account_binding(
+                assignee="gpt",
+                pool="antigravity_claude_gpt",
+                account_id="ag-acct-1",
+                confirmed_by="deepseek",
+            )
+
+        # Only after Owner registers server-side account binding does GPT share antigravity_claude_gpt
+        _write_obs(self.obs_path, _fresh_obs(claude_pct=2.0, include_json_account_evidence=False))
+        gate.register_account_binding(
+            assignee="gpt",
+            pool="antigravity_claude_gpt",
+            account_id="ag-acct-verified-1",
+            confirmed_by="owner",
+        )
+        r_with_binding = gate.reserve(assignee="gpt", execution_id="gpt-exec-1", estimated_cost=1.0)
+        self.assertTrue(r_with_binding["allow"])
+        self.assertEqual(r_with_binding["pool"], "antigravity_claude_gpt")
 
         # Claude shares the same remaining pool (2.0 - 1.0 = 1.0 left)
         gate.register_approval(assignee="claude", approver="owner", scope="claude")
         r_claude = gate.reserve(assignee="claude", execution_id="claude-exec-1", estimated_cost=1.5)
         self.assertFalse(r_claude["allow"])
         self.assertEqual(r_claude["code"], "QUOTA_EXHAUSTED")
+
+        # Budget view explicitly marks estimated reservation accounting & NOT_CONNECTED providers
+        view = gate.budget_view()
+        self.assertEqual(view["accounting_mode"], "estimated_reservation_units")
+        self.assertEqual(view["provider_status"], "NOT_CONNECTED")
 
     def test_concurrent_reserves_never_overspend(self):
         _write_obs(self.obs_path, _fresh_obs(gemini_pct=5.0))
@@ -439,7 +521,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
             r_claude_ok = client.post("/api/v1/agent/claim", headers=auth("claude"))
             self.assertEqual(r_claude_ok.status_code, 200)
 
-            # GPT preflight without account evidence -> QUOTA_UNKNOWN
+            # GPT preflight without Owner account_binding -> QUOTA_UNKNOWN
             r_gpt = client.post(
                 "/api/v1/budget/preflight",
                 headers=auth("leader"),
@@ -448,6 +530,38 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
             self.assertEqual(r_gpt.status_code, 200)
             self.assertFalse(r_gpt.json()["allow"])
             self.assertEqual(r_gpt.json()["code"], "QUOTA_UNKNOWN")
+
+    def test_hydrogen_paused_by_default_while_neon_claims_normally(self):
+        """B2: server-side assignee policy blocks gemini-hydrogen even if preflight passes target_enabled=True."""
+        _write_obs(self.root / "quota_observations.json", _fresh_obs(gemini_pct=80.0))
+        with TestClient(build_app(self.root, Config(mode="bridge")), base_url="http://127.0.0.1:8765") as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+
+            # Preflight with target_enabled=True MUST still deny gemini-hydrogen
+            r_pre = client.post(
+                "/api/v1/budget/preflight",
+                headers=auth("leader"),
+                json={"assignee": "gemini-hydrogen", "target_enabled": True},
+            )
+            self.assertEqual(r_pre.status_code, 200)
+            self.assertFalse(r_pre.json()["allow"])
+            self.assertEqual(r_pre.json()["code"], "TARGET_DISABLED")
+
+            # Hydrogen claim rejected with 403 TARGET_DISABLED; task stays queued
+            h_task = client.post(
+                "/api/v1/tasks", headers=auth("leader"), json=_task_input("gemini-hydrogen").model_dump()
+            ).json()["task_id"]
+            r_h_claim = client.post("/api/v1/agent/claim", headers=auth("gemini-hydrogen"))
+            self.assertEqual(r_h_claim.status_code, 403)
+            self.assertEqual(r_h_claim.json()["detail"]["code"], "TARGET_DISABLED")
+            self.assertEqual(client.get(f"/api/v1/tasks/{h_task}", headers=auth("leader")).json()["status"], "queued")
+
+            # Neon on the same gemini pool claims normally
+            client.post("/api/v1/tasks", headers=auth("leader"), json=_task_input("gemini-neon").model_dump())
+            r_n_claim = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
+            self.assertEqual(r_n_claim.status_code, 200)
+            self.assertEqual(r_n_claim.json()["task"]["status"], "running")
 
 
 if __name__ == "__main__":

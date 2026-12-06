@@ -1,25 +1,30 @@
-"""Read-only quota observations with source & freshness verification.
+"""Read-only quota observations with strict collector allowlist and window/TTL validation.
 
 Adapted from the unversioned P0 reference asset (E:/MeowAI-DevTeam/meowteam/quota_center.py)
-and tightened for Issue #11:
-- Every pool observation must carry a verifiable non-empty `source`, valid `checked_at`
-  (timezone-aware ISO-8601), and remain within its TTL (`expires_at` or `MAX_AGE_SECONDS`).
-- Missing, malformed, or unverified observations fail closed (`status="unknown"` or
-  `status="unverified"`).
-- Shared account membership (such as GPT sharing `antigravity_claude_gpt`) is only recognized
-  when explicit `account_evidence` with `verified=True` is present in the observation.
+and hardened for Issue #11 + PR #12 review (B1, B3):
+- Collector source allowlist: only registered collector source IDs in
+  TRUSTED_COLLECTOR_SOURCES[pool] are accepted; arbitrary/manual/fixture sources
+  are marked `unverified` and fail closed.
+- Required windows: percentage pools require ALL declared windows (e.g. both
+  `five_hour_pct` and `weekly_pct`) to be present and valid; missing any required
+  window fails closed (`status="unknown"`).
+- Strict TTL / expires_at: if `ttl_seconds` or `expires_at` is explicitly provided
+  but invalid (0, negative, string, bool, > MAX_AGE_SECONDS, malformed ISO, or
+  non-positive window), fail closed (`status="invalid_ttl"`) with zero fallback.
+- Account sharing is NEVER read or trusted from observation JSON.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 
 GROUPS = (
     ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("antigravity_claude_gpt", "Claude 与 GPT · 共享额度", "Antigravity", "Google AI Pro",
-     "Claude（按需逐单审批）、经账号证据确认的 Antigravity GPT",
+     "Claude（按需逐单审批）、经 Owner 确认绑定关系的 Antigravity GPT",
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
      "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
@@ -31,24 +36,33 @@ GROUPS = (
 
 MAX_AGE_SECONDS = 900
 
-FORBIDDEN_SOURCES = frozenset({
-    "",
-    "unknown",
-    "unverified",
-    "self_reported",
-    "manual_unverified",
-    "inferred",
-    "mock",
-})
+# Controlled collector source registry (allowlist per pool).
+# Manual, fixture, self-reported, or arbitrary strings are rejected as unverified.
+TRUSTED_COLLECTOR_SOURCES = {
+    "gemini": frozenset({"collector:antigravity_usage"}),
+    "antigravity_claude_gpt": frozenset({"collector:antigravity_usage"}),
+    "deepseek": frozenset({"collector:deepseek_wallet"}),
+    "work_codex": frozenset({"collector:openai_usage"}),
+    "dot": frozenset(),
+}
+
+# Required metric fields per pool (all must be present and valid for status="snapshot").
+REQUIRED_FIELDS = {
+    "gemini": ("five_hour_pct", "weekly_pct"),
+    "antigravity_claude_gpt": ("five_hour_pct", "weekly_pct"),
+    "deepseek": ("balance_cny",),
+    "work_codex": ("five_hour_pct", "weekly_pct"),
+    "dot": (),
+}
 
 
-def _valid_source(raw) -> str | None:
+def _trusted_source(pool: str, raw) -> str | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip()
-    if not cleaned or cleaned.lower() in FORBIDDEN_SOURCES:
-        return None
-    return cleaned
+    if cleaned in TRUSTED_COLLECTOR_SOURCES.get(pool, frozenset()):
+        return cleaned
+    return None
 
 
 def _parse_iso(raw) -> datetime | None:
@@ -63,21 +77,11 @@ def _parse_iso(raw) -> datetime | None:
     return stamp
 
 
-def _parse_account_evidence(raw) -> dict:
-    if not isinstance(raw, dict):
-        return {"verified": False, "account_id": None, "members": []}
-    verified = raw.get("verified") is True
-    account_id = raw.get("account_id")
-    account_id = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
-    members_raw = raw.get("members")
-    members = (
-        [m.strip() for m in members_raw if isinstance(m, str) and m.strip()]
-        if isinstance(members_raw, list)
-        else []
-    )
-    if not verified or not account_id:
-        return {"verified": False, "account_id": account_id, "members": []}
-    return {"verified": True, "account_id": account_id, "members": members}
+def _valid_metric_value(value, unit: str) -> bool:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return False
+    upper = 100 if unit == "%" else 1_000_000_000
+    return 0 <= value <= upper
 
 
 def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
@@ -96,16 +100,31 @@ def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
         row = data.get(key)
         row = row if isinstance(row, dict) else {}
 
-        observed_source = _valid_source(row.get("source"))
-        checked_dt = _parse_iso(row.get("checked_at"))
-        expires_dt = _parse_iso(row.get("expires_at"))
-        ttl_raw = row.get("ttl_seconds")
-        ttl_seconds = (
-            float(ttl_raw)
-            if type(ttl_raw) in (int, float) and 0 < ttl_raw <= MAX_AGE_SECONDS
-            else float(MAX_AGE_SECONDS)
-        )
+        # Strict TTL validation: explicit but invalid ttl_seconds MUST reject (no fallback).
+        ttl_invalid = False
+        if "ttl_seconds" in row:
+            ttl_raw = row.get("ttl_seconds")
+            if (
+                type(ttl_raw) not in (int, float)
+                or not math.isfinite(ttl_raw)
+                or not (0 < ttl_raw <= MAX_AGE_SECONDS)
+            ):
+                ttl_invalid = True
+                ttl_seconds = None
+            else:
+                ttl_seconds = float(ttl_raw)
+        else:
+            ttl_seconds = float(MAX_AGE_SECONDS)
 
+        # Strict expires_at validation: explicit but malformed expires_at MUST reject.
+        expires_invalid = False
+        expires_dt = None
+        if "expires_at" in row:
+            expires_dt = _parse_iso(row.get("expires_at"))
+            if expires_dt is None:
+                expires_invalid = True
+
+        checked_dt = _parse_iso(row.get("checked_at"))
         checked_iso = None
         age = None
         if checked_dt is not None:
@@ -113,22 +132,34 @@ def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
             if delta >= 0:
                 checked_iso, age = checked_dt.isoformat(), delta
 
+        if expires_dt is not None and checked_dt is not None and expires_dt <= checked_dt:
+            expires_invalid = True
+
+        trusted_src = _trusted_source(key, row.get("source"))
+
         metrics = []
+        valid_fields: set[str] = set()
         for field, label, unit in fields:
             value = row.get(field)
-            valid = type(value) in (int, float) and 0 <= value <= (100 if unit == "%" else 1_000_000_000)
+            is_valid = checked_iso is not None and _valid_metric_value(value, unit)
+            if is_valid:
+                valid_fields.add(field)
             metrics.append({
                 "label": label,
                 "unit": unit,
-                "value": value if (checked_iso is not None and valid) else None,
+                "value": value if is_valid else None,
             })
 
-        has_observation = any(m["value"] is not None for m in metrics)
-        if not has_observation:
+        required = REQUIRED_FIELDS.get(key, ())
+        has_all_required = bool(required) and all(f in valid_fields for f in required)
+
+        if ttl_invalid or expires_invalid:
+            status = "invalid_ttl"
+        elif not has_all_required:
             status = "unknown"
-        elif observed_source is None:
+        elif trusted_src is None:
             status = "unverified"
-        elif (expires_dt is not None and now >= expires_dt) or (age is not None and age > ttl_seconds):
+        elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
             status = "historical"
         else:
             status = "snapshot"
@@ -140,13 +171,12 @@ def read_quota_center(path: Path, *, now: datetime | None = None) -> dict:
             "provider": provider,
             "plan": plan,
             "models": models,
-            "source": observed_source,
+            "source": trusted_src,
             "source_hint": default_source_hint,
-            "checked_at": checked_iso if has_observation else None,
-            "expires_at": expires_iso if has_observation else None,
+            "checked_at": checked_iso if has_all_required else None,
+            "expires_at": expires_iso if has_all_required else None,
             "ttl_seconds": ttl_seconds,
             "status": status,
             "metrics": metrics,
-            "account_evidence": _parse_account_evidence(row.get("account_evidence")),
         })
     return {"groups": groups}

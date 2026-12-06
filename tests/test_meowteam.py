@@ -31,9 +31,9 @@ class ApiTest(unittest.TestCase):
         self.root = Path(self.directory.name)
         now_iso = datetime.now(timezone.utc).isoformat()
         (self.root / "quota_observations.json").write_text(json.dumps({
-            "gemini": {"checked_at": now_iso, "source": "fixture:antigravity", "five_hour_pct": 80, "weekly_pct": 80},
-            "deepseek": {"checked_at": now_iso, "source": "fixture:deepseek-wallet", "balance_cny": 50.0, "today_cny": 0.0},
-            "antigravity_claude_gpt": {"checked_at": now_iso, "source": "fixture:antigravity", "five_hour_pct": 80, "weekly_pct": 80},
+            "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
+            "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
+            "antigravity_claude_gpt": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
         }), encoding="utf-8")
 
     def client(self, **options):

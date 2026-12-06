@@ -35,9 +35,9 @@ class McpGatewayTest(unittest.TestCase):
         root = Path(directory.name)
         now_iso = datetime.now(timezone.utc).isoformat()
         (root / "quota_observations.json").write_text(json.dumps({
-            "work_codex": {"checked_at": now_iso, "source": "fixture:codex-test", "five_hour_pct": 80, "weekly_pct": 80},
-            "deepseek": {"checked_at": now_iso, "source": "fixture:deepseek-test", "balance_cny": 50.0, "today_cny": 0.0},
-            "gemini": {"checked_at": now_iso, "source": "fixture:gemini-test", "five_hour_pct": 80, "weekly_pct": 80},
+            "work_codex": {"checked_at": now_iso, "source": "collector:openai_usage", "five_hour_pct": 80, "weekly_pct": 80},
+            "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
+            "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
         }), encoding="utf-8")
         self.tokens_path = root / "roles.local.json"
         previous = {role: secrets.token_urlsafe(32) for role in ROLES if role != "codex"}
@@ -49,7 +49,7 @@ class McpGatewayTest(unittest.TestCase):
         server = uvicorn.Server(uvicorn.Config(
             build_app(
                 root, Config(mode="bridge"), port=self.port,
-                budget_config={"targets": {"work_codex": True}},
+                budget_config={"targets": {"work_codex": True}, "assignees": {"codex": True}},
             ),
             log_level="error",
             access_log=False,

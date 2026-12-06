@@ -1,26 +1,18 @@
 """Server-side Budget Gate and idempotent reservation ledger (Issue #11).
 
 Adapted from the unversioned P0 reference asset (E:/MeowAI-DevTeam/meowteam/budget.py)
-and aligned to origin/main + Issue #11 requirements:
-- Fail-closed on UNKNOWN, UNVERIFIED source, STALE/EXPIRED, EXHAUSTED, or unreservable quota.
-- Shared pools:
-  - `gemini`: shared by `gemini-neon` and `gemini-hydrogen`.
-  - `antigravity_claude_gpt`: `claude` always maps here; `gpt` ONLY maps here when
-    explicit verified `account_evidence` confirms the account relationship (never inferred
-    by model name alone; without evidence `gpt` fails closed with `QUOTA_UNKNOWN`).
-  - `deepseek`: independent CNY wallet.
-  - `work_codex`: independent pool, disabled by default (`TARGET_DISABLED`).
-- Special policies:
-  - `claude` requires a one-time Owner approval per execution.
-  - `codex` disabled by default.
-  - `deepseek` can only create recharge reminder alerts, never top up/change caps/approve.
-- Concurrency safety:
-  - Every mutation runs inside `BEGIN IMMEDIATE`.
-  - Checks both observed remaining quota minus active reservations and daily caps so
-    concurrent reserves never overspend.
-- Cross-DB crash safety:
-  - Exposes `list_active_reservations()` so `Store.reconcile_orphan_reservations()` can
-    idempotently release reservations whose task never reached `running`.
+and aligned to origin/main + Issue #11 + PR #12 review (B1, B2, B3):
+- Fail-closed on UNKNOWN, UNVERIFIED source, INVALID TTL/expires_at, STALE/EXPIRED,
+  missing required quota windows, EXHAUSTED, or unreservable quota.
+- Trusted collector allowlist: observations must come from registered collector IDs in
+  `quota_center.TRUSTED_COLLECTOR_SOURCES`; manual/fixture/arbitrary sources are rejected.
+- Owner-confirmed account bindings: `gpt` ONLY maps to `antigravity_claude_gpt` when an
+  Owner-confirmed row exists in `account_bindings` (never self-asserted in observation JSON).
+- Server-side assignee policy: `gemini-hydrogen` (paused) and `codex` (disabled) are
+  rejected by server policy regardless of request or preflight parameters.
+- Accounting note: `committed` currently records **estimated reservation units** because
+  `Store.complete()` does not receive real provider token/currency usage and real
+  providers remain `NOT_CONNECTED`.
 """
 from __future__ import annotations
 
@@ -82,6 +74,15 @@ POOL_UNITS = {
     "work_codex": "pct",
     "deepseek": "cny",
     "dot": "unknown",
+}
+
+DEFAULT_ASSIGNEE_ENABLED = {
+    "gemini-neon": True,
+    "gemini-hydrogen": False,  # Hydrogen paused by server-side policy
+    "claude": True,            # Still requires one-time Owner approval per run
+    "gpt": True,               # Still requires Owner account_binding + fresh trusted quota
+    "codex": False,            # Disabled by default
+    "deepseek": True,
 }
 
 DEFAULTS = {
@@ -157,6 +158,15 @@ CREATE TABLE IF NOT EXISTS alerts (
     day_key TEXT NOT NULL,
     UNIQUE(code, pool, day_key)
 );
+CREATE TABLE IF NOT EXISTS account_bindings (
+    assignee TEXT PRIMARY KEY,
+    pool TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    confirmed_by TEXT NOT NULL CHECK (confirmed_by = 'owner'),
+    note TEXT NOT NULL DEFAULT '',
+    confirmed_at REAL NOT NULL,
+    revoked_at REAL
+);
 CREATE INDEX IF NOT EXISTS idx_ledger_day ON ledger(kind, at);
 CREATE INDEX IF NOT EXISTS idx_reservations_day ON reservations(state, created_at);
 """
@@ -179,6 +189,7 @@ def _merge_config(config: dict | None) -> dict:
         "member_daily_cap": DEFAULTS["member_daily_cap"],
         "task_cap": DEFAULTS["task_cap"],
         "targets": {},
+        "assignees": dict(DEFAULT_ASSIGNEE_ENABLED),
         "approval_assignees": ["claude"],
     }
     if config:
@@ -401,6 +412,36 @@ class BudgetGate:
             "note": note,
         }
 
+    def register_account_binding(self, *, assignee: str, pool: str, account_id: str,
+                                 confirmed_by: str = "owner", note: str = "") -> dict:
+        """Persist Owner-confirmed account sharing evidence (cannot be self-asserted via JSON)."""
+        if confirmed_by != "owner":
+            raise PermissionError("only owner can confirm account bindings")
+        if assignee not in ASSIGNEE_POOL:
+            raise ValueError(f"unknown assignee {assignee!r}")
+        if pool not in POOLS:
+            raise ValueError(f"unknown pool {pool!r}")
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ValueError("account_id is required")
+        now = float(self._clock())
+        cleaned_account = account_id.strip()
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO account_bindings(assignee, pool, account_id, confirmed_by, note,"
+                " confirmed_at, revoked_at) VALUES(?,?,?,?,?,?, NULL)"
+                " ON CONFLICT(assignee) DO UPDATE SET pool=excluded.pool,"
+                " account_id=excluded.account_id, confirmed_by=excluded.confirmed_by,"
+                " note=excluded.note, confirmed_at=excluded.confirmed_at, revoked_at=NULL",
+                (assignee, pool, cleaned_account, confirmed_by, note, now),
+            )
+        return {
+            "assignee": assignee,
+            "pool": pool,
+            "account_id": cleaned_account,
+            "confirmed_by": confirmed_by,
+            "confirmed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        }
+
     def create_recharge_alert(self, *, actor: str, pool: str, message: str,
                               assignee: str = "") -> dict:
         """Create a recharge reminder alert only (never tops up, edits caps, or bypasses gate)."""
@@ -454,7 +495,13 @@ class BudgetGate:
                     "committed": committed,
                     "remaining": max(0.0, cap - reserved - committed),
                 }
-            return {"pools": pools, "members": members, "alerts": self._alerts_locked(50)}
+            return {
+                "accounting_mode": "estimated_reservation_units",
+                "provider_status": "NOT_CONNECTED",
+                "pools": pools,
+                "members": members,
+                "alerts": self._alerts_locked(50),
+            }
 
     def alerts(self, limit: int = 50) -> list[dict]:
         """Recorded top-up / over-budget alerts (never tops up anything)."""
@@ -483,11 +530,13 @@ class BudgetGate:
                 self._conn.commit()
 
     def _resolve_pool(self, assignee: str, now: float) -> str | None:
-        """Resolve pool without inferring account sharing from model names."""
+        """Resolve pool strictly from server-owned account_bindings (never observation JSON)."""
         if assignee == "gpt":
-            shared = self._read_observation("antigravity_claude_gpt", now)
-            evidence = shared.get("account_evidence") or {}
-            if evidence.get("verified") is True and "gpt" in (evidence.get("members") or []):
+            row = self._conn.execute(
+                "SELECT pool FROM account_bindings"
+                " WHERE assignee = 'gpt' AND confirmed_by = 'owner' AND revoked_at IS NULL"
+            ).fetchone()
+            if row is not None and row["pool"] == "antigravity_claude_gpt":
                 return "antigravity_claude_gpt"
             return "dot"
         return ASSIGNEE_POOL.get(assignee)
@@ -515,9 +564,9 @@ class BudgetGate:
         group = self._read_observation(pool, now)
         observation = self._obs_summary(group)
 
-        if not target_enabled or not self._target_allowed(pool):
+        if not target_enabled or not self._target_allowed(pool) or not self._assignee_allowed(assignee):
             result = self._result(
-                False, "TARGET_DISABLED", f"target {pool} is disabled",
+                False, "TARGET_DISABLED", f"assignee {assignee!r} / target {pool} is disabled by server policy",
                 pool, cost, needs_approval, observation,
             )
             return result, None
@@ -534,6 +583,12 @@ class BudgetGate:
                 return result, None
 
         status = observation["status"]
+        if status == "invalid_ttl":
+            result = self._result(
+                False, "CONFIG_INVALID", f"invalid ttl_seconds or expires_at for {pool}",
+                pool, cost, needs_approval, observation,
+            )
+            return result, None
         if status == "unknown":
             result = self._result(
                 False, "QUOTA_UNKNOWN", f"no usable quota observation for {pool}",
@@ -623,6 +678,12 @@ class BudgetGate:
         if pool in targets:
             return bool(targets[pool])
         return pool != "work_codex"
+
+    def _assignee_allowed(self, assignee: str) -> bool:
+        assignees = self.config.get("assignees") or {}
+        if assignee in assignees:
+            return bool(assignees[assignee])
+        return DEFAULT_ASSIGNEE_ENABLED.get(assignee, False)
 
     def _needs_approval(self, assignee: str, require_approval: bool) -> bool:
         if require_approval:
