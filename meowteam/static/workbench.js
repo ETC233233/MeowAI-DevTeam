@@ -471,3 +471,160 @@ function renderTeamOverview(allTasks, incomplete) {
     return item;
   }));
 }
+// --- S1-04: Incremental V1 Engine Three-Panel Bindings (server-authoritative) ---
+function v1Notice(msg) {
+  const node = byId("v1-notice");
+  if (node) node.textContent = msg || "";
+}
+
+async function loadV1Overview() {
+  if (!authed) return;
+  try {
+    const data = await api("/api/v1/engine/overview");
+    renderV1Tasks(data.tasks || []);
+    renderV1Pools(data.pools || [], data.overrides || []);
+    renderV1Events(data.events || []);
+  } catch (err) {
+    v1Notice(`V1 状态读取失败：${err.message}`);
+  }
+}
+
+function renderV1Tasks(tasks) {
+  const box = byId("v1-task-list");
+  if (!box) return;
+  if (!tasks.length) {
+    box.replaceChildren(el("p", "暂无 V1 任务。", "meta"));
+    return;
+  }
+  box.replaceChildren(...tasks.slice(0, 20).map((t) => {
+    const row = el("div", "", "task-item");
+    const frozenTag = t.dispatch_frozen ? " [冻结派单]" : "";
+    const verInfo = t.verified_commit_sha
+      ? ` · VERIFIED SHA: ${t.verified_commit_sha.slice(0, 12)}`
+      : "";
+    row.append(
+      el("strong", `${t.task_id.slice(0, 8)} · ${t.status}${frozenTag}`),
+      el("span", ` ${t.objective}${verInfo}`, "meta")
+    );
+    return row;
+  }));
+}
+
+function renderV1Pools(pools, overrides) {
+  const list = byId("v1-pool-list");
+  if (!list) return;
+  list.replaceChildren(...pools.map((p) => {
+    const li = el("li");
+    const exp = p.expired ? "（已过期）" : "";
+    li.append(
+      el("strong", p.pool_id),
+      el("span", ` · 有效状态: ${p.effective_availability}${exp} · 槽位: ${p.in_use_slots}/${p.max_slots}`, "meta")
+    );
+    return li;
+  }));
+  if (overrides.length) {
+    const ovNote = el("li");
+    ovNote.append(el("span", `最近放行审计记录：${overrides.length} 条`, "meta"));
+    list.append(ovNote);
+  }
+}
+
+function renderV1Events(events) {
+  const list = byId("v1-event-list");
+  if (!list) return;
+  if (!events.length) {
+    list.replaceChildren(el("li", "暂无事件记录。", "meta"));
+    return;
+  }
+  list.replaceChildren(...events.slice(-20).reverse().map((ev) => {
+    const li = el("li");
+    li.append(
+      el("strong", `#${ev.seq} ${ev.event_type}`),
+      el("span", ` (${ev.source}) · task=${(ev.task_id || "-").slice(0, 8)}`, "meta")
+    );
+    return li;
+  }));
+}
+
+async function v1OwnerPost(path, body) {
+  const token = (byId("v1-owner-token")?.value || "").trim();
+  if (!token) throw new Error("请先在表单中输入 Owner Bearer 令牌");
+  const res = await fetch(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || data.code || `HTTP ${res.status}`);
+  return data;
+}
+
+byId("v1-refresh")?.addEventListener("click", loadV1Overview);
+byId("v1-create-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const created = await api("/api/v1/engine/tasks", {
+      method: "POST",
+      body: {
+        objective: byId("v1-objective").value.trim(),
+        repo_ref: byId("v1-repo-ref").value.trim(),
+        base_sha: byId("v1-base-sha").value.trim(),
+        verify_cmd_id: byId("v1-verify-cmd").value.trim(),
+      },
+    });
+    byId("v1-create-form").reset();
+    v1Notice(`已创建 V1 任务：${created.task_id}`);
+    await loadV1Overview();
+  } catch (err) {
+    v1Notice(`创建 V1 任务失败：${err.message}`);
+  }
+});
+
+byId("v1-override-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const rec = await v1OwnerPost("/api/v1/engine/overrides", {
+      task_id: byId("v1-ov-task-id").value.trim(),
+      pool_id: byId("v1-ov-pool-id").value.trim(),
+      account_ref: byId("v1-ov-account").value.trim(),
+      reason: byId("v1-ov-reason").value.trim(),
+    });
+    v1Notice(`已签发一次性审计放行：${rec.override_id}`);
+    await loadV1Overview();
+  } catch (err) {
+    v1Notice(`放行失败：${err.message}`);
+  }
+});
+
+byId("v1-merge-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const tid = byId("v1-merge-task-id").value.trim();
+    const res = await v1OwnerPost(`/api/v1/engine/tasks/${encodeURIComponent(tid)}/approve-merge`, {
+      attempt_id: byId("v1-merge-attempt-id").value.trim(),
+      commit_sha: byId("v1-merge-commit-sha").value.trim(),
+      evidence_ref: byId("v1-merge-evidence-ref").value.trim(),
+      merged_sha: byId("v1-merge-sha").value.trim(),
+      reason: byId("v1-merge-reason").value.trim(),
+    });
+    v1Notice(`任务 ${res.task_id.slice(0, 8)} 已审批合并（${res.status}）`);
+    await loadV1Overview();
+  } catch (err) {
+    v1Notice(`合并审批被服务端拒绝：${err.message}`);
+  }
+});
+
+byId("v1-reconcile-btn")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/v1/engine/reconcile-timeouts", { method: "POST", body: {} });
+    v1Notice(`对账扫描完成：转入 RECONCILING 的 Attempt 数 = ${(res.reconciling || []).length}`);
+    await loadV1Overview();
+  } catch (err) {
+    v1Notice(`对账扫描失败：${err.message}`);
+  }
+});
+
+setInterval(() => { if (authed) loadV1Overview(); }, 5000);

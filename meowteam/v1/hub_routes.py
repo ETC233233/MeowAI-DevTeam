@@ -11,7 +11,7 @@ from starlette.routing import Route
 
 from ..protocol import LongText, ShortText, StrictModel
 from ..server import Problem, integer, payload
-from .engine import EngineError, V1ControlEngine
+from .engine import V1ControlEngine
 
 
 class V1TaskCreateInput(StrictModel):
@@ -69,6 +69,10 @@ class V1CloseTaskInput(StrictModel):
     close_reason: ShortText
 
 
+class V1ReasonInput(StrictModel):
+    reason: ShortText
+
+
 def build_v1_engine_routes(
     engine: V1ControlEngine,
     *,
@@ -83,6 +87,27 @@ def build_v1_engine_routes(
             _, _, supplied = bearer.partition(" ")
             if not secrets.compare_digest(supplied, owner_token):
                 raise Problem(403, "Owner 令牌无效")
+
+    async def overview_endpoint(r: Request):
+        resolve_auth(r)
+        tasks = engine.list_tasks(limit=50)
+        pools = engine.list_pool_states()
+        overrides = engine.list_overrides(limit=25)
+        events = engine.list_events(limit=60)
+        return JSONResponse(
+            {
+                "tasks": tasks,
+                "pools": pools,
+                "overrides": overrides,
+                "events": events,
+                "profiles": {
+                    "schema_version": engine.profiles.schema_version,
+                    "phase": engine.profiles.phase,
+                    "active_route_models": list(engine.profiles.active_route_models),
+                    "models": engine.profiles.list_profiles(),
+                },
+            }
+        )
 
     async def tasks_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
@@ -108,8 +133,23 @@ def build_v1_engine_routes(
         tid = r.path_params["task_id"]
         task = engine.get_task(tid)
         attempts = engine.list_attempts(task_id=tid)
+        session_ids = sorted({a["session_id"] for a in attempts if a.get("session_id")})
+        sessions = []
+        for sid in session_ids:
+            s = dict(engine.get_session(sid))
+            s.pop("session_token_hash", None)
+            sessions.append(s)
+        approvals = engine.list_approvals(task_id=tid)
         events = engine.list_events(task_id=tid)
-        return JSONResponse({"task": task, "attempts": attempts, "events": events})
+        return JSONResponse(
+            {
+                "task": task,
+                "attempts": attempts,
+                "sessions": sessions,
+                "approvals": approvals,
+                "events": events,
+            }
+        )
 
     async def dispatch_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
@@ -155,8 +195,12 @@ def build_v1_engine_routes(
         resolve_auth(r)
         return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
 
-    async def override_endpoint(r: Request):
+    async def overrides_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
+        if r.method == "GET":
+            task_id = r.query_params.get("task_id") or None
+            limit = integer(r, "limit", 50, 1, 200)
+            return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
         require_owner(bearer, sess)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
@@ -168,6 +212,13 @@ def build_v1_engine_routes(
             ttl_seconds=body.ttl_seconds,
         )
         return JSONResponse(rec, status_code=201)
+
+    async def events_endpoint(r: Request):
+        resolve_auth(r)
+        task_id = r.query_params.get("task_id") or None
+        after_seq = integer(r, "after_seq", 0, 0, 2**63 - 1)
+        limit = integer(r, "limit", 100, 1, 500)
+        return JSONResponse({"events": engine.list_events(task_id=task_id, after_seq=after_seq, limit=limit)})
 
     async def approve_merge_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
@@ -195,6 +246,28 @@ def build_v1_engine_routes(
         )
         return JSONResponse(task, status_code=200)
 
+    async def unfreeze_task_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        require_owner(bearer, sess)
+        body = await payload(r, V1ReasonInput)
+        task = engine.unfreeze_task(
+            actor="owner",
+            task_id=r.path_params["task_id"],
+            reason=body.reason,
+        )
+        return JSONResponse(task, status_code=200)
+
+    async def reopen_task_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        require_owner(bearer, sess)
+        body = await payload(r, V1ReasonInput)
+        task = engine.reopen_verified_task(
+            actor="owner",
+            task_id=r.path_params["task_id"],
+            reason=body.reason,
+        )
+        return JSONResponse(task, status_code=200)
+
     async def reconcile_endpoint(r: Request):
         resolve_auth(r)
         moved = engine.reconcile_timeouts()
@@ -212,14 +285,18 @@ def build_v1_engine_routes(
         )
 
     return [
+        Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
         Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET"]),
         Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
         Route("/api/v1/engine/pools/{pool_id}", pool_state_endpoint, methods=["GET"]),
-        Route("/api/v1/engine/overrides", override_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/overrides", overrides_endpoint, methods=["GET", "POST"]),
+        Route("/api/v1/engine/events", events_endpoint, methods=["GET"]),
         Route("/api/v1/engine/tasks/{task_id}/approve-merge", approve_merge_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/close", close_task_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/tasks/{task_id}/unfreeze", unfreeze_task_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/tasks/{task_id}/reopen", reopen_task_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reconcile-timeouts", reconcile_endpoint, methods=["POST"]),
         Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
     ]

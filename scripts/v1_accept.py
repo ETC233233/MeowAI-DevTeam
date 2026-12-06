@@ -170,18 +170,84 @@ def run_bridge_acceptance(args: argparse.Namespace) -> int:
 
 
 def run_e2e_acceptance(args: argparse.Namespace) -> int:
-    print(
-        json.dumps(
-            {
-                "mode": "e2e",
-                "url": args.url,
-                "task_id": args.task_id,
-                "result": "NOT_IMPLEMENTED_UNTIL_S1_05",
-            },
-            ensure_ascii=False,
-        )
+    """Verify S1-05 end-to-end evidence chain for a real task on 8770."""
+    base = args.url.rstrip("/")
+    token = args.token or os.environ.get("MEOW_OWNER_TOKEN", "").strip() or os.environ.get("MEOW_BRIDGE_LEADER_TOKEN", "").strip()
+    tid = args.task_id.strip()
+    evidence: dict[str, Any] = {"mode": "e2e", "url": base, "task_id": tid, "checks": {}}
+
+    if not token:
+        evidence["result"] = "FAILED:MISSING_AUTH_TOKEN"
+        print(json.dumps(evidence, ensure_ascii=False, indent=2))
+        return 2
+
+    st, detail = _http_json(
+        f"{base}/api/v1/engine/tasks/{tid}",
+        headers={"Authorization": f"Bearer {token}", "Origin": base},
+        timeout=10.0,
     )
-    return 2
+    evidence["checks"]["task_fetch"] = {"status": st}
+    if st != 200 or not isinstance(detail.get("task"), dict):
+        evidence["checks"]["detail"] = detail
+        evidence["result"] = "FAILED:TASK_NOT_ACCESSIBLE"
+        print(json.dumps(evidence, ensure_ascii=False, indent=2))
+        return 1
+
+    task = detail["task"]
+    attempts = detail.get("attempts") or []
+    sessions = {s["session_id"]: s for s in (detail.get("sessions") or []) if isinstance(s, dict)}
+    approvals = detail.get("approvals") or []
+    events = detail.get("events") or []
+
+    # Locate the verified attempt bound to the task
+    ver_att_id = task.get("verified_attempt_id")
+    ver_sha = task.get("verified_commit_sha")
+    ver_ev_ref = task.get("verified_evidence_ref")
+    att = next((a for a in attempts if a.get("attempt_id") == ver_att_id), None)
+
+    sess = sessions.get(att.get("session_id")) if (att and att.get("session_id")) else None
+    has_l2_session = bool(sess and sess.get("trust_level") in ("L2", "L3") and sess.get("external_session_ref"))
+
+    ver_event = next(
+        (
+            e for e in events
+            if e.get("event_type") == "verification.passed"
+            and e.get("attempt_id") == ver_att_id
+            and (e.get("payload_summary") or {}).get("exit_code") == 0
+            and (e.get("payload_summary") or {}).get("commit_sha") == ver_sha
+        ),
+        None,
+    )
+    has_owner_audit = (
+        (task.get("status") == "MERGED" and bool(task.get("merged_sha")) and any(
+            ap.get("action") == "MERGE" and ap.get("attempt_id") == ver_att_id and ap.get("commit_sha") == ver_sha
+            for ap in approvals
+        ))
+        or (task.get("status") == "CLOSED" and bool(task.get("close_reason")) and any(
+            e.get("event_type") == "task.closed" and e.get("source") == "owner"
+            for e in events
+        ))
+    )
+
+    evidence["checks"]["chain"] = {
+        "task_status": task.get("status"),
+        "verified_attempt_id": ver_att_id,
+        "verified_commit_sha": ver_sha,
+        "verified_evidence_ref": ver_ev_ref,
+        "has_l2_session": has_l2_session,
+        "session_trust_level": sess.get("trust_level") if sess else None,
+        "has_verification_exit_0": ver_event is not None,
+        "has_owner_audit": has_owner_audit,
+    }
+
+    if ver_att_id and ver_sha and ver_ev_ref and has_l2_session and ver_event is not None and has_owner_audit:
+        evidence["result"] = "PASSED"
+        print(json.dumps(evidence, ensure_ascii=False, indent=2))
+        return 0
+
+    evidence["result"] = "FAILED:INCOMPLETE_E2E_EVIDENCE_CHAIN"
+    print(json.dumps(evidence, ensure_ascii=False, indent=2))
+    return 1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -202,6 +268,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_e2e = sub.add_parser("e2e", help="Verify S1-05 end-to-end 8770 MeowLauncher acceptance")
     p_e2e.add_argument("--url", default="http://127.0.0.1:8770")
     p_e2e.add_argument("--task-id", required=True)
+    p_e2e.add_argument("--token", default="")
     return parser.parse_args(argv)
 
 

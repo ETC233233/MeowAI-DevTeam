@@ -105,6 +105,76 @@
         </section>
       </div>
 
+      <section class="panel" id="v1-tasks-panel" aria-label="V1 任务与验收">
+        <div class="title-row">
+          <strong>V1 任务与验收（单库四表 · 阶段 1 Neon）</strong>
+          <button id="v1-refresh" type="button" class="secondary">刷新 V1 状态</button>
+        </div>
+        <p class="meta">所有状态、验证与合并资格均由服务端控制引擎裁决，界面展示不替代服务端判定。</p>
+        <form id="v1-create-form" class="adv-stack">
+          <div class="quick-row">
+            <input id="v1-objective" name="objective" type="text" required maxlength="600" placeholder="V1 任务目标（例如：MeowLauncher 离线资源过滤回归测试）">
+            <button id="v1-create-btn" type="submit">创建 V1 任务</button>
+          </div>
+          <div class="row">
+            <input id="v1-repo-ref" name="repo_ref" type="text" maxlength="500" placeholder="仓库标识（如 meowlauncher）">
+            <input id="v1-base-sha" name="base_sha" type="text" maxlength="64" placeholder="基准 SHA（如 f67848a）">
+            <input id="v1-verify-cmd" name="verify_cmd_id" type="text" maxlength="128" placeholder="白名单测试命令 ID（如 test_resource_filters）">
+          </div>
+        </form>
+        <div id="v1-task-list" class="adv-stack" role="list"></div>
+        <details id="v1-owner-approval-box">
+          <summary>Owner 审批合并 / 关闭（需输入 Owner 令牌，绝不写入浏览器存储）</summary>
+          <form id="v1-merge-form" class="adv-stack">
+            <input id="v1-owner-token" type="password" autocomplete="off" placeholder="Owner Bearer 令牌（仅本次请求内存使用）">
+            <div class="row">
+              <input id="v1-merge-task-id" type="text" required placeholder="Task ID">
+              <input id="v1-merge-attempt-id" type="text" required placeholder="已验证 Attempt ID">
+            </div>
+            <div class="row">
+              <input id="v1-merge-commit-sha" type="text" required placeholder="已验证 Commit SHA">
+              <input id="v1-merge-evidence-ref" type="text" required placeholder="已验证 Evidence Ref">
+            </div>
+            <div class="row">
+              <input id="v1-merge-sha" type="text" required placeholder="实际合并 Merged SHA">
+              <input id="v1-merge-reason" type="text" value="Owner approved merge" required placeholder="审批说明">
+              <button id="v1-merge-submit" type="submit">Owner 审批合并</button>
+            </div>
+          </form>
+        </details>
+        <p id="v1-notice" class="meta" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="panel" id="v1-pools-panel" aria-label="V1 资源与门禁">
+        <div class="title-row">
+          <strong>V1 资源池与门禁（五态 + 单槽位）</strong>
+        </div>
+        <p class="meta">未知或过期默认阻断自动派单；仅允许 Owner 一次性审计放行（COOLDOWN / EXHAUSTED / PAUSED 不可绕过）。</p>
+        <ul id="v1-pool-list"></ul>
+        <details id="v1-override-box">
+          <summary>Owner 一次性审计放行（仅针对 UNKNOWN / 过期订阅池）</summary>
+          <form id="v1-override-form" class="adv-stack">
+            <div class="row">
+              <input id="v1-ov-task-id" type="text" required placeholder="目标 Task ID">
+              <input id="v1-ov-pool-id" type="text" value="gemini" required placeholder="Pool ID（默认 gemini）">
+              <input id="v1-ov-account" type="text" value="google-ai-pro" required placeholder="账户引用">
+            </div>
+            <div class="row">
+              <input id="v1-ov-reason" type="text" required placeholder="放行原因（写入审计日志）">
+              <button id="v1-ov-submit" type="submit" class="secondary">签发一次性放行</button>
+            </div>
+          </form>
+        </details>
+      </section>
+
+      <section class="panel" id="v1-ops-panel" aria-label="V1 运维与事件流">
+        <div class="title-row">
+          <strong>V1 运维与不可变事件流</strong>
+          <button id="v1-reconcile-btn" type="button" class="secondary">检查超时并转对账</button>
+        </div>
+        <ul id="v1-event-list"></ul>
+      </section>
+
       <details class="panel recovery-footer">
         <summary>高级 / Owner 审批与旧版入口</summary>
         <p class="meta">普通工作台会话不提供 Owner 审批按钮。需逐单批准 Claude 或执行故障恢复时，请使用独立身份访问旧版入口：</p>
