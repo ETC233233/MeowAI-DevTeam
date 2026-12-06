@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://meowai.dev/contracts/gha-verifier/v1/envelope.schema.json",
+  "title": "GitHub Actions verifier envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "payload_sha256",
+    "alg",
+    "key_id",
+    "signature_hex",
+    "signed_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "gha-verifier-envelope/v1"
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "alg": {
+      "const": "hmac-sha256"
+    },
+    "key_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "signature_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signed_at": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

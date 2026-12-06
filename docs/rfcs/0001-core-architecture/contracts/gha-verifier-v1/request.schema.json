@@ -1,0 +1,139 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://meowai.dev/contracts/gha-verifier/v1/request.schema.json",
+  "title": "GitHub Actions verifier request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "correlation_id",
+    "repository",
+    "task_id",
+    "attempt_id",
+    "candidate_id",
+    "verification_generation",
+    "candidate_sha",
+    "base_sha",
+    "spec_hash",
+    "registry_hash",
+    "command_set_id",
+    "command_ids",
+    "trusted_test_ref",
+    "trusted_test_sha",
+    "test_overlay",
+    "timeout_seconds",
+    "issued_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "gha-verifier/v1"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^vrq_[0-9A-Za-z_]+$"
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F-]{8,64}$"
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "full_name",
+        "id"
+      ],
+      "properties": {
+        "full_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "candidate_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verification_generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "spec_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "registry_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "command_set_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "command_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+      }
+    },
+    "trusted_test_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "trusted_test_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "test_overlay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_path",
+        "target_path"
+      ],
+      "properties": {
+        "source_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "timeout_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "schema_version": "gha-verifier-envelope/v1",
+  "payload_sha256": "58993f7c7998fb7523a85c12bbb3d0ba08eee0e4e7a3903c67ed08dad6760d81",
+  "alg": "hmac-sha256",
+  "key_id": "example-key-1",
+  "signature_hex": "f5055fee3954a8563e5d3855b854ce5d8a70dcfdee2dad0f5165693edc50f4d9",
+  "signed_at": 1764979232500
+}
