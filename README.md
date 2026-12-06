@@ -1,50 +1,38 @@
 # MeowAI DevTeam
 
-实际团队采用 **Dot 云端对接与协调，Codex 和其他 Agent 在本机执行** 的分工。你是 Owner / CEO，当前协作约定见 [AGENTS.md](AGENTS.md)。
+**运行在 Windows 本机的 AI 开发团队工作台，让不同客户端接力完成同一项开发任务。**
 
-平台模式下，成员可通过 MCP 直接领取任务、请示和提交报告。见 [插件接入与启动](PLUGINS.md)。
+一次资源筛选回归，在 MeowAI 里从一张任务单开始。工作台把接单、执行和回报连到一起。任务交回时，同一张单上已经有候选提交和测试日志，维护者可以直接复核。
 
-本地模拟调度器适用于 Windows，会保存任务、报告、决策、审批和运行证据。它可在无需模型 API 密钥的情况下演练流程。下文的 GPT Leader 入口是模拟控制台的角色设置。
+这条流程已经在 [MeowLauncher 的离线回归](https://github.com/ETC233233/MeowAI-DevTeam/pull/22)中跑过。Antigravity 里的 Neon 在独立 Git Worktree 补了两条用例并提交，平台拿着回报的 SHA 重新检出代码，跑完了 **11 项离线测试**。原工作区里的改动仍留在原处。测试结果回到工作台，等待项目维护者审批。
 
-## Windows 快速体验
+## 工作台里的三个环节
 
-需要 Python 3.11 或更新版本。演示工作区还需要 Git。进入本目录，在 PowerShell 里运行：
+- **派单。** 一张任务单记录改动目标、起始版本和验收命令，随后交给绑定的真实 AI 客户端。
+- **跟进。** 同一张任务单关联会话、工作区和事件。客户端超时后，平台会先查原派单。
+- **验收。** 工作台把提交 SHA、测试退出码和日志交给维护者复核，审批绑定到本次提交。
 
-```powershell
-.\Start-MeowAI.ps1
-```
+MeowAI 是本地优先的。任务、会话绑定、额度门禁和审计在 Windows 本机运行，GitHub 用于提交代码和评审 PR。项目由 MeowLauncher 的协作需求起步，执行仓库可按任务配置。
 
-如果缺少 Python 依赖，联网后执行 `.Start-MeowAI.ps1 -InstallDependencies`，它会在项目里的 `.venv` 安装依赖。也可运行 `python -m pip install -r requirements.txt` 后用 `python -m meowteam` 启动。配置样例默认是 `mock`。用 `-Config .\config.example.json` 显式指定配置，用 `-Port 8766` 更换端口。
+## 现在跑到了哪里
 
-如当前 PowerShell 执行策略阻止 `.ps1`，可以从同一目录运行 `.Start-MeowAI.cmd`。此入口使用 Python 参数，例如 `.Start-MeowAI.cmd --config config.example.json --port 8766`，依赖请先按上文安装。
-
-1. 打开 [本地控制台](http://127.0.0.1:8765/)。首次启动后，服务会在 `.meowteam/roles.local.json` 生成独立的本地角色令牌。只在本机使用，别把文件提交到 Git 或把令牌发到聊天。
-2. 用 `leader` 令牌登录，点击“填入演示任务”，再创建任务。演示选择 DeepSeek，使用独立 Git 工作区，并要求模拟 Agent 主动请求决策。
-3. 切换到 `owner` 角色，选择刚创建的任务并批准执行。调度器创建独立工作区，随后 Agent 发出决策请求。
-4. 切回 `leader` 回答请求，等待结构化报告，再对照验收条件记录验收决定。模拟报告会标记验证结果为提议，验收按钮演示的是审批链路。
-5. Owner 可在 Leader 验收后记录合并授权。本地演示没有远端 PR，授权记录不会执行合并。
-
-角色令牌标识调用者的权限。模拟阶段用 Leader 令牌手动扮演 GPT Leader，程序还未连接到当前 Codex 聊天或 GPT API。Owner 与 Leader 都能通过控制台查看审计记录；每个 Agent 只看到分配给自己的任务和相关事件。服务默认仅监听 `127.0.0.1`，关闭用 Ctrl+C。启动时可用 `-DataDir` 指定独立的数据目录。Windows 文件访问权限由该目录的 ACL 管理；请使用仅当前用户可访问的目录。
-
-## 模式
-
-| 模式 | 使用方式 |
+| 能力 | 进展 |
 | --- | --- |
-| `mock` | 默认。调度器从 SQLite 队列自动领取任务，角色化模拟适配器生成报告或请求决策。无外部网络调用。 |
-| `bridge` | 将样例复制成 `config.local.json`，把 `mode` 设为 `bridge`，通过 `-Config` 启动。外部本地客户端用自己的 Agent 令牌领取任务、提交报告或发起决策。服务不会自行运行外部客户端或调用厂商 API。 |
+| **任务工作台与真实派单** | 已合入主干。Neon 通道跑通了隔离执行、自动回报和独立验证。 |
+| **AI 会话舱** | [评审中](https://github.com/ETC233233/MeowAI-DevTeam/pull/21)。把选定会话的状态和可见事件放到同一处查看，包含 Codex 只读事件和统一 MCP 网关。 |
+| **更多执行通道** | DeepSeek 原生日志适配、现金额度门禁和多成员自动调度仍在推进。 |
 
-用 `-DataDir` 给两种模式使用不同的数据目录，可独立演练。协议、端点、权限、GitHub 接口设计和候选组长对比载于[架构与接入计划](ARCHITECTURE.md)。
+## 打开工作台
 
-## 运行测试
+Windows 上需要 Python 3.11+。以下命令在仓库目录运行。
 
 ```powershell
-python -m pip install -r requirements-dev.txt
-python -B -m unittest discover -s tests -v
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\Start-MeowAI.cmd
 ```
 
-测试覆盖审批顺序、角色越权、工作区创建、消息相关性、桥接决策往返、并发领取、运行租约、审计保护和重启持久性。Git 不可用时会跳过 worktree 流程测试。
+脚本会打开 [本机工作台](http://127.0.0.1:8770/)。开始真实派单前，配置 Git 仓库、Antigravity Bridge 和目标 Neon 会话。
 
+[任务与验收契约](docs/v1/V1-CONTRACT.md) · [既有 MCP 插件接入](PLUGINS.md) · [团队协作约定](AGENTS.md)
 
-## 本机派单台试点
-
-见 [`platform-pilot/使用说明.md`](platform-pilot/使用说明.md)。仓库不含运行数据、账户凭据、实际会话绑定或报告。默认是本机演练；真实 Neon 仅通过独立配置的隔离桥，尚不代表全厂商实时额度或任意真实会话接入。
