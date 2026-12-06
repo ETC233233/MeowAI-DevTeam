@@ -30,7 +30,7 @@ class AgentApiProtocol(Protocol):
         content: str,
         *,
         title: str = "MeowAI Neon Task",
-        as_user: bool = True,
+        as_user: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -90,11 +90,13 @@ class RealAgentApiClient:
         content: str,
         *,
         title: str = "MeowAI Neon Task",
-        as_user: bool = True,
+        as_user: bool = False,
     ) -> dict[str, Any]:
-        args = ["send-message", f"--title={title}"]
+        args = ["send-message"]
         if as_user:
             args.append("--as-user")
+        elif title:
+            args.append(f"--title={title}")
         args.extend([conversation_id, content])
         proc = self._run(*args)
         return {"ok": True, "stdout": (proc.stdout or "").strip()}
@@ -304,7 +306,7 @@ class NeonBridgeAdapter:
             session["external_session_ref"],
             prompt,
             title=f"MeowAI Task {task_id[:8]}",
-            as_user=True,
+            as_user=False,
         )
 
         response = {
