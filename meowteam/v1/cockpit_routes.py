@@ -33,6 +33,12 @@ class CockpitSelectSessionInput(StrictModel):
     conversation_id: str = Field(min_length=3, max_length=128)
     model_id: str = Field(min_length=1, max_length=64)
     title: str = Field(default="", max_length=120)
+    show_progress_summary: bool = False
+
+
+class CockpitProgressSummaryToggleInput(StrictModel):
+    model_id: str = Field(min_length=1, max_length=64)
+    enabled: bool
 
 
 class McpBindingCreateInput(StrictModel):
@@ -59,6 +65,7 @@ class McpPushMessageInput(StrictModel):
     session_id: str | None = Field(default=None, max_length=128)
     role: str = Field(default="assistant", min_length=1, max_length=32)
     content: LongText = ""
+    progress_summary: str = Field(default="", max_length=400)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
     sender: str = Field(default="", max_length=64)
     input_tokens: int = Field(default=0, ge=0)
@@ -157,8 +164,23 @@ def build_cockpit_routes(
             model_id=body.model_id,
             title=body.title,
             actor=actor,
+            show_progress_summary=body.show_progress_summary,
         )
         return JSONResponse(res, status_code=201)
+
+    async def toggle_progress_summary(r: Request):
+        _, sess = require_owner_or_session(r)
+        cid = r.path_params["conversation_id"]
+        body = await payload(r, CockpitProgressSummaryToggleInput)
+        actor = sess.role if sess is not None else "owner"
+        res = await asyncio.to_thread(
+            cockpit.set_session_progress_summary,
+            conversation_id=cid,
+            model_id=body.model_id,
+            enabled=body.enabled,
+            actor=actor,
+        )
+        return JSONResponse(res, status_code=200)
 
     async def unselect_session(r: Request):
         require_owner_or_session(r)
@@ -257,6 +279,7 @@ def build_cockpit_routes(
             binding=binding,
             role=body.role,
             content=body.content,
+            progress_summary=body.progress_summary,
             tool_calls=body.tool_calls,
             sender=body.sender,
             client_app=body.client_app,
@@ -273,6 +296,7 @@ def build_cockpit_routes(
         Route("/api/v1/cockpit/send", send, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/new", new_session, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/select", select_session, methods=["POST"]),
+        Route("/api/v1/cockpit/sessions/{conversation_id}/progress-summary", toggle_progress_summary, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/{conversation_id}", unselect_session, methods=["DELETE"]),
         Route("/api/v1/cockpit/mcp/bindings", mcp_bindings, methods=["GET", "POST"]),
         Route("/api/v1/cockpit/mcp-config", mcp_config, methods=["GET"]),

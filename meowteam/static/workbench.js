@@ -1343,11 +1343,12 @@ const CLIENT_GROUP_TITLES = {
 };
 
 const COCKPIT_STATUS_META = {
-  THINKING: ["思考中", "st-run", "dot-ok"],
+  THINKING: ["处理中", "st-run", "dot-ok"],
   RUNNING_TOOL: ["执行工具中", "st-run", "dot-ok"],
   ACTIVE: ["实时在线", "st-ok", "dot-ok"],
   IDLE: ["在线待命", "st-ok", "dot-accent"],
   STANDBY: ["直连就绪", "st-wait", "dot-accent"],
+  WAITING_APPROVAL: ["等待授权", "st-warn", "dot-warn"],
   WAITING_USER: ["等你回复", "st-warn", "dot-warn"],
   PAUSED: ["本周暂停", "st-bad", "dot-bad"],
   OFFLINE: ["待接入 MCP", "", "dot-idle"],
@@ -1487,6 +1488,9 @@ function renderCockpitHeader() {
     if (isPaused) {
       guard.hidden = false;
       guardText.textContent = `${m.display_name} 本周处于 PAUSED 状态：服务端禁止新建、发送或唤醒；选定的历史会话仅可只读查看。`;
+    } else if (m.live_status === "WAITING_APPROVAL") {
+      guard.hidden = false;
+      guardText.textContent = `${m.display_name} 正在客户端等待你批准 MCP 工具权限；原派单与租约已保留，批准后自动继续。`;
     } else if (m.live_status === "OFFLINE" && !isAgy) {
       guard.hidden = false;
       guardText.textContent = m.bound_session_id
@@ -1517,6 +1521,11 @@ async function loadCockpitMessages() {
     if (data.conversation_id && !cockpitActiveConvId) {
       cockpitActiveConvId = data.conversation_id;
     }
+    const progToggle = byId("cockpit-progress-toggle");
+    if (progToggle) {
+      progToggle.checked = Boolean(data.show_progress_summary);
+      progToggle.disabled = !cockpitActiveConvId;
+    }
     renderCockpitFeed(data.messages || []);
   } catch (err) {
     cockpitNotice(`加载会话消息失败：${err.message}`, "err");
@@ -1546,6 +1555,12 @@ function renderCockpitFeed(messages) {
     );
     if (when) meta.append(el("span", when));
     wrap.append(meta);
+
+    if (msg.progress_summary) {
+      const ps = el("div", "", "chat-progress-summary");
+      ps.append(el("strong", "进展摘要"), el("span", msg.progress_summary));
+      wrap.append(ps);
+    }
 
     if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
       const tools = el("div", "", "chat-tools");
@@ -1587,6 +1602,22 @@ function startCockpitStream() {
 byId("cockpit-conv-select")?.addEventListener("change", e => {
   cockpitActiveConvId = e.target.value;
   void loadCockpitMessages();
+});
+
+byId("cockpit-progress-toggle")?.addEventListener("change", async e => {
+  const m = getActiveCockpitModel();
+  if (!m || !cockpitActiveConvId) return;
+  try {
+    await api(`/api/v1/cockpit/sessions/${encodeURIComponent(cockpitActiveConvId)}/progress-summary`, {
+      method: "POST",
+      body: { model_id: m.model_id, enabled: Boolean(e.target.checked) },
+    });
+    cockpitNotice(e.target.checked ? "已为当前会话开启可见进展摘要（不采集原始 thinking）。" : "已关闭当前会话进展摘要。");
+    await loadCockpitMessages();
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    cockpitNotice(`切换进展摘要失败：${err.message}`, "err");
+  }
 });
 
 byId("cockpit-bind-session-toggle")?.addEventListener("click", () => {
@@ -1706,7 +1737,10 @@ function renderMcpModalTab(tab) {
   if (!cockpitMcpConfigs || !cockpitMcpConfigs[tab]) return;
   const cfg = cockpitMcpConfigs[tab];
   if (byId("mcp-tab-note")) byId("mcp-tab-note").textContent = `${cfg.title}：${cfg.note}`;
-  if (byId("mcp-config-code")) byId("mcp-config-code").textContent = JSON.stringify({ mcpServers: cfg.mcpServers }, null, 2);
+  const payloadOut = cfg.recommended_permissions
+    ? { mcpServers: cfg.mcpServers, recommended_permissions: cfg.recommended_permissions }
+    : { mcpServers: cfg.mcpServers };
+  if (byId("mcp-config-code")) byId("mcp-config-code").textContent = JSON.stringify(payloadOut, null, 2);
   if (byId("mcp-copy-status")) byId("mcp-copy-status").textContent = "";
 }
 

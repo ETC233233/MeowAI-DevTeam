@@ -390,6 +390,108 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertNotIn("cockpit-paused-confirm", html)
         self.assertNotIn("allow_paused_override", html)
         self.assertNotIn('style="', html)
+        self.assertIn("cockpit-progress-toggle", html)
+
+    def test_progress_summary_per_session_opt_in_waiting_approval_and_per_tool_permissions(self) -> None:
+        sess = self._login("p2-prog-otp-0001")
+
+        # 1. Antigravity selected session: progress_summary OFF by default, ON per-session without raw thinking
+        self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "gemini-neon", "conversation_id": "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001"},
+            headers=sess,
+        )
+        m_off = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gemini-neon&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
+            headers=sess,
+        ).json()
+        self.assertFalse(m_off["show_progress_summary"])
+        self.assertEqual(m_off["messages"][1]["progress_summary"], "")
+
+        tog = self.hub.post(
+            "/api/v1/cockpit/sessions/aaaa1111-bbbb-cccc-dddd-eeeeeeee0001/progress-summary",
+            json={"model_id": "gemini-neon", "enabled": True},
+            headers=sess,
+        )
+        self.assertEqual(tog.status_code, 200)
+        m_on = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gemini-neon&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
+            headers=sess,
+        )
+        self.assertTrue(m_on.json()["show_progress_summary"])
+        self.assertIn("Read filter tests", m_on.json()["messages"][1]["progress_summary"])
+        self.assertNotIn("PRIVATE_RAW_CHAIN_OF_THOUGHT_MUST_NEVER_APPEAR", m_on.text)
+
+        # 2. MCP model-generated explicit progress_summary + WAITING_APPROVAL keeps lease intact
+        b_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "sess-prog-01"},
+            headers=self._owner_headers(),
+        ).json()
+        tok = b_gpt["mcp_token"]
+
+        self.hub.post(
+            "/api/v1/cockpit/send",
+            json={"model_id": "gpt-6.2-sol", "session_id": "sess-prog-01", "content": "check progress"},
+            headers=sess,
+        )
+        polled = self.hub.post("/api/v1/cockpit/mcp/poll", json={"lease_seconds": 60}, headers=self._mcp_headers(tok)).json()
+        lease_id = polled["messages"][0]["lease_id"]
+        msg_id = polled["messages"][0]["message_id"]
+
+        # Client enters WAITING_APPROVAL -> overview reports WAITING_APPROVAL while lease stays LEASED
+        hb = self.hub.post(
+            "/api/v1/cockpit/mcp/heartbeat",
+            json={"live_status": "WAITING_APPROVAL", "activity": "等待客户端确认工具权限"},
+            headers=self._mcp_headers(tok),
+        )
+        self.assertEqual(hb.status_code, 200)
+        ov = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
+        sol = next(m for m in ov["models"] if m["model_id"] == "gpt-6.2-sol")
+        self.assertEqual(sol["live_status"], "WAITING_APPROVAL")
+
+        # Lease still valid for ack after approval
+        ack = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": msg_id, "lease_id": lease_id},
+            headers=self._mcp_headers(tok),
+        )
+        self.assertEqual(ack.status_code, 200)
+
+        # Model pushes explicit visible progress_summary (per-session opt-in controls visibility)
+        self.hub.post(
+            "/api/v1/cockpit/mcp/message",
+            json={
+                "role": "assistant",
+                "content": "检查完成，测试全部通过。",
+                "progress_summary": "正在核对过滤测试边界；已确认 11 条离线用例通过；下一步等待 Owner 审阅。",
+            },
+            headers=self._mcp_headers(tok),
+        )
+        before_opt = self.hub.get("/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=sess-prog-01", headers=sess).json()
+        self.assertEqual(before_opt["messages"][-1]["progress_summary"], "")
+
+        self.hub.post(
+            "/api/v1/cockpit/sessions/sess-prog-01/progress-summary",
+            json={"model_id": "gpt-6.2-sol", "enabled": True},
+            headers=sess,
+        )
+        after_opt = self.hub.get("/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=sess-prog-01", headers=sess).json()
+        self.assertIn("已确认 11 条离线用例通过", after_opt["messages"][-1]["progress_summary"])
+
+        # 3. MCP config recommends ONLY the 4 per-tool permissions (NEVER wildcard mcp(meowai-antigravity/*))
+        cfg = self.hub.get("/api/v1/cockpit/mcp-config", headers=sess).json()
+        perms = cfg["antigravity"]["recommended_permissions"]
+        self.assertEqual(
+            set(perms.keys()),
+            {
+                "mcp(meowai-antigravity/cockpit_heartbeat)",
+                "mcp(meowai-antigravity/cockpit_poll_inbox)",
+                "mcp(meowai-antigravity/cockpit_ack_message)",
+                "mcp(meowai-antigravity/cockpit_push_message)",
+            },
+        )
+        self.assertNotIn("mcp(meowai-antigravity/*)", perms)
 
 
 if __name__ == "__main__":

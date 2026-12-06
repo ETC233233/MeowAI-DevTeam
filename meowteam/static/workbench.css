@@ -1655,6 +1655,33 @@ select:focus {
 }
 .cockpit-select-bar input { flex: 1; min-width: 0; }
 
+.cockpit-progress-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+  font-size: 0.78rem;
+  font-weight: 550;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cockpit-progress-switch input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+
+.chat-progress-summary {
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-ring);
+  color: var(--text);
+  font-size: 0.80rem;
+  line-height: 1.45;
+}
+.chat-progress-summary strong { color: var(--accent); margin-right: 6px; }
+
 .chat-tools {
   display: flex;
   flex-wrap: wrap;

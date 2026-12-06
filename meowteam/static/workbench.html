@@ -204,6 +204,10 @@
                   <div id="cockpit-active-meta" class="muted">选择左侧任意模型即可查看实时对话、思考过程与工具执行记录</div>
                 </div>
                 <div class="cockpit-stage-actions">
+                  <label class="cockpit-progress-switch" title="按当前会话开关可见进展摘要（不采集原始 thinking）">
+                    <input id="cockpit-progress-toggle" type="checkbox">
+                    <span>进展摘要</span>
+                  </label>
                   <select id="cockpit-conv-select" class="project-select cockpit-conv-select" aria-label="切换已选定会话" hidden></select>
                   <button id="cockpit-bind-session-toggle" type="button" class="btn-subtle btn-sm" hidden>绑定选定会话</button>
                   <button id="cockpit-new-session-btn" type="button" class="btn-subtle btn-sm" hidden>+ 新建会话</button>

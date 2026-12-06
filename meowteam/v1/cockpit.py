@@ -170,8 +170,15 @@ class AntigravityTranscriptReader:
             "mtime": mtime,
         }
 
-    def read_visible_messages(self, conversation_id: str, *, limit: int = 60) -> list[dict[str, Any]]:
-        """Return ONLY visible user/assistant messages, public tool events, and usage (NO thinking)."""
+    def read_visible_messages(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 60,
+        include_progress_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return ONLY visible user/assistant messages, public tool events, usage, and optional
+        public progress summary derived strictly from visible events (NEVER raw thinking)."""
         path = self._safe_transcript_path(conversation_id)
         if path is None:
             return []
@@ -226,6 +233,13 @@ class AntigravityTranscriptReader:
                 # Skip turns that contain neither visible content nor tool events (never leak raw thinking)
                 if not content and not tcalls:
                     continue
+                prog_summary = ""
+                if include_progress_summary:
+                    if tcalls:
+                        summaries = [tc["summary"] or tc["name"] for tc in tcalls[:3]]
+                        prog_summary = _redact(f"执行可见工具：{', '.join(summaries)}", 240)
+                    elif content:
+                        prog_summary = _redact(content.splitlines()[0], 180)
                 items.append(
                     {
                         "message_id": f"agy-{conversation_id[:8]}-{step_idx}",
@@ -233,6 +247,7 @@ class AntigravityTranscriptReader:
                         "role": "assistant" if content else "tool",
                         "sender": str(rec.get("model") or "Antigravity"),
                         "content": content,
+                        "progress_summary": prog_summary,
                         "tool_calls": tcalls,
                         "model": rec.get("model"),
                         "usage": {
@@ -352,6 +367,7 @@ class CockpitService:
         model_id: str,
         title: str = "",
         actor: str = "owner",
+        show_progress_summary: bool = False,
     ) -> dict[str, Any]:
         cid = conversation_id.strip()
         if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
@@ -363,16 +379,19 @@ class CockpitService:
         summary = self.reader.summarize_conversation(cid, now=self._clock()) if client_app == "antigravity" else None
         resolved_title = title.strip() or (summary["title"] if summary else f"选定会话 {cid[:8]}")
         now_iso = _utc_now_iso()
+        flag = 1 if show_progress_summary else 0
         with self.engine._lock:
             self.engine._conn.execute(
                 """
-                INSERT INTO cockpit_selected_sessions(conversation_id, model_id, client_app, title, selected_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO cockpit_selected_sessions(
+                    conversation_id, model_id, client_app, title, selected_by, show_progress_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conversation_id) DO UPDATE SET
                     model_id=excluded.model_id,
-                    title=excluded.title
+                    title=excluded.title,
+                    show_progress_summary=excluded.show_progress_summary
                 """,
-                (cid, model_id, client_app, resolved_title[:120], actor, now_iso),
+                (cid, model_id, client_app, resolved_title[:120], actor, flag, now_iso),
             )
             self.engine._conn.commit()
         return {
@@ -381,8 +400,59 @@ class CockpitService:
             "client_app": client_app,
             "title": resolved_title[:120],
             "selected_by": actor,
+            "show_progress_summary": bool(flag),
             "created_at": now_iso,
         }
+
+    def set_session_progress_summary(
+        self,
+        *,
+        conversation_id: str,
+        model_id: str,
+        enabled: bool,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Per-session Owner switch enabling or disabling visible progress summary display."""
+        cid = conversation_id.strip()
+        if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
+            raise EngineError(422, "INVALID_REQUEST", "conversation_id 格式无效")
+        prof = self._require_profile(model_id)
+        client_app = prof.get("client_app") or "mcp"
+        flag = 1 if enabled else 0
+        now_iso = _utc_now_iso()
+        with self.engine._lock:
+            existing = self.engine._conn.execute(
+                "SELECT * FROM cockpit_selected_sessions WHERE conversation_id=?",
+                (cid,),
+            ).fetchone()
+            if existing is None:
+                if client_app == "antigravity":
+                    raise EngineError(403, "SESSION_NOT_SELECTED", f"请先选定 Antigravity 会话 {cid} 再开启进展摘要")
+                self.engine._conn.execute(
+                    """
+                    INSERT INTO cockpit_selected_sessions(
+                        conversation_id, model_id, client_app, title, selected_by, show_progress_summary, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, model_id, client_app, f"MCP 会话 {cid[:16]}", actor, flag, now_iso),
+                )
+            else:
+                self.engine._conn.execute(
+                    "UPDATE cockpit_selected_sessions SET show_progress_summary=? WHERE conversation_id=?",
+                    (flag, cid),
+                )
+            self.engine._conn.commit()
+        return {"conversation_id": cid, "model_id": model_id, "show_progress_summary": bool(flag)}
+
+    def _session_shows_progress_summary(self, conversation_id: str) -> bool:
+        if not conversation_id:
+            return False
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT show_progress_summary FROM cockpit_selected_sessions WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+        return bool(row and int(row["show_progress_summary"]) == 1)
 
     def unselect_session(self, *, conversation_id: str) -> dict[str, Any]:
         cid = conversation_id.strip()
@@ -604,7 +674,6 @@ class CockpitService:
         prof = self._require_profile(model_id)
         client_app = prof.get("client_app") or ""
         resolved_conv = conversation_id.strip()
-
         mirrored: list[dict[str, Any]] = []
         if client_app == "antigravity":
             selected = self.list_selected_sessions(model_id=model_id)
@@ -613,8 +682,18 @@ class CockpitService:
                     raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {resolved_conv} 未被 Owner 选定镜像")
             elif selected:
                 resolved_conv = selected[0]["conversation_id"]
-            if resolved_conv:
-                mirrored = self.reader.read_visible_messages(resolved_conv, limit=limit)
+        elif not resolved_conv:
+            bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
+            if bindings:
+                resolved_conv = bindings[0]["session_id"]
+
+        show_summary = self._session_shows_progress_summary(resolved_conv)
+        if client_app == "antigravity" and resolved_conv:
+            mirrored = self.reader.read_visible_messages(
+                resolved_conv,
+                limit=limit,
+                include_progress_summary=show_summary,
+            )
 
         with self.engine._lock:
             if resolved_conv:
@@ -643,6 +722,7 @@ class CockpitService:
                     "role": r["role"],
                     "sender": r["sender"],
                     "content": r["content"],
+                    "progress_summary": r["progress_summary"] if show_summary else "",
                     "tool_calls": tcalls,
                     "delivery_status": r["delivery_status"],
                     "lease_id": r["lease_id"],
@@ -666,6 +746,7 @@ class CockpitService:
             "model_id": model_id,
             "client_app": client_app,
             "read_only": prof.get("status") == "PAUSED",
+            "show_progress_summary": show_summary,
             "conversation_id": resolved_conv,
             "messages": combined[-limit:],
         }
@@ -796,6 +877,7 @@ class CockpitService:
         role: str,
         sender: str,
         content: str,
+        progress_summary: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         delivery_status: str = "QUEUED",
         created_at: str | None = None,
@@ -804,15 +886,16 @@ class CockpitService:
         now_iso = created_at or _utc_now_iso()
         tc_json = json.dumps(tool_calls or [], ensure_ascii=False)
         redacted = _redact(content, 12000)
+        redacted_summary = _redact(progress_summary.strip(), 400) if progress_summary else ""
         with self.engine._lock:
             cur = self.engine._conn.execute(
                 """
                 INSERT INTO cockpit_messages(
                     message_id, model_id, session_id, conversation_id, role, sender, content,
-                    tool_calls_json, delivery_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    progress_summary, tool_calls_json, delivery_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mid, model_id, session_id, conversation_id, role, sender, redacted, tc_json, delivery_status, now_iso),
+                (mid, model_id, session_id, conversation_id, role, sender, redacted, redacted_summary, tc_json, delivery_status, now_iso),
             )
             seq = int(cur.lastrowid)
             self.engine._conn.commit()
@@ -825,6 +908,7 @@ class CockpitService:
             "role": role,
             "sender": sender,
             "content": redacted,
+            "progress_summary": redacted_summary,
             "tool_calls": tool_calls or [],
             "delivery_status": delivery_status,
             "lease_id": None,
@@ -1076,6 +1160,7 @@ class CockpitService:
         binding: dict[str, Any],
         role: str = "assistant",
         content: str = "",
+        progress_summary: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         sender: str = "",
         client_app: str | None = None,
@@ -1084,7 +1169,7 @@ class CockpitService:
         input_tokens: int = 0,
         output_tokens: int = 0,
     ) -> dict[str, Any]:
-        """Store ONLY visible replies / public tool events / usage from bound MCP client (NO thinking)."""
+        """Store ONLY visible replies / explicit 1-2 sentence progress summary / public tool events / usage (NO raw thinking)."""
         self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
         if role not in ("assistant", "tool", "system"):
             raise EngineError(422, "INVALID_REQUEST", f"invalid MCP push role: {role}")
@@ -1097,6 +1182,7 @@ class CockpitService:
             role=role,
             sender=sender or mid,
             content=content,
+            progress_summary=progress_summary,
             tool_calls=tool_calls,
             delivery_status="DELIVERED",
         )
@@ -1104,7 +1190,7 @@ class CockpitService:
             model_id=mid,
             client_app=binding["client_app"],
             live_status="ACTIVE" if role == "tool" else "IDLE",
-            activity=(content or "已回传公开摘要")[:80],
+            activity=(progress_summary or content or "已回传公开摘要")[:80],
             active_conversation_id=sid,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -1139,7 +1225,16 @@ class CockpitService:
         return {
             "antigravity": {
                 "title": "Antigravity（Gemini Neon / Hydrogen + 内置 Claude 只读）",
-                "note": "仅镜像 Owner 显式选定的会话、可见消息、公开工具事件与用量；不采集原始 thinking，暂停模型禁止唤醒。",
+                "note": (
+                    "仅镜像 Owner 显式选定的会话、可见消息、可选进展摘要、公开工具事件与用量（不采集原始 thinking）。"
+                    "请仅按具体工具授权以下 4 项通信工具，不要使用 mcp(meowai-antigravity/*) 通配符；若仍弹窗，会话舱将显示「等待授权」并保留原派单与租约。"
+                ),
+                "recommended_permissions": {
+                    "mcp(meowai-antigravity/cockpit_heartbeat)": "allow",
+                    "mcp(meowai-antigravity/cockpit_poll_inbox)": "allow",
+                    "mcp(meowai-antigravity/cockpit_ack_message)": "allow",
+                    "mcp(meowai-antigravity/cockpit_push_message)": "allow",
+                },
                 "mcpServers": {"meowai-antigravity": _entry("antigravity", "gemini-neon", "sess-agy-01")},
             },
             "chatgpt": {

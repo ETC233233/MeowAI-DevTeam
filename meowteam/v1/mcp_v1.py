@@ -91,7 +91,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         input_tokens: int = 0,
         output_tokens: int = 0,
     ) -> dict[str, Any]:
-        """Report this bound session's real live status and token usage to 8770."""
+        """Report this bound session's live status (IDLE / ACTIVE / RUNNING_TOOL / WAITING_APPROVAL / WAITING_USER) and usage to 8770."""
         return await hub.request(
             "cockpit/mcp/heartbeat",
             method="POST",
@@ -144,11 +144,12 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
     async def cockpit_push_message(
         content: str,
         role: str = "assistant",
+        progress_summary: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         input_tokens: int = 0,
         output_tokens: int = 0,
     ) -> dict[str, Any]:
-        """Push a visible reply or public tool event (never raw thinking) to the 8770 Cockpit."""
+        """Push a visible reply, optional 1-2 sentence progress summary (what you're doing, found, next/blocker), or public tool event. Never send raw thinking."""
         return await hub.request(
             "cockpit/mcp/message",
             method="POST",
@@ -158,6 +159,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
                 "session_id": hub.session_id,
                 "role": role,
                 "content": content,
+                "progress_summary": progress_summary,
                 "tool_calls": tool_calls or [],
                 "sender": hub.default_model,
                 "input_tokens": input_tokens,
