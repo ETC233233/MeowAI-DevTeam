@@ -728,6 +728,7 @@ def build_hub(
     cockpit_routes = build_cockpit_routes(
         cockpit,
         resolve_auth=resolve_auth,
+        owner_only=owner_only,
         port=port,
         mcp_token=owner_token,
     )

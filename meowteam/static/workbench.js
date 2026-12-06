@@ -1354,15 +1354,16 @@ const COCKPIT_STATUS_META = {
 };
 
 const DELIVERY_LABELS = {
-  MIRRORED: "Antigravity 实时镜像",
+  MIRRORED: "选定会话镜像",
   SENT: "已发送至客户端",
-  DELIVERED: "MCP 已送达",
-  QUEUED: "待 MCP 客户端领取",
+  LEASED: "租约处理中 · 待确认",
+  DELIVERED: "已确认送达",
+  QUEUED: "待 MCP 租约领取",
   FAILED: "发送失败",
 };
 
 let cockpitModels = [];
-let cockpitAgyConvs = [];
+let cockpitSelectedSessions = [];
 let cockpitActiveModelId = "gemini-neon";
 let cockpitActiveConvId = "";
 let cockpitMcpConfigs = null;
@@ -1385,7 +1386,7 @@ async function loadCockpitOverview() {
   try {
     const data = await api("/api/v1/cockpit/overview");
     cockpitModels = data.models || [];
-    cockpitAgyConvs = data.antigravity_conversations || [];
+    cockpitSelectedSessions = data.selected_sessions || [];
     const onlineCount = cockpitModels.filter(m => !["OFFLINE", "PAUSED"].includes(m.live_status)).length;
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = String(onlineCount);
     if (!cockpitModels.some(m => m.model_id === cockpitActiveModelId) && cockpitModels.length) {
@@ -1425,7 +1426,7 @@ function renderCockpitRoster() {
       btn.addEventListener("click", () => {
         cockpitActiveModelId = m.model_id;
         cockpitActiveConvId = m.active_conversation_id || "";
-        if (byId("cockpit-paused-confirm")) byId("cockpit-paused-confirm").checked = false;
+        if (byId("cockpit-select-form")) byId("cockpit-select-form").hidden = true;
         renderCockpitRoster();
         renderCockpitHeader();
         void loadCockpitMessages();
@@ -1456,45 +1457,55 @@ function renderCockpitHeader() {
   if (byId("cockpit-active-meta")) byId("cockpit-active-meta").textContent = metaParts.join(" · ");
 
   const convSel = byId("cockpit-conv-select");
+  const bindBtn = byId("cockpit-bind-session-toggle");
   const newBtn = byId("cockpit-new-session-btn");
   const isAgy = m.client_app === "antigravity";
+  const isPaused = Boolean(m.read_only || m.profile_status === "PAUSED");
   if (convSel) {
-    convSel.hidden = !isAgy;
-    if (isAgy) {
-      const opts = [el("option", "自动匹配最新会话")];
-      opts[0].value = "";
-      for (const c of cockpitAgyConvs) {
-        const label = `${c.title} (${c.observed_model || c.conversation_id.slice(0, 6)})`;
+    const modelSessions = cockpitSelectedSessions.filter(s => s.model_id === m.model_id);
+    convSel.hidden = !isAgy || !modelSessions.length;
+    if (isAgy && modelSessions.length) {
+      const opts = modelSessions.map(c => {
+        const label = `${c.title || c.conversation_id.slice(0, 8)} (${c.observed_model || c.conversation_id.slice(0, 6)})`;
         const opt = el("option", label);
         opt.value = c.conversation_id;
         if (c.conversation_id === cockpitActiveConvId) opt.selected = true;
-        opts.push(opt);
-      }
+        return opt;
+      });
       convSel.replaceChildren(...opts);
     }
   }
-  if (newBtn) newBtn.hidden = !isAgy;
+  if (bindBtn) bindBtn.hidden = !isAgy;
+  if (newBtn) {
+    newBtn.hidden = !isAgy;
+    newBtn.disabled = isPaused;
+  }
 
   const guard = byId("cockpit-guard-banner");
   const guardText = byId("cockpit-guard-text");
-  const pausedWrap = byId("cockpit-paused-confirm-wrap");
-  if (guard && guardText && pausedWrap) {
-    if (m.profile_status === "PAUSED") {
+  if (guard && guardText) {
+    if (isPaused) {
       guard.hidden = false;
-      guardText.textContent = `${m.display_name} 当前标记为本周暂停。如需在 Antigravity 内强制唤醒，请勾选右侧确认。`;
-      pausedWrap.hidden = false;
+      guardText.textContent = `${m.display_name} 本周处于 PAUSED 状态：服务端禁止新建、发送或唤醒；选定的历史会话仅可只读查看。`;
     } else if (m.live_status === "OFFLINE" && !isAgy) {
       guard.hidden = false;
-      guardText.textContent = `当前 ${CLIENT_GROUP_TITLES[m.client_app] || m.client_app} 尚未发来 MCP 心跳；你仍可先发消息进入收件箱，客户端连上 MCP 后会自动领取。`;
-      pausedWrap.hidden = true;
+      guardText.textContent = m.bound_session_id
+        ? `已绑定会话 ${m.bound_session_id}，等待对应 MCP 客户端心跳上线（发出的消息将按租约排队待确认）。`
+        : `尚未签发 ${CLIENT_GROUP_TITLES[m.client_app] || m.client_app} 的客户端+会话绑定凭据，请先点「接入 MCP」查看配置。`;
     } else {
       guard.hidden = true;
-      pausedWrap.hidden = true;
     }
   }
 
   const input = byId("cockpit-input");
-  if (input) input.placeholder = `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
+  const sendBtn = byId("cockpit-send-btn");
+  if (input) {
+    input.disabled = isPaused;
+    input.placeholder = isPaused
+      ? `${m.display_name} 本周暂停中（仅支持历史选定会话只读）`
+      : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
+  }
+  if (sendBtn) sendBtn.disabled = isPaused;
 }
 
 async function loadCockpitMessages() {
@@ -1535,12 +1546,6 @@ function renderCockpitFeed(messages) {
     );
     if (when) meta.append(el("span", when));
     wrap.append(meta);
-
-    if (msg.thinking) {
-      const det = el("details", "", "chat-thinking");
-      det.append(el("summary", "查看模型思考过程"), el("div", msg.thinking, "chat-thinking-body"));
-      wrap.append(det);
-    }
 
     if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
       const tools = el("div", "", "chat-tools");
@@ -1584,6 +1589,35 @@ byId("cockpit-conv-select")?.addEventListener("change", e => {
   void loadCockpitMessages();
 });
 
+byId("cockpit-bind-session-toggle")?.addEventListener("click", () => {
+  const f = byId("cockpit-select-form");
+  if (f) {
+    f.hidden = !f.hidden;
+    if (!f.hidden) byId("cockpit-select-id")?.focus();
+  }
+});
+
+byId("cockpit-select-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = getActiveCockpitModel();
+  const cid = (byId("cockpit-select-id")?.value || "").trim();
+  if (!m || !cid) return;
+  try {
+    const res = await api("/api/v1/cockpit/sessions/select", {
+      method: "POST",
+      body: { model_id: m.model_id, conversation_id: cid },
+    });
+    byId("cockpit-select-id").value = "";
+    byId("cockpit-select-form").hidden = true;
+    cockpitActiveConvId = res.conversation_id;
+    cockpitNotice(`已绑定并镜像选定会话（${res.conversation_id.slice(0, 8)}）`);
+    await loadCockpitOverview();
+    await loadCockpitMessages();
+  } catch (err) {
+    cockpitNotice(`绑定会话失败：${err.message}`, "err");
+  }
+});
+
 byId("cockpit-new-session-btn")?.addEventListener("click", async () => {
   const m = getActiveCockpitModel();
   if (!m) return;
@@ -1596,7 +1630,6 @@ byId("cockpit-new-session-btn")?.addEventListener("click", async () => {
       body: {
         model_id: m.model_id,
         prompt: promptText,
-        allow_paused_override: Boolean(byId("cockpit-paused-confirm")?.checked),
       },
     });
     if (input) input.value = "";
@@ -1633,22 +1666,21 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
         model_id: m.model_id,
         content: text,
         conversation_id: cockpitActiveConvId,
-        allow_paused_override: Boolean(byId("cockpit-paused-confirm")?.checked),
       },
     });
     input.value = "";
     if (res.conversation_id) cockpitActiveConvId = res.conversation_id;
     cockpitNotice(
       res.delivery_status === "QUEUED"
-        ? "已写入 MCP 收件箱，客户端拉取后将自动送达。"
-        : "已发送至 Antigravity 真实会话。"
+        ? "已进入 MCP 租约队列，客户端领取并确认后标为送达。"
+        : "已发送至选定的 Antigravity 会话。"
     );
     await loadCockpitOverview();
     await loadCockpitMessages();
   } catch (err) {
     cockpitNotice(`发送未完成：${err.message}`, "err");
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn && !m.read_only) btn.disabled = false;
   }
 });
 

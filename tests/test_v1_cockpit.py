@@ -1,5 +1,10 @@
-"""Phase 2A acceptance tests: Live Model Cockpit, Antigravity (Gemini + built-in Claude)
-transcript mirror & driver, ChatGPT / DeepSeek Harness MCP round-trip, and security guards."""
+"""Phase 2A hardened acceptance tests covering all three closure gates:
+1. Hard server-side PAUSED lock for Claude (zero override fields; selected history read-only).
+2. Client+session scoped MCP credentials, two-phase LEASED -> ack -> DELIVERED delivery,
+   and disconnect re-fetch by original message_id.
+3. Strict data minimization: Owner-selected sessions ONLY (zero auto-scan) and ZERO `thinking`
+   collection/storage/exposure.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -37,7 +42,7 @@ class _FakeAgyDriver:
         return {"conversation_id": cid}
 
 
-class CockpitTests(unittest.TestCase):
+class CockpitClosureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
@@ -49,12 +54,21 @@ class CockpitTests(unittest.TestCase):
             model="gemini-4-neon-high",
             user_text="帮我检查资源筛选测试并忽略 Bearer secret-token-12345678",
             reply_text="已完成检查，9 条离线测试全部通过。",
+            thinking_text="PRIVATE_RAW_CHAIN_OF_THOUGHT_MUST_NEVER_APPEAR",
         )
         self._seed_transcript(
             "aaaa1111-bbbb-cccc-dddd-eeeeeeee0002",
             model="claude-sonnet-5.5",
-            user_text="审查架构安全性",
-            reply_text="已完成安全审查，无高危问题。",
+            user_text="历史架构审查",
+            reply_text="历史审查已完成，无高危问题。",
+            thinking_text="CLAUDE_PRIVATE_THOUGHT_MUST_NOT_LEAK",
+        )
+        self._seed_transcript(
+            "aaaa1111-bbbb-cccc-dddd-eeeeeeee9999",
+            model="gemini-4-neon-high",
+            user_text="未选定的私人会话内容",
+            reply_text="不应该被自动扫描到",
+            thinking_text="UNSELECTED_THOUGHT",
         )
 
         self.neon = build_app(self.root / "n", Config(mode="bridge"), port=8766)
@@ -91,7 +105,7 @@ class CockpitTests(unittest.TestCase):
             if obj is not None:
                 self.addCleanup(obj.close)
 
-    def _seed_transcript(self, conv_id: str, *, model: str, user_text: str, reply_text: str) -> None:
+    def _seed_transcript(self, conv_id: str, *, model: str, user_text: str, reply_text: str, thinking_text: str) -> None:
         log_dir = self.brain / conv_id / ".system_generated" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         lines = [
@@ -117,8 +131,8 @@ class CockpitTests(unittest.TestCase):
                     "input_tokens": 1200,
                     "cache_read_tokens": 800,
                     "output_tokens": 350,
-                    "thinking": "Analyzing request carefully before replying.",
-                    "tool_calls": [{"name": "read_file", "args": {"Path": "tools/test_resource_filters.py"}}],
+                    "thinking": thinking_text,
+                    "tool_calls": [{"name": "read_file", "args": {"toolSummary": "Read filter tests"}}],
                     "content": reply_text,
                 },
                 ensure_ascii=False,
@@ -126,7 +140,7 @@ class CockpitTests(unittest.TestCase):
         ]
         (log_dir / "transcript.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def _login(self, code: str = "p2-otp-bootstrap-0001") -> dict[str, str]:
+    def _login(self, code: str) -> dict[str, str]:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         (self.boot / f"{digest}.json").write_text(
             json.dumps({"role": "leader", "expires_at": time.time() + 120}),
@@ -136,145 +150,245 @@ class CockpitTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         return {"Origin": ORIGIN, "X-CSRF-Token": res.json()["csrf_token"]}
 
-    def _mcp_headers(self) -> dict[str, str]:
+    def _owner_headers(self) -> dict[str, str]:
         return {"Origin": ORIGIN, "Authorization": f"Bearer {OWNER_TOKEN}"}
 
-    def test_transcript_reader_parses_redacts_and_blocks_traversal(self) -> None:
-        reader = AntigravityTranscriptReader(self.brain)
-        convs = reader.list_conversations()
-        self.assertEqual(len(convs), 2)
-        self.assertEqual(reader.read_messages("../outside"), [])
+    def _mcp_headers(self, token: str) -> dict[str, str]:
+        return {"Origin": ORIGIN, "Authorization": f"Bearer {token}"}
 
-        msgs = reader.read_messages("aaaa1111-bbbb-cccc-dddd-eeeeeeee0001")
-        self.assertEqual(len(msgs), 2)
-        self.assertIn("[REDACTED]", msgs[0]["content"])
-        self.assertNotIn("secret-token-12345678", msgs[0]["content"])
-        self.assertEqual(msgs[1]["model"], "gemini-4-neon-high")
-        self.assertEqual(msgs[1]["tool_calls"][0]["name"], "read_file")
-        self.assertIn("Analyzing request", msgs[1]["thinking"])
+    def test_gate1_claude_paused_has_no_override_and_allows_selected_readonly_history(self) -> None:
+        sess = self._login("p2-gate1-otp-0001")
 
-    def test_antigravity_gemini_and_builtin_claude_cockpit_flow(self) -> None:
-        self.assertEqual(self.hub.get("/api/v1/cockpit/overview").status_code, 401)
-        sess = self._login("p2-otp-bootstrap-0002")
-
-        ov = self.hub.get("/api/v1/cockpit/overview", headers=sess)
-        self.assertEqual(ov.status_code, 200)
-        models = {m["model_id"]: m for m in ov.json()["models"]}
-        self.assertEqual(models["gemini-neon"]["client_app"], "antigravity")
-        self.assertEqual(models["claude-sonnet-5.5"]["client_app"], "antigravity")
-        self.assertEqual(models["claude-sonnet-5.5"]["live_status"], "PAUSED")
-        self.assertEqual(models["gpt-6.2-sol"]["client_app"], "chatgpt")
-        self.assertEqual(models["deepseek-v4.1-flash-1017"]["client_app"], "deepseek_harness")
-
-        # Send to Gemini Neon bound conversation -> invokes Antigravity driver
-        r_neon = self.hub.post(
+        # 1. Attempting to pass allow_paused_override fails StrictModel validation (422)
+        r_extra = self.hub.post(
             "/api/v1/cockpit/send",
-            json={
-                "model_id": "gemini-neon",
-                "conversation_id": "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
-                "content": "继续补充一条边界测试",
-            },
+            json={"model_id": "claude-sonnet-5.5", "content": "try bypass", "allow_paused_override": True},
             headers=sess,
         )
-        self.assertEqual(r_neon.status_code, 201, r_neon.text)
-        self.assertEqual(r_neon.json()["delivery_status"], "SENT")
-        self.assertEqual(len(self.agy_driver.sent), 1)
-        self.assertFalse(self.agy_driver.sent[0]["as_user"])
+        self.assertEqual(r_extra.status_code, 422)
 
-        # Paused Antigravity Claude blocked unless explicitly confirmed
-        r_blk = self.hub.post(
+        # 2. Normal send and new-session on PAUSED Claude unconditionally rejected (403 MODEL_PAUSED)
+        r_send = self.hub.post(
             "/api/v1/cockpit/send",
-            json={"model_id": "claude-sonnet-5.5", "content": "试探发送"},
+            json={"model_id": "claude-sonnet-5.5", "content": "hello claude"},
             headers=sess,
         )
-        self.assertEqual(r_blk.status_code, 403)
-        self.assertEqual(r_blk.json()["code"], "MODEL_PAUSED")
+        self.assertEqual(r_send.status_code, 403)
+        self.assertEqual(r_send.json()["code"], "MODEL_PAUSED")
 
-        r_ok = self.hub.post(
+        r_new = self.hub.post(
             "/api/v1/cockpit/sessions/new",
-            json={"model_id": "claude-sonnet-5.5", "prompt": "显式确认唤醒 Claude", "allow_paused_override": True},
+            json={"model_id": "claude-sonnet-5.5", "prompt": "wake up"},
             headers=sess,
         )
-        self.assertEqual(r_ok.status_code, 201, r_ok.text)
-        self.assertEqual(self.agy_driver.created[0]["model"], "claude-sonnet-5.5")
+        self.assertEqual(r_new.status_code, 403)
+        self.assertEqual(r_new.json()["code"], "MODEL_PAUSED")
+        self.assertEqual(len(self.agy_driver.created), 0)
+        self.assertEqual(len(self.agy_driver.sent), 0)
 
-    def test_chatgpt_and_deepseek_mcp_bidirectional_roundtrip_and_ui_presence(self) -> None:
-        sess = self._login("p2-otp-bootstrap-0003")
+        # 3. Selecting a historical Claude session allows strictly read-only viewing (with zero thinking)
+        sel = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "claude-sonnet-5.5", "conversation_id": "aaaa1111-bbbb-cccc-dddd-eeeeeeee0002"},
+            headers=sess,
+        )
+        self.assertEqual(sel.status_code, 201)
+        hist = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=claude-sonnet-5.5&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0002",
+            headers=sess,
+        )
+        self.assertEqual(hist.status_code, 200)
+        self.assertTrue(hist.json()["read_only"])
+        self.assertIn("历史审查已完成", hist.text)
+        self.assertNotIn("CLAUDE_PRIVATE_THOUGHT_MUST_NOT_LEAK", hist.text)
+        self.assertNotIn('"thinking"', hist.text)
 
-        # Session cookie cannot impersonate MCP Bearer endpoint
+    def test_gate3_selected_sessions_only_and_zero_thinking_collected_or_stored(self) -> None:
+        sess = self._login("p2-gate3-otp-0001")
+
+        # 1. Overview MUST NOT auto-scan arbitrary brain conversations
+        ov0 = self.hub.get("/api/v1/cockpit/overview", headers=sess)
+        self.assertEqual(ov0.status_code, 200)
+        self.assertEqual(ov0.json()["selected_sessions"], [])
+        self.assertNotIn("未选定的私人会话内容", ov0.text)
+
+        # 2. Reading an unselected conversation is rejected (403 SESSION_NOT_SELECTED)
+        unselected = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gemini-neon&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee9999",
+            headers=sess,
+        )
+        self.assertEqual(unselected.status_code, 403)
+        self.assertEqual(unselected.json()["code"], "SESSION_NOT_SELECTED")
+
+        # 3. Path traversal rejected
+        reader = AntigravityTranscriptReader(self.brain)
+        self.assertEqual(reader.read_visible_messages("../outside"), [])
+
+        # 4. Owner selects ONE session -> mirrors visible messages, tool events, usage, ZERO thinking
+        sel = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "gemini-neon", "conversation_id": "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001"},
+            headers=sess,
+        )
+        self.assertEqual(sel.status_code, 201)
+
+        msgs_res = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gemini-neon&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
+            headers=sess,
+        )
+        self.assertEqual(msgs_res.status_code, 200)
+        body_text = msgs_res.text
+        self.assertNotIn("PRIVATE_RAW_CHAIN_OF_THOUGHT_MUST_NEVER_APPEAR", body_text)
+        self.assertNotIn('"thinking"', body_text)
+        self.assertNotIn("secret-token-12345678", body_text)
+        self.assertIn("[REDACTED]", body_text)
+        msgs = msgs_res.json()["messages"]
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[1]["tool_calls"][0]["name"], "read_file")
+        self.assertEqual(msgs[1]["usage"]["output_tokens"], 350)
+
+        # 5. Verify DB schema has NO `thinking` column at all
+        cols = {
+            row["name"]
+            for row in self.hub_app.state.v1_engine._conn.execute("PRAGMA table_info(cockpit_messages)").fetchall()
+        }
+        self.assertNotIn("thinking", cols)
+
+    def test_gate2_scoped_mcp_credentials_lease_ack_and_disconnect_refetch(self) -> None:
+        sess = self._login("p2-gate2-otp-0001")
+
+        # 1. Owner issues dedicated client+session scoped bindings for ChatGPT & DeepSeek Harness
+        b_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "sess-chatgpt-01"},
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(b_gpt.status_code, 201, b_gpt.text)
+        tok_gpt = b_gpt.json()["mcp_token"]
+
+        b_ds = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "deepseek_harness", "model_id": "deepseek-v4.1-flash-1017", "session_id": "sess-ds-01"},
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(b_ds.status_code, 201, b_ds.text)
+        tok_ds = b_ds.json()["mcp_token"]
+
+        # Non-Owner session cannot issue MCP bindings; raw Owner token is NOT a scoped MCP binding token
         self.assertEqual(
             self.hub.post(
-                "/api/v1/cockpit/mcp/heartbeat",
-                json={"model_id": "gpt-6.2-sol", "client_app": "chatgpt", "live_status": "IDLE"},
+                "/api/v1/cockpit/mcp/bindings",
+                json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "sess-bad"},
                 headers=sess,
             ).status_code,
             403,
         )
+        self.assertEqual(
+            self.hub.post("/api/v1/cockpit/mcp/poll", json={}, headers=self._owner_headers()).status_code,
+            401,
+        )
 
-        # User sends message to ChatGPT GPT-6.2 Sol -> QUEUED in MCP inbox
-        q = self.hub.post(
+        # Cross-scope access rejected (ChatGPT credential trying to poll DeepSeek model/session)
+        cross = self.hub.post(
+            "/api/v1/cockpit/mcp/poll",
+            json={"model_id": "deepseek-v4.1-flash-1017", "session_id": "sess-ds-01"},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(cross.status_code, 403)
+        self.assertEqual(cross.json()["code"], "CREDENTIAL_SCOPE_MISMATCH")
+
+        # 2. ChatGPT full send -> poll (LEASED) -> ack (DELIVERED) -> push visible reply
+        sent_gpt = self.hub.post(
             "/api/v1/cockpit/send",
-            json={"model_id": "gpt-6.2-sol", "content": "帮我评审 Phase 2A 架构"},
+            json={"model_id": "gpt-6.2-sol", "session_id": "sess-chatgpt-01", "content": "请复核 Phase 2A 收口项"},
             headers=sess,
         )
-        self.assertEqual(q.status_code, 201)
-        self.assertEqual(q.json()["delivery_status"], "QUEUED")
+        self.assertEqual(sent_gpt.status_code, 201)
+        gpt_mid = sent_gpt.json()["message_id"]
+        self.assertEqual(sent_gpt.json()["delivery_status"], "QUEUED")
 
-        # ChatGPT MCP polls inbox -> receives message & marks DELIVERED
-        polled = self.hub.post(
-            "/api/v1/cockpit/mcp/poll",
-            json={"model_id": "gpt-6.2-sol", "client_app": "chatgpt"},
-            headers=self._mcp_headers(),
+        p_gpt = self.hub.post("/api/v1/cockpit/mcp/poll", json={"lease_seconds": 30}, headers=self._mcp_headers(tok_gpt))
+        self.assertEqual(p_gpt.status_code, 200)
+        leased_gpt = p_gpt.json()["messages"][0]
+        self.assertEqual(leased_gpt["message_id"], gpt_mid)
+        self.assertEqual(leased_gpt["delivery_status"], "LEASED")
+        self.assertTrue(leased_gpt["lease_id"])
+
+        # Before ack, DB status is LEASED (NOT DELIVERED)
+        pre_ack = self.hub.get("/api/v1/cockpit/messages?model_id=gpt-6.2-sol", headers=sess).json()["messages"]
+        self.assertEqual(pre_ack[0]["delivery_status"], "LEASED")
+
+        # Ack transitions LEASED -> DELIVERED
+        ack_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": gpt_mid, "lease_id": leased_gpt["lease_id"]},
+            headers=self._mcp_headers(tok_gpt),
         )
-        self.assertEqual(polled.status_code, 200)
-        self.assertEqual(len(polled.json()["messages"]), 1)
-        self.assertEqual(polled.json()["messages"][0]["content"], "帮我评审 Phase 2A 架构")
+        self.assertEqual(ack_gpt.status_code, 200)
+        self.assertEqual(ack_gpt.json()["delivery_status"], "DELIVERED")
 
-        # ChatGPT MCP pushes reply + thinking + tool call back into 8770 Cockpit
-        pushed = self.hub.post(
+        # Push visible reply (no thinking accepted by StrictModel)
+        bad_think = self.hub.post(
             "/api/v1/cockpit/mcp/message",
-            json={
-                "model_id": "gpt-6.2-sol",
-                "client_app": "chatgpt",
-                "role": "assistant",
-                "content": "架构评审通过，建议保持单库迁移向后兼容。",
-                "thinking": "Checked v2 schema migration tables.",
-                "tool_calls": [{"name": "v1_list_tasks", "summary": "Checked 3 tasks"}],
-            },
-            headers=self._mcp_headers(),
+            json={"role": "assistant", "content": "ok", "thinking": "should fail"},
+            headers=self._mcp_headers(tok_gpt),
         )
-        self.assertEqual(pushed.status_code, 201)
+        self.assertEqual(bad_think.status_code, 422)
 
-        # DeepSeek Harness MCP heartbeat flips it online
-        hb = self.hub.post(
-            "/api/v1/cockpit/mcp/heartbeat",
-            json={"model_id": "deepseek-v4.1-flash-1017", "client_app": "deepseek_harness", "live_status": "THINKING", "activity": "分析测试日志中"},
-            headers=self._mcp_headers(),
+        rep_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/message",
+            json={"role": "assistant", "content": "三项收口确认通过。", "input_tokens": 100, "output_tokens": 42},
+            headers=self._mcp_headers(tok_gpt),
         )
-        self.assertEqual(hb.status_code, 200)
+        self.assertEqual(rep_gpt.status_code, 201)
 
-        # Verify overview & messages reflect real live state
-        ov = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
-        by_id = {m["model_id"]: m for m in ov["models"]}
-        self.assertTrue(by_id["gpt-6.2-sol"]["mcp_online"])
-        self.assertEqual(by_id["deepseek-v4.1-flash-1017"]["live_status"], "THINKING")
+        # 3. DeepSeek Harness disconnect -> re-fetch by original message_id -> stale lease rejected -> new lease acked
+        sent_ds = self.hub.post(
+            "/api/v1/cockpit/send",
+            json={"model_id": "deepseek-v4.1-flash-1017", "session_id": "sess-ds-01", "content": "断线重取验证任务"},
+            headers=sess,
+        )
+        self.assertEqual(sent_ds.status_code, 201)
+        ds_mid = sent_ds.json()["message_id"]
 
-        msgs = self.hub.get("/api/v1/cockpit/messages?model_id=gpt-6.2-sol", headers=sess).json()["messages"]
-        self.assertEqual(len(msgs), 2)
-        self.assertEqual(msgs[0]["delivery_status"], "DELIVERED")
-        self.assertIn("架构评审通过", msgs[1]["content"])
+        p_ds1 = self.hub.post("/api/v1/cockpit/mcp/poll", json={"lease_seconds": 30}, headers=self._mcp_headers(tok_ds))
+        first_lease = p_ds1.json()["messages"][0]["lease_id"]
+        self.assertEqual(p_ds1.json()["messages"][0]["delivery_attempts"], 1)
 
-        # MCP config endpoint returns all 3 client configs with zero raw secrets
-        cfg = self.hub.get("/api/v1/cockpit/mcp-config", headers=sess)
-        self.assertEqual(cfg.status_code, 200)
-        cfg_data = cfg.json()
-        self.assertEqual(set(cfg_data.keys()), {"antigravity", "chatgpt", "deepseek_harness"})
-        self.assertNotIn(OWNER_TOKEN, cfg.text)
+        # Simulate disconnect without ack -> reconnect & re-fetch by original message_id
+        p_ds2 = self.hub.post(
+            "/api/v1/cockpit/mcp/poll",
+            json={"message_ids": [ds_mid], "lease_seconds": 30},
+            headers=self._mcp_headers(tok_ds),
+        )
+        self.assertEqual(p_ds2.status_code, 200)
+        refetched = p_ds2.json()["messages"][0]
+        self.assertEqual(refetched["message_id"], ds_mid)
+        self.assertEqual(refetched["delivery_attempts"], 2)
+        self.assertNotEqual(refetched["lease_id"], first_lease)
 
-        # Workbench HTML exposes Cockpit view & MCP modal cleanly with strict CSP
+        # Old lease_id rejected (409 LEASE_MISMATCH)
+        stale_ack = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": ds_mid, "lease_id": first_lease},
+            headers=self._mcp_headers(tok_ds),
+        )
+        self.assertEqual(stale_ack.status_code, 409)
+        self.assertEqual(stale_ack.json()["code"], "LEASE_MISMATCH")
+
+        # Fresh lease_id ack succeeds -> DELIVERED
+        ok_ack = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": ds_mid, "lease_id": refetched["lease_id"]},
+            headers=self._mcp_headers(tok_ds),
+        )
+        self.assertEqual(ok_ack.status_code, 200)
+        self.assertEqual(ok_ack.json()["delivery_status"], "DELIVERED")
+
+        # UI check: no paused override checkbox, no thinking class, no inline styles
         html = self.hub.get("/").text
-        for dom_id in ("view-cockpit", "nav-cockpit", "mcp-modal", "cockpit-send-form"):
-            self.assertIn(dom_id, html)
+        self.assertNotIn("cockpit-paused-confirm", html)
+        self.assertNotIn("allow_paused_override", html)
         self.assertNotIn('style="', html)
 
 

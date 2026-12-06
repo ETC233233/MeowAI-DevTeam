@@ -204,19 +204,21 @@
                   <div id="cockpit-active-meta" class="muted">选择左侧任意模型即可查看实时对话、思考过程与工具执行记录</div>
                 </div>
                 <div class="cockpit-stage-actions">
-                  <select id="cockpit-conv-select" class="project-select cockpit-conv-select" aria-label="切换本机会话" hidden></select>
+                  <select id="cockpit-conv-select" class="project-select cockpit-conv-select" aria-label="切换已选定会话" hidden></select>
+                  <button id="cockpit-bind-session-toggle" type="button" class="btn-subtle btn-sm" hidden>绑定选定会话</button>
                   <button id="cockpit-new-session-btn" type="button" class="btn-subtle btn-sm" hidden>+ 新建会话</button>
                   <button id="cockpit-mcp-btn" type="button" class="btn-subtle btn-sm">接入 MCP</button>
                   <button id="cockpit-promote-btn" type="button" class="btn-subtle btn-sm">转为验收任务</button>
                 </div>
               </div>
 
+              <form id="cockpit-select-form" class="cockpit-select-bar" hidden>
+                <input id="cockpit-select-id" type="text" required maxlength="128" placeholder="粘贴 Owner 选定的本地会话 ID（仅镜像显式选定会话，不扫描其他历史）">
+                <button type="submit" class="btn-primary btn-sm">确认镜像此会话</button>
+              </form>
+
               <div id="cockpit-guard-banner" class="guide-banner warn" hidden>
                 <span id="cockpit-guard-text"></span>
-                <label id="cockpit-paused-confirm-wrap" class="cockpit-confirm-check" hidden>
-                  <input id="cockpit-paused-confirm" type="checkbox">
-                  <span>我已确认额度可用，本次允许唤醒</span>
-                </label>
               </div>
 
               <div id="cockpit-feed" class="cockpit-feed" role="log" aria-live="polite"></div>

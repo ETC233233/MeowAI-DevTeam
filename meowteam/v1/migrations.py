@@ -166,25 +166,54 @@ CREATE TABLE IF NOT EXISTS cockpit_presence (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS cockpit_selected_sessions (
+    conversation_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    client_app TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    selected_by TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_selected_model
+    ON cockpit_selected_sessions(model_id, created_at);
+
+CREATE TABLE IF NOT EXISTS cockpit_mcp_bindings (
+    binding_id TEXT PRIMARY KEY,
+    client_app TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+    created_at TEXT NOT NULL,
+    expires_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_mcp_scope
+    ON cockpit_mcp_bindings(client_app, model_id, session_id, status);
+
 CREATE TABLE IF NOT EXISTS cockpit_messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
     model_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
     conversation_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
     sender TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL DEFAULT '',
-    thinking TEXT NOT NULL DEFAULT '',
     tool_calls_json TEXT NOT NULL DEFAULT '[]',
     delivery_status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (
-        delivery_status IN ('QUEUED', 'SENT', 'DELIVERED', 'MIRRORED', 'FAILED')
+        delivery_status IN ('QUEUED', 'LEASED', 'SENT', 'DELIVERED', 'MIRRORED', 'FAILED')
     ),
+    lease_id TEXT,
+    leased_by_session TEXT,
+    lease_expires_at REAL,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    acked_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cockpit_messages_model_seq
     ON cockpit_messages(model_id, conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_cockpit_messages_inbox
-    ON cockpit_messages(model_id, role, delivery_status, seq);
+    ON cockpit_messages(model_id, session_id, role, delivery_status, seq);
 """
 
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
