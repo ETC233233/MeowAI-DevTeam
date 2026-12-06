@@ -63,14 +63,14 @@
 | [!] Gate: FAIL-CLOSED  |  Collector Key: MISSING/CONFIGURED  |  Provider: NOT_CONN |
 |     记账口径: committed 为按预留估算值记账（estimated_reservation_units）            |
 +------------------------------------------------------------------------------------+
-| 额度池 (Quota Pools)                                                               |
+| 额度池 (Quota Pools — 占位示例，未接采集器时统一显示 —)                             |
 | +-----------------------------+  +-----------------------------+  +--------------+ |
-| | gemini              [UNVER] |  | antigravity_claude_gpt [UNK]|  | deepseek [OK]| |
-| | Source: 未验证              |  | Source: —                   |  | Src: wallet  | |
-| | Checked: —  Expires: —      |  | Checked: —  Expires: —      |  | Checked: 2m  | |
-| | 5h: MISSING | Weekly: MISS  |  | 5h: MISSING | Weekly: MISS  |  | Bal: 50 CNY  | |
-| | Res: 0.0 | Com(est): 0.0    |  | Res: 0.0 | Com(est): 0.0    |  | Res: 0.05    | |
-| | Cap Rem: 100.0 %            |  | Cap Rem: 100.0 %            |  | Rem: 9.95 CNY| |
+| | gemini              [UNVER] |  | antigravity_claude_gpt [UNK]|  | deepseek[UNK]| |
+| | Source: 未验证              |  | Source: —                   |  | Src: —       | |
+| | Checked: —  Expires: —      |  | Checked: —  Expires: —      |  | Checked: —   | |
+| | 5h: MISSING | Weekly: MISS  |  | 5h: MISSING | Weekly: MISS  |  | Bal: — (CNY) | |
+| | Res: — | Com(est): —        |  | Res: — | Com(est): —        |  | Res: —       | |
+| | Cap Rem: — (SAMPLE)         |  | Cap Rem: — (SAMPLE)         |  | Rem: — (CNY) | |
 | +-----------------------------+  +-----------------------------+  +--------------+ |
 | +-----------------------------+  +-----------------------------+                   |
 | | work_codex       [DISABLED] |  | dot             [UNBOUND]   |                   |
@@ -80,16 +80,16 @@
 | 成员策略 (Members — Read-Only)                                                     |
 | Member           | Pool                   | Policy State        | Res / Com(est)   |
 | -----------------+------------------------+---------------------+----------------- |
-| gemini-neon      | gemini                 | ENABLED             | 0.0 / 1.0 (est)  |
-| gemini-hydrogen  | gemini                 | PAUSED (server)     | 0.0 / 0.0 (est)  |
-| deepseek         | deepseek               | ENABLED (alert-only)| 0.0 / 0.05 (est) |
-| claude           | antigravity_claude_gpt | OWNER APPROVAL REQ  | 0.0 / 0.0 (est)  |
-| codex            | work_codex             | DISABLED (default)  | 0.0 / 0.0 (est)  |
-| gpt              | dot (no owner binding) | FAIL-CLOSED         | 0.0 / 0.0 (est)  |
+| gemini-neon      | gemini                 | ENABLED             | — / — (SAMPLE)   |
+| gemini-hydrogen  | gemini                 | PAUSED (server)     | — / — (SAMPLE)   |
+| deepseek         | deepseek               | ENABLED (alert-only)| — / — (SAMPLE)   |
+| claude           | antigravity_claude_gpt | OWNER APPROVAL REQ  | — / — (SAMPLE)   |
+| codex            | work_codex             | DISABLED (default)  | — / — (SAMPLE)   |
+| gpt              | dot (no owner binding) | FAIL-CLOSED         | — / — (SAMPLE)   |
 +------------------------------------------------------------------------------------+
-| 近期拒绝与充值提醒 (Denials & Alerts — Read-Only)                                  |
-| 19:20:01Z | QUOTA_UNVERIFIED | gemini | gemini-neon | unsigned observation         |
-| 19:15:10Z | RECHARGE_REMINDER| deepseek | deepseek  | [deepseek] Balance low       |
+| 近期拒绝与充值提醒 (Denials & Alerts — Read-Only, SAMPLE)                          |
+| <timestamp> | QUOTA_UNVERIFIED  | gemini   | gemini-neon | unsigned observation    |
+| <timestamp> | RECHARGE_REMINDER | deepseek | deepseek    | [deepseek] SAMPLE alert |
 +------------------------------------------------------------------------------------+
 ```
 
