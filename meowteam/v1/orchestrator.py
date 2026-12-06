@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 import httpx
 
+from ..private_directory import protect_directory
 from .engine import EngineError, V1ControlEngine
 from .verifier import LocalDeterministicVerifier
 from .worktree import WorktreeError, WorktreeManager
@@ -181,6 +182,11 @@ class V1Orchestrator:
                     stok = str(b_data["session_token"])
                     bound_meta = {k: v for k, v in b_data.items() if k != "session_token"}
 
+                token_dir = self.worktrees_root / "session-tokens"
+                protect_directory(token_dir)
+                token_file = token_dir / f"{attempt['attempt_id']}.token"
+                token_file.write_text(stok, encoding="utf-8")
+
                 d_res = await client.post(
                     "/api/v1/bridge/dispatch",
                     json={
@@ -195,6 +201,7 @@ class V1Orchestrator:
                         "session_id": sid,
                         "session_token": stok,
                         "report_url": f"{self.bridge_url}/api/v1/bridge/report",
+                        "session_token_file": str(token_file),
                     },
                 )
                 d_data = d_res.json() if d_res.content else {}

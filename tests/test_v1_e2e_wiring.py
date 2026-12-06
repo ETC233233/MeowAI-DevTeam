@@ -191,6 +191,8 @@ class S105E2EWiringTests(unittest.TestCase):
         self.assertEqual(d_data["bridge_dispatch"]["session"]["trust_level"], "L2")
         self.assertEqual(len(self.agentapi.sent), 1)
         self.assertIn(str(wt_path), self.agentapi.sent[0]["content"])
+        self.assertIn("session_token_file=", self.agentapi.sent[0]["content"])
+        self.assertNotIn(d_data["bridge_dispatch"]["session_token"], self.agentapi.sent[0]["content"])
 
         # 3. Client edits & commits strictly inside the assigned isolated Worktree
         (wt_path / "tools" / "test_resource_filters.py").write_text(

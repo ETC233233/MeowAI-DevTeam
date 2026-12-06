@@ -34,6 +34,7 @@ class BridgeDispatchInput(StrictModel):
     session_id: str = Field(min_length=1, max_length=64)
     session_token: str = Field(min_length=16, max_length=256)
     report_url: str = Field(default="http://127.0.0.1:8766/api/v1/bridge/report", max_length=500)
+    session_token_file: str = Field(default="", max_length=500)
 
 
 class BridgeCancelInput(StrictModel):
@@ -100,6 +101,7 @@ def build_bridge_v1_routes(
             session_id=body.session_id,
             session_token=body.session_token,
             report_url=body.report_url,
+            session_token_file=body.session_token_file,
         )
         code = 201 if res["status"] == "ACCEPTED" else 200
         return JSONResponse(res, status_code=code)
