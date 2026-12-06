@@ -54,7 +54,7 @@ def write_snapshot(path: Path, **overrides) -> None:
 
 class UnifiedGateTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.state = root / "hub"
@@ -87,6 +87,7 @@ class UnifiedGateTests(unittest.TestCase):
             ),
             base_url="http://127.0.0.1:8770",
         )
+        self.addCleanup(self.hub.close)
         for attr in ("gate", "org"):
             obj = getattr(self.hub.app.state, attr, None)
             if obj is not None:

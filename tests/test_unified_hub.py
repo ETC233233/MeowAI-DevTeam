@@ -8,7 +8,7 @@ from meowteam.unified import MOUNTS, BridgeMount, build_hub
 
 class UnifiedHubTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.addCleanup(self.tmp.cleanup)
         self.neon = build_app(Path(self.tmp.name)/"n", Config(mode="bridge"), port=8766)
         self.ds = build_app(Path(self.tmp.name)/"d", Config(mode="bridge"), port=18765)
         self.mk = build_app(Path(self.tmp.name)/"m", Config(mode="mock"), port=8765)
@@ -28,6 +28,7 @@ class UnifiedHubTests(unittest.TestCase):
             require_default_leader=False,
         )
         self.hub = TestClient(hub_app, base_url="http://127.0.0.1:8770")
+        self.addCleanup(self.hub.close)
         for attr in ("gate", "org"):
             obj = getattr(hub_app.state, attr, None)
             if obj is not None:
