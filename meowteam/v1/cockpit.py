@@ -1,0 +1,1566 @@
+"""MeowAI Live Model Cockpit (Phase 2A — Security & Data-Minimization Hardened).
+
+Guarantees:
+1. Hard server-side PAUSED enforcement: PAUSED models (e.g. Claude this week) cannot create
+   sessions, send messages, or be woken by any request field. Selected historical sessions
+   remain read-only viewable.
+2. Scoped MCP credentials + two-phase lease/ack delivery: every MCP token is cryptographically
+   bound to (client_app, model_id, session_id). Polling leases messages (`LEASED` with lease_id
+   and expiry); only explicit `ack` transitions to `DELIVERED`. Disconnected clients can safely
+   re-fetch un-acked messages by original `message_id` (or after lease expiry).
+3. Data minimization: zero auto-scanning of arbitrary local brain directories; mirrors ONLY
+   Owner-explicitly-selected sessions. Raw model `thinking` is NEVER read, stored, or returned.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sys
+import time
+from typing import Any, Protocol
+from uuid import uuid4
+
+from .engine import EngineError, V1ControlEngine
+from .neon_bridge import RealAgentApiClient
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|X-Session-Token:\s*\S+|s1\d{2}-[a-z]+-[0-9a-f]{12,}|mcp-[a-z0-9_-]{16,})", re.I)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _sha256_hex(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _redact(text: str, limit: int = 8000) -> str:
+    cleaned = _SECRET_RE.sub("[REDACTED]", text or "")
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "\n…（已截断展示）"
+    return cleaned
+
+
+def _extract_visible_user_text(raw: str) -> str:
+    if not raw:
+        return ""
+    m = _USER_REQ_RE.search(raw)
+    if m:
+        return _redact(m.group(1).strip(), 4000)
+    stripped = raw.lstrip()
+    if stripped.startswith("<CONTEXT_SUMMARY>") or stripped.startswith("<SYSTEM_MESSAGE>"):
+        return ""
+    return _redact(raw.strip(), 4000)
+
+
+def default_antigravity_brain_dir() -> Path:
+    env = os.environ.get("MEOW_AGY_BRAIN_DIR", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def default_codex_sessions_dir() -> Path:
+    env = os.environ.get("MEOW_CODEX_SESSIONS_DIR", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".codex" / "sessions"
+
+
+class CodexTranscriptReader:
+    """Strictly read-only reader for ONE Owner-selected Codex `rollout-*.jsonl` session file.
+
+    - NEVER auto-scans sessions into overview; only resolves an explicitly selected session ID / stem.
+    - NEVER reads `encrypted_content` or raw internal CoT; only reads visible messages, tool calls,
+      token usage, and (when opted-in) Codex's explicit public `summary_text` entries.
+    """
+
+    source_label = "Codex 本地会话日志（只读）"
+
+    def __init__(self, sessions_dir: Path | str | None = None, *, active_window_seconds: float = 45.0) -> None:
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
+        self.active_window_seconds = float(active_window_seconds)
+
+    def _safe_rollout_path(self, session_ref: str) -> Path | None:
+        ref = (session_ref or "").strip()
+        if not _SAFE_ID.fullmatch(ref) or ref in (".", ".."):
+            return None
+        if not self.sessions_dir.is_dir():
+            return None
+        root = self.sessions_dir.resolve()
+        # Match either exact stem or filename ending with -<thread_id>.jsonl inside sessions_dir
+        matches: list[Path] = []
+        try:
+            for p in root.rglob("*.jsonl"):
+                if not p.is_file():
+                    continue
+                resolved = p.resolve()
+                if root not in resolved.parents:
+                    continue
+                if resolved.stem == ref or resolved.stem.endswith(f"-{ref}"):
+                    matches.append(resolved)
+        except OSError:
+            return None
+        if not matches:
+            return None
+        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return matches[0]
+
+    def exists(self, session_ref: str) -> bool:
+        return self._safe_rollout_path(session_ref) is not None
+
+    def summarize_conversation(self, session_ref: str, *, now: float | None = None) -> dict[str, Any] | None:
+        path = self._safe_rollout_path(session_ref)
+        if path is None:
+            return None
+        cur_now = float(now if now is not None else time.time())
+        try:
+            mtime = path.stat().st_mtime
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return None
+
+        observed_model: str | None = None
+        last_status = "IDLE"
+        title = ""
+        last_preview = ""
+        last_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        total_in = 0
+        total_out = 0
+        turn_count = 0
+
+        for raw_line in lines[-260:]:
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("timestamp"):
+                last_at = str(rec["timestamp"])
+            rtype = rec.get("type")
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            ptype = payload.get("type")
+
+            if rtype == "turn_context" and payload.get("model"):
+                observed_model = str(payload["model"])
+            elif rtype == "token_usage_record":
+                usage = payload.get("thread_token_usage") or payload.get("usage") or {}
+                if isinstance(usage, dict):
+                    total_in = max(total_in, int(usage.get("input_tokens") or 0))
+                    total_out = max(total_out, int(usage.get("output_tokens") or 0))
+            elif rtype == "event_msg" and ptype == "task_started":
+                if (cur_now - mtime) <= self.active_window_seconds:
+                    last_status = "ACTIVE"
+            elif rtype == "event_msg" and ptype == "task_complete":
+                last_status = "IDLE"
+            elif rtype == "response_item" and ptype == "message":
+                role = str(payload.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                txt = self._extract_message_text(payload.get("content"))
+                if txt:
+                    turn_count += 1
+                    if role == "user" and not title:
+                        title = txt.splitlines()[0][:56]
+                    last_preview = txt.splitlines()[0][:80]
+
+        if last_status == "IDLE" and (cur_now - mtime) <= self.active_window_seconds:
+            last_status = "ACTIVE"
+        return {
+            "conversation_id": session_ref,
+            "title": title or f"Codex 会话 {session_ref[:8]}",
+            "observed_model": observed_model,
+            "live_status": last_status,
+            "last_preview": last_preview,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "turn_count": turn_count,
+            "source_label": self.source_label,
+            "updated_at": last_at,
+            "mtime": mtime,
+        }
+
+    @staticmethod
+    def _extract_message_text(content: Any) -> str:
+        if isinstance(content, str):
+            return _redact(content.strip(), 4000)
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                itype = str(item.get("type") or "")
+                if itype in ("input_text", "output_text", "text", ""):
+                    parts.append(str(item["text"]))
+        joined = "\n".join(p.strip() for p in parts if p and p.strip())
+        # Filter internal harness/environment injection blocks cleanly
+        if joined.lstrip().startswith(("<environment_context>", "<INSTRUCTIONS>", "# AGENTS.md")):
+            return ""
+        return _redact(joined, 8000)
+
+    def read_visible_messages(
+        self,
+        session_ref: str,
+        *,
+        limit: int = 60,
+        include_progress_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read ONLY visible messages, tool call events, usage, and optional public summary_text (NEVER encrypted_content)."""
+        path = self._safe_rollout_path(session_ref)
+        if path is None:
+            return []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return []
+
+        items: list[dict[str, Any]] = []
+        pending_tools: list[dict[str, Any]] = []
+        pending_public_summary = ""
+        current_model = "Codex"
+
+        for idx, raw_line in enumerate(lines[-320:]):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ts = str(rec.get("timestamp") or "")
+            rtype = rec.get("type")
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            ptype = payload.get("type")
+
+            if rtype == "turn_context" and payload.get("model"):
+                current_model = str(payload["model"])
+            elif rtype == "response_item" and ptype == "reasoning":
+                # STRICT BOUNDARY: NEVER read `encrypted_content`; ONLY read explicit public `summary_text` if opted-in
+                if include_progress_summary and isinstance(payload.get("summary"), list):
+                    pub_texts = [
+                        str(s.get("text") or "").strip()
+                        for s in payload["summary"]
+                        if isinstance(s, dict) and s.get("type") == "summary_text" and s.get("text")
+                    ]
+                    if pub_texts:
+                        pending_public_summary = _redact(" ".join(pub_texts), 320)
+            elif rtype == "response_item" and ptype in ("function_call", "custom_tool_call"):
+                tname = str(payload.get("name") or "tool")
+                tstat = str(payload.get("status") or "")
+                pending_tools.append({"name": tname, "summary": tstat})
+            elif rtype == "response_item" and ptype == "message":
+                role = str(payload.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                txt = self._extract_message_text(payload.get("content"))
+                if not txt and not pending_tools:
+                    continue
+                items.append(
+                    {
+                        "message_id": f"codex-{session_ref[:8]}-{idx}",
+                        "conversation_id": session_ref,
+                        "role": role,
+                        "sender": "你" if role == "user" else current_model,
+                        "content": txt,
+                        "progress_summary": pending_public_summary if (role == "assistant" and include_progress_summary) else "",
+                        "summary_source": "Codex 公开摘要" if (role == "assistant" and pending_public_summary and include_progress_summary) else "",
+                        "tool_calls": pending_tools if role == "assistant" else [],
+                        "model": None if role == "user" else current_model,
+                        "source_label": self.source_label,
+                        "delivery_status": "MIRRORED",
+                        "created_at": ts,
+                    }
+                )
+                if role == "assistant":
+                    pending_tools = []
+                    pending_public_summary = ""
+
+        if pending_tools:
+            items.append(
+                {
+                    "message_id": f"codex-{session_ref[:8]}-tools",
+                    "conversation_id": session_ref,
+                    "role": "tool",
+                    "sender": current_model,
+                    "content": "",
+                    "progress_summary": pending_public_summary if include_progress_summary else "",
+                    "summary_source": "Codex 公开摘要" if (pending_public_summary and include_progress_summary) else "",
+                    "tool_calls": pending_tools,
+                    "model": current_model,
+                    "source_label": self.source_label,
+                    "delivery_status": "MIRRORED",
+                    "created_at": "",
+                }
+            )
+        return items[-max(1, min(limit, 120)) :]
+
+
+class AntigravityTranscriptReader:
+    """Strictly read-only reader for Owner-selected Antigravity `transcript.jsonl` logs.
+
+    NEVER auto-scans brain_dir and NEVER collects or returns raw `thinking` fields.
+    """
+
+    def __init__(self, brain_dir: Path | str | None = None, *, active_window_seconds: float = 45.0) -> None:
+        self.brain_dir = Path(brain_dir) if brain_dir is not None else default_antigravity_brain_dir()
+        self.active_window_seconds = float(active_window_seconds)
+
+    def _safe_transcript_path(self, conversation_id: str) -> Path | None:
+        cid = (conversation_id or "").strip()
+        if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
+            return None
+        if not self.brain_dir.is_dir():
+            return None
+        root = self.brain_dir.resolve()
+        candidate = (root / cid / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+        if root not in candidate.parents:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def exists(self, conversation_id: str) -> bool:
+        return self._safe_transcript_path(conversation_id) is not None
+
+    def summarize_conversation(self, conversation_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        tpath = self._safe_transcript_path(conversation_id)
+        if tpath is None:
+            return None
+        cur_now = float(now if now is not None else time.time())
+        try:
+            mtime = tpath.stat().st_mtime
+            with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return None
+
+        observed_model: str | None = None
+        last_status = "IDLE"
+        title = ""
+        last_preview = ""
+        last_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        total_in = 0
+        total_out = 0
+        cache_read = 0
+        turn_count = 0
+
+        for line in lines[-220:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            if rec.get("model"):
+                observed_model = str(rec["model"])
+            if rec.get("created_at"):
+                last_at = str(rec["created_at"])
+            if isinstance(rec.get("input_tokens"), int):
+                total_in = max(total_in, rec["input_tokens"])
+            if isinstance(rec.get("output_tokens"), int):
+                total_out += rec["output_tokens"]
+            if isinstance(rec.get("cache_read_tokens"), int):
+                cache_read = max(cache_read, rec["cache_read_tokens"])
+
+            if rtype == "USER_INPUT":
+                txt = _extract_visible_user_text(str(rec.get("content") or ""))
+                if txt:
+                    turn_count += 1
+                    if not title:
+                        title = txt.splitlines()[0][:56]
+                    last_preview = txt.splitlines()[0][:80]
+            elif rtype == "PLANNER_RESPONSE":
+                turn_count += 1
+                if rec.get("status") == "RUNNING":
+                    last_status = "ACTIVE"
+                elif rec.get("tool_calls"):
+                    last_status = "RUNNING_TOOL" if (cur_now - mtime) <= self.active_window_seconds else "IDLE"
+                content = str(rec.get("content") or "").strip()
+                if content:
+                    last_preview = _redact(content.splitlines()[0], 80)
+
+        if last_status == "IDLE" and (cur_now - mtime) <= self.active_window_seconds:
+            last_status = "ACTIVE"
+        return {
+            "conversation_id": conversation_id,
+            "title": title or f"选定会话 {conversation_id[:8]}",
+            "observed_model": observed_model,
+            "live_status": last_status,
+            "last_preview": last_preview,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cache_read_tokens": cache_read,
+            "turn_count": turn_count,
+            "updated_at": last_at,
+            "mtime": mtime,
+        }
+
+    def read_visible_messages(
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 60,
+        include_progress_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return ONLY visible user/assistant messages, public tool events, usage, and optional
+        public progress summary derived strictly from visible events (NEVER raw thinking)."""
+        path = self._safe_transcript_path(conversation_id)
+        if path is None:
+            return []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return []
+
+        items: list[dict[str, Any]] = []
+        for idx, raw_line in enumerate(lines[-260:]):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            step_idx = rec.get("step_index", idx)
+            created_at = str(rec.get("created_at") or "")
+            if rtype == "USER_INPUT":
+                txt = _extract_visible_user_text(str(rec.get("content") or ""))
+                if not txt:
+                    continue
+                items.append(
+                    {
+                        "message_id": f"agy-{conversation_id[:8]}-{step_idx}",
+                        "conversation_id": conversation_id,
+                        "role": "user",
+                        "sender": "你",
+                        "content": txt,
+                        "tool_calls": [],
+                        "model": None,
+                        "usage": None,
+                        "delivery_status": "MIRRORED",
+                        "created_at": created_at,
+                    }
+                )
+            elif rtype == "PLANNER_RESPONSE":
+                content = _redact(str(rec.get("content") or "").strip(), 8000)
+                tcalls = []
+                for tc in rec.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "tool")
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    summary_arg = args.get("toolSummary") or args.get("focus") or ""
+                    tcalls.append({"name": tname, "summary": _redact(str(summary_arg).strip('"'), 120)})
+                # Skip turns that contain neither visible content nor tool events (never leak raw thinking)
+                if not content and not tcalls:
+                    continue
+                prog_summary = ""
+                if include_progress_summary:
+                    if tcalls:
+                        summaries = [tc["summary"] or tc["name"] for tc in tcalls[:3]]
+                        prog_summary = _redact(f"执行可见工具：{', '.join(summaries)}", 240)
+                    elif content:
+                        prog_summary = _redact(content.splitlines()[0], 180)
+                items.append(
+                    {
+                        "message_id": f"agy-{conversation_id[:8]}-{step_idx}",
+                        "conversation_id": conversation_id,
+                        "role": "assistant" if content else "tool",
+                        "sender": str(rec.get("model") or "Antigravity"),
+                        "content": content,
+                        "progress_summary": prog_summary,
+                        "tool_calls": tcalls,
+                        "model": rec.get("model"),
+                        "usage": {
+                            "input_tokens": int(rec.get("input_tokens") or 0),
+                            "output_tokens": int(rec.get("output_tokens") or 0),
+                            "cache_read_tokens": int(rec.get("cache_read_tokens") or 0),
+                        },
+                        "delivery_status": "MIRRORED",
+                        "created_at": created_at,
+                    }
+                )
+        return items[-max(1, min(limit, 120)) :]
+
+
+class CockpitAgentApiProtocol(Protocol):
+    def send_message(self, conversation_id: str, content: str, *, title: str = "MeowAI Cockpit", as_user: bool = False) -> dict[str, Any]: ...
+    def new_conversation(self, prompt: str, *, model: str | None = None, title: str | None = None) -> dict[str, Any]: ...
+
+
+class LiveAntigravityDriver:
+    """Wrapper over official local `agentapi` CLI."""
+
+    def __init__(self, binary: str | None = None, *, timeout_seconds: float = 45.0) -> None:
+        resolved = binary or shutil.which("agentapi")
+        if not resolved:
+            default_win = Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi.bat"
+            if default_win.is_file():
+                resolved = str(default_win)
+        self._base = RealAgentApiClient(binary=resolved, timeout_seconds=timeout_seconds)
+
+    def send_message(
+        self,
+        conversation_id: str,
+        content: str,
+        *,
+        title: str = "MeowAI Cockpit",
+        as_user: bool = False,
+    ) -> dict[str, Any]:
+        return self._base.send_message(conversation_id, content, title=title, as_user=as_user)
+
+    def new_conversation(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        args = ["new-conversation"]
+        if model:
+            args.append(f"--model={model}")
+        if title:
+            args.append(f"--title={title}")
+        args.append(prompt)
+        proc = self._base._run(*args)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", combined, re.I)
+        if not m:
+            raise EngineError(502, "UNAVAILABLE", f"agentapi new-conversation returned no conversation_id: {combined[:240]}")
+        return {"conversation_id": m.group(0), "stdout": combined.strip()}
+
+
+class CockpitService:
+    """Unified multi-model live session cockpit backed by V1ControlEngine's SQLite DB."""
+
+    def __init__(
+        self,
+        engine: V1ControlEngine,
+        *,
+        transcript_reader: AntigravityTranscriptReader | None = None,
+        codex_reader: CodexTranscriptReader | None = None,
+        agy_driver: CockpitAgentApiProtocol | None = None,
+        clock=None,
+    ) -> None:
+        self.engine = engine
+        self.reader = transcript_reader or AntigravityTranscriptReader()
+        self.codex_reader = codex_reader or CodexTranscriptReader()
+        self.agy: CockpitAgentApiProtocol = agy_driver or LiveAntigravityDriver()
+        self._clock = clock or time.time
+
+    def _profile_map(self) -> dict[str, dict[str, Any]]:
+        return {m["model_id"]: dict(m) for m in self.engine.profiles.list_profiles()}
+
+    def _require_profile(self, model_id: str) -> dict[str, Any]:
+        profiles = self._profile_map()
+        if model_id not in profiles:
+            raise EngineError(404, "MODEL_NOT_FOUND", f"unknown model_id: {model_id}")
+        return profiles[model_id]
+
+    def _assert_not_paused(self, prof: dict[str, Any]) -> None:
+        if prof.get("status") == "PAUSED":
+            raise EngineError(
+                403,
+                "MODEL_PAUSED",
+                f"{prof.get('display_name', prof['model_id'])} 本周处于 PAUSED 状态，服务端禁止新建、发送或唤醒（历史选定会话仅可只读查看）",
+            )
+
+    def _presence_rows(self) -> dict[str, dict[str, Any]]:
+        with self.engine._lock:
+            rows = self.engine._conn.execute("SELECT * FROM cockpit_presence").fetchall()
+        return {str(r["model_id"]): dict(r) for r in rows}
+
+    def list_selected_sessions(self, *, model_id: str | None = None) -> list[dict[str, Any]]:
+        with self.engine._lock:
+            if model_id:
+                rows = self.engine._conn.execute(
+                    "SELECT * FROM cockpit_selected_sessions WHERE model_id=? ORDER BY created_at DESC",
+                    (model_id,),
+                ).fetchall()
+            else:
+                rows = self.engine._conn.execute(
+                    "SELECT * FROM cockpit_selected_sessions ORDER BY created_at DESC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def select_session(
+        self,
+        *,
+        conversation_id: str,
+        model_id: str,
+        title: str = "",
+        actor: str = "owner",
+        show_progress_summary: bool = False,
+    ) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
+            raise EngineError(422, "INVALID_REQUEST", "conversation_id 格式无效")
+        prof = self._require_profile(model_id)
+        client_app = prof.get("client_app") or "mcp"
+        summary = None
+        if client_app == "antigravity":
+            if not self.reader.exists(cid):
+                raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 Antigravity 会话日志：{cid}")
+            summary = self.reader.summarize_conversation(cid, now=self._clock())
+        elif client_app == "chatgpt":
+            if not self.codex_reader.exists(cid):
+                raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 Codex 会话日志：{cid}")
+            summary = self.codex_reader.summarize_conversation(cid, now=self._clock())
+        resolved_title = title.strip() or (summary["title"] if summary else f"选定会话 {cid[:8]}")
+        now_iso = _utc_now_iso()
+        flag = 1 if show_progress_summary else 0
+        with self.engine._lock:
+            self.engine._conn.execute(
+                """
+                INSERT INTO cockpit_selected_sessions(
+                    conversation_id, model_id, client_app, title, selected_by, show_progress_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    model_id=excluded.model_id,
+                    title=excluded.title,
+                    show_progress_summary=excluded.show_progress_summary
+                """,
+                (cid, model_id, client_app, resolved_title[:120], actor, flag, now_iso),
+            )
+            self.engine._conn.commit()
+        return {
+            "conversation_id": cid,
+            "model_id": model_id,
+            "client_app": client_app,
+            "title": resolved_title[:120],
+            "selected_by": actor,
+            "show_progress_summary": bool(flag),
+            "created_at": now_iso,
+        }
+
+    def set_session_progress_summary(
+        self,
+        *,
+        conversation_id: str,
+        model_id: str,
+        enabled: bool,
+        actor: str = "owner",
+    ) -> dict[str, Any]:
+        """Per-session Owner switch enabling or disabling visible progress summary display."""
+        cid = conversation_id.strip()
+        if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
+            raise EngineError(422, "INVALID_REQUEST", "conversation_id 格式无效")
+        prof = self._require_profile(model_id)
+        client_app = prof.get("client_app") or "mcp"
+        flag = 1 if enabled else 0
+        now_iso = _utc_now_iso()
+        with self.engine._lock:
+            existing = self.engine._conn.execute(
+                "SELECT * FROM cockpit_selected_sessions WHERE conversation_id=?",
+                (cid,),
+            ).fetchone()
+            if existing is None:
+                if client_app == "antigravity":
+                    raise EngineError(403, "SESSION_NOT_SELECTED", f"请先选定 Antigravity 会话 {cid} 再开启进展摘要")
+                self.engine._conn.execute(
+                    """
+                    INSERT INTO cockpit_selected_sessions(
+                        conversation_id, model_id, client_app, title, selected_by, show_progress_summary, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, model_id, client_app, f"MCP 会话 {cid[:16]}", actor, flag, now_iso),
+                )
+            else:
+                self.engine._conn.execute(
+                    "UPDATE cockpit_selected_sessions SET show_progress_summary=? WHERE conversation_id=?",
+                    (flag, cid),
+                )
+            self.engine._conn.commit()
+        return {"conversation_id": cid, "model_id": model_id, "show_progress_summary": bool(flag)}
+
+    def _session_shows_progress_summary(self, conversation_id: str) -> bool:
+        if not conversation_id:
+            return False
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT show_progress_summary FROM cockpit_selected_sessions WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+        return bool(row and int(row["show_progress_summary"]) == 1)
+
+    def unselect_session(self, *, conversation_id: str) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        with self.engine._lock:
+            cur = self.engine._conn.execute(
+                "DELETE FROM cockpit_selected_sessions WHERE conversation_id=?",
+                (cid,),
+            )
+            self.engine._conn.commit()
+        return {"conversation_id": cid, "removed": cur.rowcount > 0}
+
+    def _is_session_selected(self, conversation_id: str, model_id: str) -> bool:
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT 1 FROM cockpit_selected_sessions WHERE conversation_id=? AND model_id=?",
+                (conversation_id, model_id),
+            ).fetchone()
+        return row is not None
+
+    # --- Scoped MCP Credential Management ---
+
+    def issue_mcp_binding(
+        self,
+        *,
+        client_app: str,
+        model_id: str,
+        session_id: str,
+        ttl_seconds: float = 86400.0,
+    ) -> dict[str, Any]:
+        prof = self._require_profile(model_id)
+        expected_app = prof.get("client_app") or ""
+        if expected_app and client_app != expected_app:
+            raise EngineError(422, "CLIENT_MODEL_MISMATCH", f"model {model_id} belongs to {expected_app}, not {client_app}")
+        sid = session_id.strip()
+        if not _SAFE_ID.fullmatch(sid):
+            raise EngineError(422, "INVALID_REQUEST", "session_id 格式无效")
+
+        binding_id = uuid4().hex
+        raw_token = f"mcp-{client_app[:6]}-{secrets.token_urlsafe(24)}"
+        token_hash = _sha256_hex(raw_token)
+        now = float(self._clock())
+        now_iso = _utc_now_iso()
+        expires_at = now + float(ttl_seconds)
+
+        with self.engine._lock:
+            self.engine._conn.execute(
+                """
+                INSERT INTO cockpit_mcp_bindings(
+                    binding_id, client_app, model_id, session_id, token_hash, status, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                """,
+                (binding_id, client_app, model_id, sid, token_hash, now_iso, expires_at),
+            )
+            self.engine._conn.commit()
+        return {
+            "binding_id": binding_id,
+            "client_app": client_app,
+            "model_id": model_id,
+            "session_id": sid,
+            "mcp_token": raw_token,
+            "expires_at": expires_at,
+            "created_at": now_iso,
+        }
+
+    def list_mcp_bindings(self) -> list[dict[str, Any]]:
+        with self.engine._lock:
+            rows = self.engine._conn.execute(
+                """
+                SELECT binding_id, client_app, model_id, session_id, status, created_at, expires_at
+                FROM cockpit_mcp_bindings ORDER BY created_at DESC LIMIT 50
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def verify_mcp_binding(self, raw_token: str) -> dict[str, Any]:
+        tok = (raw_token or "").strip()
+        if not tok:
+            raise EngineError(401, "AUTH_FAILED", "缺少 MCP 绑定凭据")
+        digest = _sha256_hex(tok)
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT * FROM cockpit_mcp_bindings WHERE token_hash=?",
+                (digest,),
+            ).fetchone()
+        if row is None or not secrets.compare_digest(str(row["token_hash"]), digest):
+            raise EngineError(401, "AUTH_FAILED", "无效的 MCP 绑定凭据")
+        rec = dict(row)
+        if rec["status"] != "ACTIVE":
+            raise EngineError(403, "BINDING_REVOKED", "MCP 绑定凭据已吊销")
+        if rec["expires_at"] is not None and float(rec["expires_at"]) <= float(self._clock()):
+            raise EngineError(401, "AUTH_FAILED", "MCP 绑定凭据已过期")
+        return rec
+
+    def _check_binding_scope(
+        self,
+        binding: dict[str, Any],
+        *,
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        if client_app and client_app != binding["client_app"]:
+            raise EngineError(403, "CREDENTIAL_SCOPE_MISMATCH", f"凭据绑定客户端为 {binding['client_app']}，拒绝越权操作 {client_app}")
+        if model_id and model_id != binding["model_id"]:
+            raise EngineError(403, "CREDENTIAL_SCOPE_MISMATCH", f"凭据绑定模型为 {binding['model_id']}，拒绝越权操作 {model_id}")
+        if session_id and session_id != binding["session_id"]:
+            raise EngineError(403, "CREDENTIAL_SCOPE_MISMATCH", f"凭据绑定会话为 {binding['session_id']}，拒绝越权操作 {session_id}")
+
+    def state_signature(self) -> str:
+        with self.engine._lock:
+            msg_row = self.engine._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS s, COUNT(*) AS c, COALESCE(MAX(acked_at), '') AS a FROM cockpit_messages"
+            ).fetchone()
+            pres_row = self.engine._conn.execute(
+                "SELECT COALESCE(MAX(updated_at), '') AS u, COUNT(*) AS c FROM cockpit_presence"
+            ).fetchone()
+            sel_rows = self.engine._conn.execute(
+                "SELECT conversation_id, client_app FROM cockpit_selected_sessions ORDER BY created_at DESC LIMIT 8"
+            ).fetchall()
+        top_mtime = 0.0
+        for r in sel_rows:
+            cid = str(r["conversation_id"])
+            app = str(r["client_app"])
+            s = (
+                self.reader.summarize_conversation(cid, now=self._clock())
+                if app == "antigravity"
+                else self.codex_reader.summarize_conversation(cid, now=self._clock())
+                if app == "chatgpt"
+                else None
+            )
+            if s:
+                top_mtime = max(top_mtime, round(float(s["mtime"]), 1))
+        return f"{msg_row['s']}:{msg_row['c']}:{msg_row['a']}:{pres_row['u']}:{pres_row['c']}:{len(sel_rows)}:{top_mtime}"
+
+    def list_overview(self) -> dict[str, Any]:
+        now = float(self._clock())
+        profiles = self.engine.profiles.list_profiles()
+        pools = {p["pool_id"]: p for p in self.engine.list_pool_states()}
+        presence = self._presence_rows()
+        selected = self.list_selected_sessions()
+        bindings = self.list_mcp_bindings()
+
+        # Summarize ONLY Owner-selected Antigravity sessions (zero auto-scanning!)
+        selected_enriched: list[dict[str, Any]] = []
+        latest_selected_by_model: dict[str, dict[str, Any]] = {}
+        for sel in selected:
+            entry = dict(sel)
+            if sel["client_app"] == "antigravity":
+                summ = self.reader.summarize_conversation(sel["conversation_id"], now=now)
+                if summ:
+                    entry.update(summ)
+                    entry["title"] = sel["title"] or summ["title"]
+            elif sel["client_app"] == "chatgpt":
+                summ = self.codex_reader.summarize_conversation(sel["conversation_id"], now=now)
+                if summ:
+                    entry.update(summ)
+                    entry["title"] = sel["title"] or summ["title"]
+            selected_enriched.append(entry)
+            if sel["model_id"] not in latest_selected_by_model:
+                latest_selected_by_model[sel["model_id"]] = entry
+
+        active_binding_by_model: dict[str, dict[str, Any]] = {}
+        for b in bindings:
+            if b["status"] == "ACTIVE" and b["model_id"] not in active_binding_by_model:
+                active_binding_by_model[b["model_id"]] = b
+
+        with self.engine._lock:
+            lease_rows = self.engine._conn.execute(
+                """
+                SELECT model_id, COUNT(*) AS cnt, MAX(lease_expires_at) AS max_exp
+                FROM cockpit_messages
+                WHERE delivery_status='LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at > ?
+                GROUP BY model_id
+                """,
+                (now,),
+            ).fetchall()
+        active_leases_by_model = {
+            str(r["model_id"]): (int(r["cnt"]), float(r["max_exp"]))
+            for r in lease_rows
+        }
+
+        models_out: list[dict[str, Any]] = []
+        for prof in profiles:
+            mid = prof["model_id"]
+            client_app = prof.get("client_app") or "mcp"
+            pool_info = pools.get(prof["pool"], {})
+            pres = presence.get(mid)
+            sel_info = latest_selected_by_model.get(mid)
+            bound = active_binding_by_model.get(mid)
+
+            mcp_online = bool(pres and (now - float(pres.get("last_seen_at") or 0)) <= 120.0)
+            if prof.get("status") == "PAUSED":
+                live_status = "PAUSED"
+                activity = "本周已暂停（服务端禁止新建/发送/唤醒；选定历史会话仅可只读）"
+                channel_label = "Antigravity 内置（只读暂停）" if client_app == "antigravity" else "MCP 插件（只读暂停）"
+            elif client_app == "antigravity" and sel_info:
+                live_status = str(sel_info.get("live_status") or "IDLE")
+                activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定会话")
+                channel_label = "Antigravity 选定镜像"
+            elif client_app == "chatgpt" and sel_info and not mcp_online:
+                live_status = str(sel_info.get("live_status") or "IDLE")
+                activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定 Codex 会话")
+                channel_label = "Codex 选定日志镜像"
+            elif mcp_online and pres:
+                live_status = str(pres.get("live_status") or "IDLE")
+                activity = str(pres.get("activity") or "MCP 插件已在线")
+                channel_label = "Codex MCP + 日志" if (client_app == "chatgpt" and sel_info) else "MCP 插件在线"
+            elif client_app == "antigravity":
+                live_status = "STANDBY"
+                activity = "未选定镜像会话（可按 ID 绑定或直接新建）"
+                channel_label = "Antigravity 待选定会话"
+            else:
+                live_status = "OFFLINE"
+                activity = f"已绑定会话 {bound['session_id']}，等待 MCP 心跳" if bound else "等待绑定客户端会话与 MCP 接入"
+                channel_label = "待接入 MCP 插件"
+
+            active_conv = (
+                (sel_info["conversation_id"] if sel_info else "")
+                or (pres.get("active_conversation_id") if mcp_online and pres else "")
+                or (bound["session_id"] if bound else "")
+            )
+            lease_cnt, lease_exp = active_leases_by_model.get(mid, (0, None))
+            models_out.append(
+                {
+                    "model_id": mid,
+                    "display_name": prof.get("display_name") or mid,
+                    "client_app": client_app,
+                    "pool": prof["pool"],
+                    "pool_availability": pool_info.get("effective_availability", "UNKNOWN"),
+                    "profile_status": prof["status"],
+                    "read_only": prof.get("status") == "PAUSED",
+                    "live_status": live_status,
+                    "channel_label": channel_label,
+                    "mcp_online": mcp_online,
+                    "bound_session_id": bound["session_id"] if bound else "",
+                    "active_lease_count": lease_cnt,
+                    "active_lease_expires_at": lease_exp,
+                    "activity": activity,
+                    "active_conversation_id": active_conv,
+                    "observed_model": (sel_info.get("observed_model") if sel_info else None) or (pres.get("observed_model") if pres else None),
+                    "input_tokens": int((sel_info.get("input_tokens") if sel_info else 0) or (pres.get("input_tokens") if pres else 0)),
+                    "output_tokens": int((sel_info.get("output_tokens") if sel_info else 0) or (pres.get("output_tokens") if pres else 0)),
+                    "updated_at": (sel_info.get("updated_at") if sel_info else None) or (pres.get("updated_at") if pres else None),
+                }
+            )
+
+        return {
+            "models": models_out,
+            "selected_sessions": selected_enriched,
+            "mcp_bindings": bindings,
+        }
+
+    def get_messages(self, *, model_id: str, conversation_id: str = "", limit: int = 80) -> dict[str, Any]:
+        prof = self._require_profile(model_id)
+        client_app = prof.get("client_app") or ""
+        resolved_conv = conversation_id.strip()
+        mirrored: list[dict[str, Any]] = []
+        event_source = "MCP 通道"
+        last_updated = ""
+        if client_app == "antigravity":
+            selected = self.list_selected_sessions(model_id=model_id)
+            if resolved_conv:
+                if not self._is_session_selected(resolved_conv, model_id):
+                    raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {resolved_conv} 未被 Owner 选定镜像")
+            elif selected:
+                resolved_conv = selected[0]["conversation_id"]
+        elif client_app == "chatgpt":
+            selected = self.list_selected_sessions(model_id=model_id)
+            if not resolved_conv:
+                if selected:
+                    resolved_conv = selected[0]["conversation_id"]
+                else:
+                    bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
+                    if bindings:
+                        resolved_conv = bindings[0]["session_id"]
+        elif not resolved_conv:
+            bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
+            if bindings:
+                resolved_conv = bindings[0]["session_id"]
+
+        show_summary = self._session_shows_progress_summary(resolved_conv)
+        if client_app == "antigravity" and resolved_conv:
+            event_source = "Antigravity 本地会话日志（只读）"
+            summ = self.reader.summarize_conversation(resolved_conv, now=self._clock())
+            if summ:
+                last_updated = str(summ.get("updated_at") or "")
+            mirrored = self.reader.read_visible_messages(
+                resolved_conv,
+                limit=limit,
+                include_progress_summary=show_summary,
+            )
+        elif client_app == "chatgpt" and resolved_conv and self._is_session_selected(resolved_conv, model_id):
+            if self.codex_reader.exists(resolved_conv):
+                event_source = self.codex_reader.source_label
+                summ = self.codex_reader.summarize_conversation(resolved_conv, now=self._clock())
+                if summ:
+                    last_updated = str(summ.get("updated_at") or "")
+                mirrored = self.codex_reader.read_visible_messages(
+                    resolved_conv,
+                    limit=limit,
+                    include_progress_summary=show_summary,
+                )
+
+        with self.engine._lock:
+            if resolved_conv:
+                rows = self.engine._conn.execute(
+                    "SELECT * FROM cockpit_messages WHERE model_id=? AND (conversation_id=? OR session_id=?) ORDER BY seq DESC LIMIT ?",
+                    (model_id, resolved_conv, resolved_conv, limit),
+                ).fetchall()
+            else:
+                rows = self.engine._conn.execute(
+                    "SELECT * FROM cockpit_messages WHERE model_id=? ORDER BY seq DESC LIMIT ?",
+                    (model_id, limit),
+                ).fetchall()
+
+        db_msgs: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            try:
+                tcalls = json.loads(r["tool_calls_json"] or "[]")
+            except json.JSONDecodeError:
+                tcalls = []
+            db_msgs.append(
+                {
+                    "seq": r["seq"],
+                    "message_id": r["message_id"],
+                    "session_id": r["session_id"],
+                    "conversation_id": r["conversation_id"],
+                    "role": r["role"],
+                    "sender": r["sender"],
+                    "content": r["content"],
+                    "progress_summary": r["progress_summary"] if show_summary else "",
+                    "tool_calls": tcalls,
+                    "delivery_status": r["delivery_status"],
+                    "lease_id": r["lease_id"],
+                    "delivery_attempts": r["delivery_attempts"],
+                    "acked_at": r["acked_at"],
+                    "created_at": r["created_at"],
+                }
+            )
+
+        if mirrored:
+            mirrored_texts = {m["content"].strip()[:120] for m in mirrored if m["role"] == "user" and m["content"]}
+            pending_db = [
+                m for m in db_msgs
+                if not (m["role"] == "user" and m["content"].strip()[:120] in mirrored_texts)
+            ]
+            combined = mirrored + pending_db
+        else:
+            combined = db_msgs
+
+        if not last_updated and combined:
+            last_updated = str(combined[-1].get("created_at") or "")
+        return {
+            "model_id": model_id,
+            "client_app": client_app,
+            "read_only": prof.get("status") == "PAUSED",
+            "show_progress_summary": show_summary,
+            "event_source": event_source,
+            "last_updated": last_updated,
+            "conversation_id": resolved_conv,
+            "messages": combined[-limit:],
+        }
+
+    def create_antigravity_session(
+        self,
+        *,
+        model_id: str,
+        prompt: str,
+        title: str = "",
+    ) -> dict[str, Any]:
+        prof = self._require_profile(model_id)
+        self._assert_not_paused(prof)
+        if prof.get("client_app") != "antigravity":
+            raise EngineError(400, "UNSUPPORTED", f"{model_id} 不属于 Antigravity 客户端通道")
+
+        agy_model = str(prof.get("agentapi_model") or "pro")
+        created = self.agy.new_conversation(
+            prompt,
+            model=agy_model,
+            title=title or f"MeowAI · {prof.get('display_name', model_id)}",
+        )
+        conv_id = created["conversation_id"]
+        now_iso = _utc_now_iso()
+        # Automatically register Owner-initiated new session into cockpit_selected_sessions
+        with self.engine._lock:
+            self.engine._conn.execute(
+                """
+                INSERT OR REPLACE INTO cockpit_selected_sessions(
+                    conversation_id, model_id, client_app, title, selected_by, created_at
+                ) VALUES (?, ?, 'antigravity', ?, 'owner', ?)
+                """,
+                (conv_id, model_id, (title or prompt[:48]), now_iso),
+            )
+            self.engine._conn.commit()
+        self._insert_message(
+            model_id=model_id,
+            session_id=conv_id,
+            conversation_id=conv_id,
+            role="user",
+            sender="你",
+            content=prompt,
+            delivery_status="SENT",
+            created_at=now_iso,
+        )
+        self._upsert_presence(
+            model_id=model_id,
+            client_app="antigravity",
+            channel_type="agentapi",
+            live_status="ACTIVE",
+            activity=f"已新建 Antigravity 会话：{prompt[:40]}",
+            active_conversation_id=conv_id,
+        )
+        return {"model_id": model_id, "conversation_id": conv_id, "delivery_status": "SENT"}
+
+    def send_message(
+        self,
+        *,
+        model_id: str,
+        content: str,
+        conversation_id: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        text = content.strip()
+        if not text:
+            raise EngineError(422, "INVALID_REQUEST", "消息内容不能为空")
+        prof = self._require_profile(model_id)
+        self._assert_not_paused(prof)
+
+        client_app = prof.get("client_app") or "mcp"
+        conv_id = conversation_id.strip()
+
+        if client_app == "antigravity":
+            if not conv_id:
+                return self.create_antigravity_session(model_id=model_id, prompt=text)
+            if not self._is_session_selected(conv_id, model_id):
+                raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {conv_id} 未被 Owner 选定，请先绑定后再发送")
+            self.agy.send_message(
+                conv_id,
+                text,
+                title=f"MeowAI · {prof.get('display_name', model_id)}",
+                as_user=False,
+            )
+            rec = self._insert_message(
+                model_id=model_id,
+                session_id=conv_id,
+                conversation_id=conv_id,
+                role="user",
+                sender="你",
+                content=text,
+                delivery_status="SENT",
+            )
+            self._upsert_presence(
+                model_id=model_id,
+                client_app="antigravity",
+                channel_type="agentapi",
+                live_status="ACTIVE",
+                activity=f"已发送至 Antigravity：{text[:42]}",
+                active_conversation_id=conv_id,
+            )
+            return rec
+
+        # ChatGPT / DeepSeek Harness -> require bound target session (explicit or active binding)
+        target_session = session_id.strip() or conv_id
+        if not target_session:
+            bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
+            if bindings:
+                target_session = bindings[0]["session_id"]
+        if not target_session:
+            raise EngineError(409, "NO_BOUND_MCP_SESSION", f"{prof.get('display_name', model_id)} 尚未绑定 MCP 会话，请先签发绑定凭据")
+
+        return self._insert_message(
+            model_id=model_id,
+            session_id=target_session,
+            conversation_id=target_session,
+            role="user",
+            sender="你",
+            content=text,
+            delivery_status="QUEUED",
+        )
+
+    def _insert_message(
+        self,
+        *,
+        model_id: str,
+        session_id: str,
+        conversation_id: str,
+        role: str,
+        sender: str,
+        content: str,
+        progress_summary: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        delivery_status: str = "QUEUED",
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        mid = uuid4().hex
+        now_iso = created_at or _utc_now_iso()
+        tc_json = json.dumps(tool_calls or [], ensure_ascii=False)
+        redacted = _redact(content, 12000)
+        redacted_summary = _redact(progress_summary.strip(), 400) if progress_summary else ""
+        with self.engine._lock:
+            cur = self.engine._conn.execute(
+                """
+                INSERT INTO cockpit_messages(
+                    message_id, model_id, session_id, conversation_id, role, sender, content,
+                    progress_summary, tool_calls_json, delivery_status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid, model_id, session_id, conversation_id, role, sender, redacted, redacted_summary, tc_json, delivery_status, now_iso),
+            )
+            seq = int(cur.lastrowid)
+            self.engine._conn.commit()
+        return {
+            "seq": seq,
+            "message_id": mid,
+            "model_id": model_id,
+            "session_id": session_id,
+            "conversation_id": conversation_id,
+            "role": role,
+            "sender": sender,
+            "content": redacted,
+            "progress_summary": redacted_summary,
+            "tool_calls": tool_calls or [],
+            "delivery_status": delivery_status,
+            "lease_id": None,
+            "delivery_attempts": 0,
+            "acked_at": None,
+            "created_at": now_iso,
+        }
+
+    def _upsert_presence(
+        self,
+        *,
+        model_id: str,
+        client_app: str,
+        live_status: str = "IDLE",
+        activity: str = "",
+        active_conversation_id: str = "",
+        observed_model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        channel_type: str = "mcp",
+    ) -> dict[str, Any]:
+        now = float(self._clock())
+        now_iso = _utc_now_iso()
+        with self.engine._lock:
+            self.engine._conn.execute(
+                """
+                INSERT INTO cockpit_presence(
+                    model_id, client_app, channel_type, live_status, activity,
+                    active_conversation_id, observed_model, input_tokens, output_tokens,
+                    last_seen_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_id) DO UPDATE SET
+                    client_app=excluded.client_app,
+                    channel_type=excluded.channel_type,
+                    live_status=excluded.live_status,
+                    activity=excluded.activity,
+                    active_conversation_id=CASE
+                        WHEN excluded.active_conversation_id <> '' THEN excluded.active_conversation_id
+                        ELSE cockpit_presence.active_conversation_id
+                    END,
+                    observed_model=COALESCE(excluded.observed_model, cockpit_presence.observed_model),
+                    input_tokens=CASE WHEN excluded.input_tokens > 0 THEN excluded.input_tokens ELSE cockpit_presence.input_tokens END,
+                    output_tokens=CASE WHEN excluded.output_tokens > 0 THEN excluded.output_tokens ELSE cockpit_presence.output_tokens END,
+                    last_seen_at=excluded.last_seen_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    model_id,
+                    client_app,
+                    channel_type,
+                    live_status,
+                    activity[:240],
+                    active_conversation_id[:128],
+                    observed_model,
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    now,
+                    now_iso,
+                ),
+            )
+            self.engine._conn.commit()
+        return {
+            "model_id": model_id,
+            "client_app": client_app,
+            "live_status": live_status,
+            "activity": activity[:240],
+            "updated_at": now_iso,
+        }
+
+    # --- Scoped MCP Operations (Enforced by Bound Credential) ---
+
+    def mcp_heartbeat(
+        self,
+        *,
+        binding: dict[str, Any],
+        live_status: str = "IDLE",
+        activity: str = "",
+        observed_model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
+        return self._upsert_presence(
+            model_id=binding["model_id"],
+            client_app=binding["client_app"],
+            live_status=live_status,
+            activity=activity,
+            active_conversation_id=binding["session_id"],
+            observed_model=observed_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            channel_type="mcp",
+        )
+
+    def mcp_poll_inbox(
+        self,
+        *,
+        binding: dict[str, Any],
+        limit: int = 10,
+        lease_seconds: float = 30.0,
+        message_ids: list[str] | None = None,
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Lease pending or expired/re-fetched messages to the bound session (never marks DELIVERED)."""
+        self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
+        now = float(self._clock())
+        lease_exp = now + max(1.0, min(float(lease_seconds), 600.0))
+        mid = binding["model_id"]
+        sid = binding["session_id"]
+
+        with self.engine._lock:
+            if message_ids:
+                cleaned_ids = [m.strip() for m in message_ids if isinstance(m, str) and m.strip()][:50]
+                if not cleaned_ids:
+                    rows = []
+                else:
+                    placeholders = ",".join("?" for _ in cleaned_ids)
+                    rows = self.engine._conn.execute(
+                        f"""
+                        SELECT * FROM cockpit_messages
+                        WHERE model_id=? AND session_id=? AND role='user'
+                          AND delivery_status IN ('QUEUED', 'LEASED')
+                          AND message_id IN ({placeholders})
+                        ORDER BY seq ASC
+                        """,
+                        (mid, sid, *cleaned_ids),
+                    ).fetchall()
+            else:
+                rows = self.engine._conn.execute(
+                    """
+                    SELECT * FROM cockpit_messages
+                    WHERE model_id=? AND session_id=? AND role='user'
+                      AND (
+                          delivery_status='QUEUED'
+                          OR (delivery_status='LEASED' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+                      )
+                    ORDER BY seq ASC LIMIT ?
+                    """,
+                    (mid, sid, now, max(1, min(limit, 50))),
+                ).fetchall()
+
+            leased_out: list[dict[str, Any]] = []
+            for r in rows:
+                new_lease_id = f"lease-{uuid4().hex[:16]}"
+                attempts = int(r["delivery_attempts"] or 0) + 1
+                self.engine._conn.execute(
+                    """
+                    UPDATE cockpit_messages
+                    SET delivery_status='LEASED',
+                        lease_id=?,
+                        leased_by_session=?,
+                        lease_expires_at=?,
+                        delivery_attempts=?
+                    WHERE message_id=?
+                    """,
+                    (new_lease_id, sid, lease_exp, attempts, r["message_id"]),
+                )
+                leased_out.append(
+                    {
+                        "seq": r["seq"],
+                        "message_id": r["message_id"],
+                        "session_id": r["session_id"],
+                        "conversation_id": r["conversation_id"],
+                        "content": r["content"],
+                        "delivery_status": "LEASED",
+                        "lease_id": new_lease_id,
+                        "lease_expires_at": lease_exp,
+                        "delivery_attempts": attempts,
+                        "created_at": r["created_at"],
+                    }
+                )
+            if leased_out:
+                self.engine._conn.commit()
+
+        self._upsert_presence(
+            model_id=mid,
+            client_app=binding["client_app"],
+            live_status="ACTIVE" if leased_out else "IDLE",
+            activity=f"已租约领取 {len(leased_out)} 条指令（待确认）" if leased_out else "MCP 在线待命",
+            active_conversation_id=sid,
+        )
+        return {"model_id": mid, "session_id": sid, "messages": leased_out}
+
+    def mcp_ack_message(
+        self,
+        *,
+        binding: dict[str, Any],
+        message_id: str,
+        lease_id: str,
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Confirm delivery of a leased message -> transitions LEASED to DELIVERED."""
+        self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
+        mid = binding["model_id"]
+        sid = binding["session_id"]
+        now_iso = _utc_now_iso()
+
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT * FROM cockpit_messages WHERE message_id=?",
+                (message_id.strip(),),
+            ).fetchone()
+            if row is None:
+                raise EngineError(404, "MESSAGE_NOT_FOUND", f"message not found: {message_id}")
+            if row["model_id"] != mid or row["session_id"] != sid:
+                raise EngineError(403, "CREDENTIAL_SCOPE_MISMATCH", "消息不属于当前绑定的客户端与会话")
+            if row["delivery_status"] == "DELIVERED":
+                return {
+                    "message_id": row["message_id"],
+                    "delivery_status": "DELIVERED",
+                    "acked_at": row["acked_at"],
+                    "idempotent": True,
+                }
+            if row["delivery_status"] != "LEASED" or row["leased_by_session"] != sid:
+                raise EngineError(409, "INVALID_LEASE", "消息当前未处于该会话的有效租约状态")
+            if not row["lease_id"] or not secrets.compare_digest(str(row["lease_id"]), lease_id.strip()):
+                raise EngineError(409, "LEASE_MISMATCH", "lease_id 不匹配，可能已被重取生成新租约")
+
+            self.engine._conn.execute(
+                "UPDATE cockpit_messages SET delivery_status='DELIVERED', acked_at=? WHERE message_id=?",
+                (now_iso, row["message_id"]),
+            )
+            self.engine._conn.commit()
+
+        self._upsert_presence(
+            model_id=mid,
+            client_app=binding["client_app"],
+            live_status="ACTIVE",
+            activity=f"已确认送达消息 {message_id[:8]}",
+            active_conversation_id=sid,
+        )
+        return {
+            "message_id": message_id.strip(),
+            "delivery_status": "DELIVERED",
+            "acked_at": now_iso,
+            "idempotent": False,
+        }
+
+    def mcp_push_message(
+        self,
+        *,
+        binding: dict[str, Any],
+        role: str = "assistant",
+        content: str = "",
+        progress_summary: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        sender: str = "",
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> dict[str, Any]:
+        """Store ONLY visible replies / explicit 1-2 sentence progress summary / public tool events / usage (NO raw thinking)."""
+        self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
+        if role not in ("assistant", "tool", "system"):
+            raise EngineError(422, "INVALID_REQUEST", f"invalid MCP push role: {role}")
+        mid = binding["model_id"]
+        sid = binding["session_id"]
+        rec = self._insert_message(
+            model_id=mid,
+            session_id=sid,
+            conversation_id=sid,
+            role=role,
+            sender=sender or mid,
+            content=content,
+            progress_summary=progress_summary,
+            tool_calls=tool_calls,
+            delivery_status="DELIVERED",
+        )
+        self._upsert_presence(
+            model_id=mid,
+            client_app=binding["client_app"],
+            live_status="ACTIVE" if role == "tool" else "IDLE",
+            activity=(progress_summary or content or "已回传公开摘要")[:80],
+            active_conversation_id=sid,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+        return rec
+
+    def build_mcp_configs(self, *, port: int = 8770) -> dict[str, Any]:
+        py_bin = sys.executable or "python"
+        repo_root = str(Path(__file__).resolve().parents[2])
+
+        def _entry(client: str, default_model: str, session_placeholder: str) -> dict[str, Any]:
+            return {
+                "command": py_bin,
+                "args": [
+                    "-m",
+                    "meowteam.v1.mcp_v1",
+                    "--client",
+                    client,
+                    "--model",
+                    default_model,
+                    "--session-id",
+                    session_placeholder,
+                    "--port",
+                    str(port),
+                ],
+                "env": {
+                    "PYTHONPATH": repo_root,
+                    "MEOW_COCKPIT_TOKEN": "<填入为该客户端+会话单独签发的绑定凭据，绝不写入 Git>",
+                },
+            }
+
+        return {
+            "antigravity": {
+                "title": "Antigravity（Gemini Neon / Hydrogen + 内置 Claude 只读）",
+                "note": (
+                    "仅镜像 Owner 显式选定的会话、可见消息、可选进展摘要、公开工具事件与用量（不采集原始 thinking）。"
+                    "请仅按具体工具授权以下 4 项通信工具，不要使用 mcp(meowai-antigravity/*) 通配符；若仍弹窗，会话舱将显示「等待授权」并保留原派单与租约。"
+                ),
+                "recommended_permissions": {
+                    "mcp(meowai-antigravity/cockpit_heartbeat)": "allow",
+                    "mcp(meowai-antigravity/cockpit_poll_inbox)": "allow",
+                    "mcp(meowai-antigravity/cockpit_ack_message)": "allow",
+                    "mcp(meowai-antigravity/cockpit_push_message)": "allow",
+                },
+                "mcpServers": {"meowai-antigravity": _entry("antigravity", "gemini-neon", "sess-agy-01")},
+            },
+            "chatgpt": {
+                "title": "ChatGPT 客户端（GPT-6.2 Sol / Astra）",
+                "note": "先在工作台签发绑定到 (chatgpt, gpt-6.2-sol, session_id) 的独立凭据，拉取消息先租约后确认送达。",
+                "mcpServers": {"meowai-chatgpt": _entry("chatgpt", "gpt-6.2-sol", "sess-chatgpt-01")},
+            },
+            "deepseek_harness": {
+                "title": "DeepSeek Harness（DeepSeek V4.1 Flash）",
+                "note": "使用绑定凭据接入，支持租约拉取、客户端显式 ack 与断线后按原 message_id 重取。",
+                "mcpServers": {"meowai-deepseek": _entry("deepseek_harness", "deepseek-v4.1-flash-1017", "sess-deepseek-01")},
+            },
+        }

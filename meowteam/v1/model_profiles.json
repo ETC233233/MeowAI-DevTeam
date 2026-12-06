@@ -5,6 +5,9 @@
   "models": [
     {
       "provider": "google_ai_pro",
+      "client_app": "antigravity",
+      "display_name": "Gemini 4 Neon",
+      "agentapi_model": "pro",
       "model_id": "gemini-neon",
       "pool": "gemini",
       "role": "tech_lead",
@@ -20,6 +23,9 @@
     },
     {
       "provider": "google_ai_pro",
+      "client_app": "antigravity",
+      "display_name": "Gemini 4 Hydrogen",
+      "agentapi_model": "flash",
       "model_id": "gemini-hydrogen",
       "pool": "gemini",
       "role": "worker",
@@ -35,6 +41,9 @@
     },
     {
       "provider": "google_ai_pro",
+      "client_app": "antigravity",
+      "display_name": "Gemini 4 Carbon",
+      "agentapi_model": "pro",
       "model_id": "gemini-carbon",
       "pool": "gemini",
       "role": "specialist",
@@ -46,6 +55,8 @@
     },
     {
       "provider": "openai_plus",
+      "client_app": "chatgpt",
+      "display_name": "GPT-6.2 Sol",
       "model_id": "gpt-6.2-sol",
       "pool": "work_codex",
       "role": "leader_reviewer",
@@ -61,6 +72,8 @@
     },
     {
       "provider": "openai_plus",
+      "client_app": "chatgpt",
+      "display_name": "GPT-6.2 Astra",
       "model_id": "gpt-6.2-astra",
       "pool": "work_codex",
       "role": "chief_escalation",
@@ -72,6 +85,8 @@
     },
     {
       "provider": "openai_plus",
+      "client_app": "chatgpt",
+      "display_name": "GPT-6 Luna",
       "model_id": "gpt-6-luna",
       "pool": "work_codex",
       "role": "lightweight",
@@ -83,6 +98,8 @@
     },
     {
       "provider": "deepseek_api",
+      "client_app": "deepseek_harness",
+      "display_name": "DeepSeek V4.1 Flash",
       "model_id": "deepseek-v4.1-flash-1017",
       "pool": "deepseek",
       "role": "overflow_worker",
@@ -93,7 +110,10 @@
       "allowed_task_types": ["batch", "unit_test", "api_channel_validation"]
     },
     {
-      "provider": "anthropic",
+      "provider": "anthropic_antigravity",
+      "client_app": "antigravity",
+      "display_name": "Claude Sonnet 5.5 (Antigravity)",
+      "agentapi_model": "claude-sonnet-5.5",
       "model_id": "claude-sonnet-5.5",
       "pool": "claude",
       "role": "senior_worker",
@@ -104,7 +124,10 @@
       "allowed_task_types": ["complex_engineering", "review"]
     },
     {
-      "provider": "anthropic",
+      "provider": "anthropic_antigravity",
+      "client_app": "antigravity",
+      "display_name": "Claude Opus 5.5 (Antigravity)",
+      "agentapi_model": "claude-opus-5.5",
       "model_id": "claude-opus-5.5",
       "pool": "claude",
       "role": "chief_fallback",

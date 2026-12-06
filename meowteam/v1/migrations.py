@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 3
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -151,8 +151,82 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 """
 
+_MIGRATION_V2_SQL = """
+CREATE TABLE IF NOT EXISTS cockpit_presence (
+    model_id TEXT PRIMARY KEY,
+    client_app TEXT NOT NULL,
+    channel_type TEXT NOT NULL DEFAULT 'mcp',
+    live_status TEXT NOT NULL DEFAULT 'IDLE',
+    activity TEXT NOT NULL DEFAULT '',
+    active_conversation_id TEXT NOT NULL DEFAULT '',
+    observed_model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    last_seen_at REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cockpit_selected_sessions (
+    conversation_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    client_app TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    selected_by TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_selected_model
+    ON cockpit_selected_sessions(model_id, created_at);
+
+CREATE TABLE IF NOT EXISTS cockpit_mcp_bindings (
+    binding_id TEXT PRIMARY KEY,
+    client_app TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+    created_at TEXT NOT NULL,
+    expires_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_mcp_scope
+    ON cockpit_mcp_bindings(client_app, model_id, session_id, status);
+
+CREATE TABLE IF NOT EXISTS cockpit_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    model_id TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+    sender TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    delivery_status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (
+        delivery_status IN ('QUEUED', 'LEASED', 'SENT', 'DELIVERED', 'MIRRORED', 'FAILED')
+    ),
+    lease_id TEXT,
+    leased_by_session TEXT,
+    lease_expires_at REAL,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    acked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_messages_model_seq
+    ON cockpit_messages(model_id, conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cockpit_messages_inbox
+    ON cockpit_messages(model_id, session_id, role, delivery_status, seq);
+"""
+
+_MIGRATION_V3_SQL = """
+ALTER TABLE cockpit_selected_sessions
+    ADD COLUMN show_progress_summary INTEGER NOT NULL DEFAULT 0 CHECK (show_progress_summary IN (0, 1));
+ALTER TABLE cockpit_messages
+    ADD COLUMN progress_summary TEXT NOT NULL DEFAULT '';
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
+    (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
+    (3, "p2_progress_summary_columns", _MIGRATION_V3_SQL),
 )
 
 

@@ -1450,4 +1450,315 @@ select:focus {
   .utility-rail, .bridge-split, .meta-inputs { grid-template-columns: 1fr; }
   .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cmd-trigger { display: none; }
+  .cockpit-shell { grid-template-columns: 1fr; height: auto; }
+  .cockpit-roster { border-right: 0; border-bottom: 1px solid var(--hairline); max-height: 280px; }
+}
+
+/* ==========================================================================
+   Phase 2A: Live Multi-Model Cockpit & MCP Setup Modal
+   ========================================================================== */
+.cockpit-shell {
+  display: grid;
+  grid-template-columns: 274px minmax(0, 1fr);
+  min-height: 640px;
+  height: calc(100vh - 126px);
+  max-height: 860px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-hero);
+  overflow: hidden;
+}
+
+.cockpit-roster {
+  background: var(--surface-subtle);
+  border-right: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.cockpit-roster-head {
+  padding: 16px 16px 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.cockpit-groups {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cockpit-group-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  padding: 0 8px 6px;
+}
+
+.cockpit-model-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 9px 10px;
+  border-radius: 11px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.cockpit-model-item:hover { background: var(--surface-hover); }
+.cockpit-model-item.active {
+  background: var(--surface);
+  border-color: var(--accent-ring);
+  box-shadow: var(--shadow-xs);
+}
+.cockpit-model-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cockpit-model-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cockpit-model-preview {
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-roster-foot {
+  padding: 10px 12px;
+  border-top: 1px solid var(--hairline);
+}
+.full-width { width: 100%; }
+
+.cockpit-stage {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.cockpit-stage-head {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cockpit-active-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.cockpit-active-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cockpit-stage-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cockpit-conv-select {
+  max-width: 210px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-subtle);
+  font-size: 0.80rem;
+}
+
+.cockpit-confirm-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cockpit-feed {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 88%;
+}
+.chat-msg.role-user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+.chat-msg.role-assistant, .chat-msg.role-tool, .chat-msg.role-system {
+  align-self: flex-start;
+  width: 100%;
+  max-width: 92%;
+}
+
+.chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.chat-bubble {
+  padding: 11px 15px;
+  border-radius: 14px;
+  font-size: 0.90rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chat-msg.role-user .chat-bubble {
+  background: var(--accent);
+  color: #ffffff;
+  border-bottom-right-radius: 4px;
+}
+.chat-msg.role-assistant .chat-bubble,
+.chat-msg.role-tool .chat-bubble,
+.chat-msg.role-system .chat-bubble {
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+  color: var(--text);
+  border-bottom-left-radius: 4px;
+}
+
+.cockpit-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+}
+.cockpit-select-bar input { flex: 1; min-width: 0; }
+
+.cockpit-progress-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+  font-size: 0.78rem;
+  font-weight: 550;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cockpit-progress-switch input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+
+.chat-progress-summary {
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-ring);
+  color: var(--text);
+  font-size: 0.80rem;
+  line-height: 1.45;
+}
+.chat-progress-summary strong { color: var(--accent); margin-right: 6px; }
+
+.chat-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  font-size: 0.75rem;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-ring);
+  color: var(--accent);
+}
+
+.cockpit-composer {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cockpit-composer textarea {
+  width: 100%;
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 10px 13px;
+  resize: none;
+  font-size: 0.92rem;
+}
+.cockpit-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cockpit-composer-bar .live-notice { margin-top: 0; }
+
+/* MCP Setup Modal */
+.mcp-dialog {
+  position: fixed;
+  top: 11vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(640px, calc(100vw - 28px));
+  z-index: 60;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+}
+.mcp-body {
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mcp-code {
+  margin: 0;
+  padding: 14px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline-strong);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-height: 300px;
+  color: var(--text);
+}
+.mcp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }

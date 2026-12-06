@@ -1,0 +1,213 @@
+"""Unified V1 Scoped MCP stdio server connecting Antigravity, ChatGPT, and DeepSeek Harness to 8770.
+
+Every instance uses a dedicated client+model+session bound token (`MEOW_COCKPIT_TOKEN`),
+leases messages on poll, explicitly confirms delivery with `cockpit_ack_message`,
+supports disconnect re-fetch by original `message_id`, and NEVER collects or sends raw `thinking`.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import httpx
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+
+
+class CockpitHubClient:
+    """Loopback same-origin HTTP client bound to one (client_app, model_id, session_id)."""
+
+    def __init__(
+        self,
+        *,
+        client_app: str,
+        default_model: str,
+        session_id: str,
+        token: str,
+        port: int = 8770,
+    ) -> None:
+        if not 1024 <= int(port) <= 65535:
+            raise ValueError("Invalid port")
+        if not token or not token.isascii():
+            raise ValueError("MEOW_COCKPIT_TOKEN must be a non-empty ASCII string")
+        self.client_app = client_app.strip()
+        self.default_model = default_model.strip()
+        self.session_id = session_id.strip()
+        self.token = token.strip()
+        self.origin = f"http://127.0.0.1:{port}"
+        self.base_url = f"{self.origin}/api/v1"
+
+    async def request(self, path: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": self.origin,
+        }
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.base_url,
+                headers=headers,
+                timeout=15.0,
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
+                res = await client.request(method, path, json=body)
+        except httpx.HTTPError as exc:
+            raise ToolError(f"无法连接本地 MeowAI 8770 平台：{exc}") from exc
+        data = res.json() if res.content else {}
+        if not res.is_success:
+            detail = data.get("detail") or data.get("code") or f"HTTP {res.status_code}"
+            raise ToolError(f"MeowAI 平台拒绝请求（HTTP {res.status_code}）：{detail}")
+        return data
+
+
+def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
+    mcp = MCPServer(
+        f"meowai-cockpit-{hub.client_app}",
+        version="2.1",
+        log_level="WARNING",
+        instructions=(
+            "Scoped MeowAI 8770 Live Cockpit MCP bridge. "
+            "Poll inbox messages with cockpit_poll_inbox (returns LEASED messages with lease_id), "
+            "confirm delivery via cockpit_ack_message(message_id, lease_id), "
+            "and push visible replies/tool events via cockpit_push_message. Never send raw chain-of-thought."
+        ),
+    )
+
+    @mcp.tool(annotations=WRITE)
+    async def cockpit_heartbeat(
+        live_status: str = "IDLE",
+        activity: str = "",
+        observed_model: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> dict[str, Any]:
+        """Report this bound session's live status (IDLE / ACTIVE / RUNNING_TOOL / WAITING_APPROVAL / WAITING_USER) and usage to 8770."""
+        return await hub.request(
+            "cockpit/mcp/heartbeat",
+            method="POST",
+            body={
+                "client_app": hub.client_app,
+                "model_id": hub.default_model,
+                "session_id": hub.session_id,
+                "live_status": live_status,
+                "activity": activity,
+                "observed_model": observed_model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+            },
+        )
+
+    @mcp.tool(annotations=WRITE)
+    async def cockpit_poll_inbox(
+        limit: int = 10,
+        lease_seconds: float = 30.0,
+        message_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Lease pending messages for this bound session (or re-fetch un-acked messages by original message_ids)."""
+        body: dict[str, Any] = {
+            "client_app": hub.client_app,
+            "model_id": hub.default_model,
+            "session_id": hub.session_id,
+            "limit": limit,
+            "lease_seconds": lease_seconds,
+        }
+        if message_ids is not None:
+            body["message_ids"] = message_ids
+        return await hub.request("cockpit/mcp/poll", method="POST", body=body)
+
+    @mcp.tool(annotations=WRITE)
+    async def cockpit_ack_message(message_id: str, lease_id: str) -> dict[str, Any]:
+        """Acknowledge a leased inbox message so 8770 marks it DELIVERED."""
+        return await hub.request(
+            "cockpit/mcp/ack",
+            method="POST",
+            body={
+                "client_app": hub.client_app,
+                "model_id": hub.default_model,
+                "session_id": hub.session_id,
+                "message_id": message_id,
+                "lease_id": lease_id,
+            },
+        )
+
+    @mcp.tool(annotations=WRITE)
+    async def cockpit_push_message(
+        content: str,
+        role: str = "assistant",
+        progress_summary: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> dict[str, Any]:
+        """Push a visible reply, optional 1-2 sentence progress summary (what you're doing, found, next/blocker), or public tool event. Never send raw thinking."""
+        return await hub.request(
+            "cockpit/mcp/message",
+            method="POST",
+            body={
+                "client_app": hub.client_app,
+                "model_id": hub.default_model,
+                "session_id": hub.session_id,
+                "role": role,
+                "content": content,
+                "progress_summary": progress_summary,
+                "tool_calls": tool_calls or [],
+                "sender": hub.default_model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+            },
+        )
+
+    @mcp.tool(annotations=READ)
+    async def v1_list_tasks(status: str | None = None, limit: int = 25) -> dict[str, Any]:
+        """List V1 verifiable engineering tasks from the 8770 control engine."""
+        qs = f"?limit={limit}" + (f"&status={status}" if status else "")
+        return await hub.request(f"engine/tasks{qs}")
+
+    @mcp.tool(annotations=READ)
+    async def v1_get_task(task_id: str) -> dict[str, Any]:
+        """Get full V1 task detail, attempts, sessions, and verification audit events."""
+        return await hub.request(f"engine/tasks/{task_id}")
+
+    return mcp
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run MeowAI V1 Scoped Cockpit MCP stdio server.")
+    parser.add_argument("--client", required=True, choices=("antigravity", "chatgpt", "deepseek_harness"))
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--session-id", required=True)
+    parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--token-file", default="", help="Optional local private file containing the bound MCP token")
+    args = parser.parse_args()
+    token = ""
+    if args.token_file:
+        p = Path(args.token_file)
+        if not p.is_file():
+            parser.error(f"Token file not found: {p}")
+        token = p.read_text(encoding="utf-8").strip()
+    if not token:
+        token = os.environ.get("MEOW_COCKPIT_TOKEN", "").strip()
+    if not token:
+        parser.error("Set MEOW_COCKPIT_TOKEN or pass --token-file before starting meowteam.v1.mcp_v1")
+    hub = CockpitHubClient(
+        client_app=args.client,
+        default_model=args.model,
+        session_id=args.session_id,
+        token=token,
+        port=args.port,
+    )
+    build_v1_mcp(hub).run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

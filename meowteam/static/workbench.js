@@ -139,6 +139,8 @@ function showReady(info) {
   if (byId("workbench")) byId("workbench").hidden = false;
   void loadQuotaCenter();
   void loadV1Overview();
+  void loadCockpitOverview();
+  startCockpitStream();
 }
 
 let quotaRequest = 0;
@@ -771,9 +773,11 @@ function buildCmdItems() {
     { cat: "布局", label: "布局模式：标准双栏（默认推荐）", run: () => { prefs.layout = "balanced"; savePrefs(); applyPrefs(); } },
     { cat: "布局", label: "布局模式：全景三栏（监控视角）", run: () => { prefs.layout = "studio"; savePrefs(); applyPrefs(); } },
     { cat: "界面", label: "打开界面工坊（自定义配色、模块、项目）", run: () => toggleDrawer(true) },
+    { cat: "导航", label: "前往：AI 会话舱（多模型原生交互）", run: () => switchWorkspaceView("cockpit") },
     { cat: "导航", label: "前往：任务中心", run: () => switchWorkspaceView("v1") },
     { cat: "导航", label: "前往：套餐与额度总览", run: () => switchWorkspaceView("quota") },
     { cat: "导航", label: "前往：历史双桥队列", run: () => switchWorkspaceView("bridge") },
+    { cat: "MCP", label: "打开 MCP / 插件接入配置向导", run: () => openMcpModal("chatgpt") },
   ];
   for (const p of prefs.projects) {
     items.push({ cat: "项目", label: `切换项目：${p.name}`, run: () => { prefs.activeProjectId = p.id; savePrefs(); applyPrefs(); } });
@@ -825,6 +829,7 @@ document.addEventListener("keydown", e => {
   } else if (e.key === "Escape") {
     toggleCmdPalette(false);
     toggleDrawer(false);
+    toggleMcpModal(false);
   }
 });
 
@@ -951,6 +956,7 @@ byId("v1-task-search")?.addEventListener("input", e => {
 function switchWorkspaceView(view) {
   v1ActiveView = view;
   const views = {
+    cockpit: byId("view-cockpit"),
     v1: byId("v1-tasks-panel"),
     bridge: byId("view-bridge"),
     quota: byId("view-quota"),
@@ -961,6 +967,10 @@ function switchWorkspaceView(view) {
   document.querySelectorAll("[data-view]").forEach(btn => {
     btn.setAttribute("aria-selected", String(btn.dataset.view === view));
   });
+  if (view === "cockpit") {
+    void loadCockpitOverview();
+    void loadCockpitMessages();
+  }
   if (view === "quota") loadQuotaCenter();
   if (view === "bridge") refresh();
   if (view === "v1") loadV1Overview();
@@ -1322,3 +1332,461 @@ byId("v1-reconcile-btn")?.addEventListener("click", async () => {
 applyPrefs();
 setTimeout(() => { if (authed) loadV1Overview(); }, 350);
 setInterval(() => { if (authed) loadV1Overview(); }, 5000);
+
+// ==========================================================================
+// Phase 2A: Live Multi-Model Cockpit & MCP Setup Modal
+// ==========================================================================
+const CLIENT_GROUP_TITLES = {
+  antigravity: "Antigravity（Gemini + 内置 Claude）",
+  chatgpt: "ChatGPT（MCP 插件）",
+  deepseek_harness: "DeepSeek Harness（MCP 插件）",
+};
+
+const COCKPIT_STATUS_META = {
+  THINKING: ["处理中", "st-run", "dot-ok"],
+  RUNNING_TOOL: ["执行工具中", "st-run", "dot-ok"],
+  ACTIVE: ["实时在线", "st-ok", "dot-ok"],
+  IDLE: ["在线待命", "st-ok", "dot-accent"],
+  STANDBY: ["直连就绪", "st-wait", "dot-accent"],
+  WAITING_APPROVAL: ["等待客户端授权", "st-warn", "dot-warn"],
+  WAITING_USER: ["等你回复", "st-warn", "dot-warn"],
+  PAUSED: ["本周暂停", "st-bad", "dot-bad"],
+  OFFLINE: ["待接入 MCP", "", "dot-idle"],
+};
+
+const DELIVERY_LABELS = {
+  MIRRORED: "选定会话镜像",
+  SENT: "已发送至客户端",
+  LEASED: "租约处理中 · 待确认",
+  DELIVERED: "已确认送达",
+  QUEUED: "待 MCP 租约领取",
+  FAILED: "发送失败",
+};
+
+let cockpitModels = [];
+let cockpitSelectedSessions = [];
+let cockpitActiveModelId = "gemini-neon";
+let cockpitActiveConvId = "";
+let cockpitMcpConfigs = null;
+let cockpitMcpTab = "antigravity";
+let cockpitEventSource = null;
+
+function cockpitNotice(msg = "", tone = "") {
+  const n = byId("cockpit-notice");
+  if (!n) return;
+  n.textContent = msg;
+  n.className = "live-notice" + (tone ? ` notice-${tone}` : "");
+}
+
+function getActiveCockpitModel() {
+  return cockpitModels.find(m => m.model_id === cockpitActiveModelId) || cockpitModels[0] || null;
+}
+
+async function loadCockpitOverview() {
+  if (!authed) return;
+  try {
+    const data = await api("/api/v1/cockpit/overview");
+    cockpitModels = data.models || [];
+    cockpitSelectedSessions = data.selected_sessions || [];
+    const onlineCount = cockpitModels.filter(m => !["OFFLINE", "PAUSED"].includes(m.live_status)).length;
+    if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = String(onlineCount);
+    if (!cockpitModels.some(m => m.model_id === cockpitActiveModelId) && cockpitModels.length) {
+      cockpitActiveModelId = cockpitModels[0].model_id;
+    }
+    const active = getActiveCockpitModel();
+    if (active && !cockpitActiveConvId && active.active_conversation_id) {
+      cockpitActiveConvId = active.active_conversation_id;
+    }
+    renderCockpitRoster();
+    renderCockpitHeader();
+  } catch (err) {
+    cockpitNotice(`读取会话舱状态失败：${err.message}`, "err");
+  }
+}
+
+function renderCockpitRoster() {
+  const box = byId("cockpit-model-groups");
+  if (!box) return;
+  const order = ["antigravity", "chatgpt", "deepseek_harness"];
+  const sections = [];
+  for (const app of order) {
+    const groupModels = cockpitModels.filter(m => m.client_app === app);
+    if (!groupModels.length) continue;
+    const wrap = el("div");
+    wrap.append(el("div", CLIENT_GROUP_TITLES[app] || app, "cockpit-group-label"));
+    for (const m of groupModels) {
+      const [stText, stCls, dotCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, "", "dot-idle"];
+      const btn = el("button", undefined, "cockpit-model-item" + (m.model_id === cockpitActiveModelId ? " active" : ""));
+      btn.type = "button";
+      const top = el("div", "", "cockpit-model-top");
+      const nameWrap = el("span", "", "cockpit-model-name");
+      nameWrap.append(el("span", "", `dot ${dotCls}`), el("span", m.display_name));
+      top.append(nameWrap, el("span", stText, `pill ${stCls}`));
+      const preview = el("div", m.activity || m.channel_label, "cockpit-model-preview");
+      btn.append(top, preview);
+      btn.addEventListener("click", () => {
+        cockpitActiveModelId = m.model_id;
+        cockpitActiveConvId = m.active_conversation_id || "";
+        cockpitLastEventSource = "";
+        cockpitLastUpdated = "";
+        if (byId("cockpit-select-form")) byId("cockpit-select-form").hidden = true;
+        renderCockpitRoster();
+        renderCockpitHeader();
+        void loadCockpitMessages();
+      });
+      wrap.append(btn);
+    }
+    sections.push(wrap);
+  }
+  box.replaceChildren(...sections);
+}
+
+let cockpitLastEventSource = "";
+let cockpitLastUpdated = "";
+
+function renderCockpitHeader() {
+  const m = getActiveCockpitModel();
+  if (!m) return;
+  const [stText, stCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, ""];
+  if (byId("cockpit-active-name")) byId("cockpit-active-name").textContent = m.display_name;
+  if (byId("cockpit-active-channel")) byId("cockpit-active-channel").textContent = m.channel_label;
+  const stEl = byId("cockpit-active-status");
+  if (stEl) {
+    stEl.textContent = stText;
+    stEl.className = `pill ${stCls}`;
+  }
+
+  const metaParts = [];
+  if (m.observed_model) metaParts.push(`实测模型：${m.observed_model}`);
+  if (m.input_tokens || m.output_tokens) metaParts.push(`Token：入 ${m.input_tokens} / 出 ${m.output_tokens}`);
+  metaParts.push(`事件来源：${cockpitLastEventSource || m.channel_label}`);
+  const effectiveUpdated = cockpitLastUpdated || m.updated_at;
+  metaParts.push(`最后更新：${effectiveUpdated ? new Date(effectiveUpdated).toLocaleTimeString() : "等待客户端写盘"}`);
+  metaParts.push(`额度池：${HUMAN_POOL_STATUS[m.pool_availability]?.[0] || m.pool_availability}`);
+  if (byId("cockpit-active-meta")) byId("cockpit-active-meta").textContent = metaParts.join(" · ");
+
+  const convSel = byId("cockpit-conv-select");
+  const bindBtn = byId("cockpit-bind-session-toggle");
+  const newBtn = byId("cockpit-new-session-btn");
+  const isAgy = m.client_app === "antigravity";
+  const supportsLocalSelect = isAgy || m.client_app === "chatgpt";
+  const isPaused = Boolean(m.read_only || m.profile_status === "PAUSED");
+  if (convSel) {
+    const modelSessions = cockpitSelectedSessions.filter(s => s.model_id === m.model_id);
+    convSel.hidden = !supportsLocalSelect || !modelSessions.length;
+    if (supportsLocalSelect && modelSessions.length) {
+      const opts = modelSessions.map(c => {
+        const label = `${c.title || c.conversation_id.slice(0, 8)} (${c.observed_model || c.conversation_id.slice(0, 6)})`;
+        const opt = el("option", label);
+        opt.value = c.conversation_id;
+        if (c.conversation_id === cockpitActiveConvId) opt.selected = true;
+        return opt;
+      });
+      convSel.replaceChildren(...opts);
+    }
+  }
+  if (bindBtn) bindBtn.hidden = !supportsLocalSelect;
+  if (newBtn) {
+    newBtn.hidden = !isAgy;
+    newBtn.disabled = isPaused;
+  }
+
+  const guard = byId("cockpit-guard-banner");
+  const guardText = byId("cockpit-guard-text");
+  if (guard && guardText) {
+    if (isPaused) {
+      guard.hidden = false;
+      guardText.textContent = `${m.display_name} 本周处于 PAUSED 状态：服务端禁止新建、发送或唤醒；选定的历史会话仅可只读查看。`;
+    } else if (m.live_status === "WAITING_APPROVAL") {
+      guard.hidden = false;
+      const leaseCnt = Number(m.active_lease_count || 0);
+      guardText.textContent = leaseCnt > 0
+        ? `${m.display_name} 等待客户端授权（后端已证实仍有 ${leaseCnt} 条有效在途租约未过期）。`
+        : `${m.display_name} 等待客户端授权。`;
+    } else if (m.live_status === "OFFLINE" && !isAgy) {
+      guard.hidden = false;
+      guardText.textContent = m.bound_session_id
+        ? `已绑定会话 ${m.bound_session_id}，等待对应 MCP 客户端心跳上线（发出的消息将按租约排队待确认）。`
+        : `尚未签发 ${CLIENT_GROUP_TITLES[m.client_app] || m.client_app} 的客户端+会话绑定凭据，请先点「接入 MCP」查看配置。`;
+    } else {
+      guard.hidden = true;
+    }
+  }
+
+  const input = byId("cockpit-input");
+  const sendBtn = byId("cockpit-send-btn");
+  if (input) {
+    input.disabled = isPaused;
+    input.placeholder = isPaused
+      ? `${m.display_name} 本周暂停中（仅支持历史选定会话只读）`
+      : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
+  }
+  if (sendBtn) sendBtn.disabled = isPaused;
+}
+
+async function loadCockpitMessages() {
+  if (!authed || !cockpitActiveModelId) return;
+  try {
+    const qs = new URLSearchParams({ model_id: cockpitActiveModelId });
+    if (cockpitActiveConvId) qs.set("conversation_id", cockpitActiveConvId);
+    const data = await api(`/api/v1/cockpit/messages?${qs.toString()}`);
+    if (data.conversation_id && !cockpitActiveConvId) {
+      cockpitActiveConvId = data.conversation_id;
+    }
+    const progToggle = byId("cockpit-progress-toggle");
+    if (progToggle) {
+      progToggle.checked = Boolean(data.show_progress_summary);
+      progToggle.disabled = !cockpitActiveConvId;
+    }
+    cockpitLastEventSource = data.event_source || "";
+    cockpitLastUpdated = data.last_updated || "";
+    renderCockpitHeader();
+    renderCockpitFeed(data.messages || []);
+  } catch (err) {
+    cockpitNotice(`加载会话消息失败：${err.message}`, "err");
+  }
+}
+
+function renderCockpitFeed(messages) {
+  const feed = byId("cockpit-feed");
+  if (!feed) return;
+  if (!messages.length) {
+    const empty = el("div", "", "empty-state");
+    const m = getActiveCockpitModel();
+    empty.append(
+      el("strong", `${m ? m.display_name : "该模型"} 暂无展示中的会话记录`),
+      el("span", "在下方直接输入一句话开始对话；若使用 ChatGPT / DeepSeek Harness，可点右上角「接入 MCP」完成一键绑定。"),
+    );
+    feed.replaceChildren(empty);
+    return;
+  }
+  const nodes = messages.map(msg => {
+    const wrap = el("div", "", `chat-msg role-${msg.role || "assistant"}`);
+    const meta = el("div", "", "chat-meta");
+    const when = msg.created_at ? new Date(msg.created_at).toLocaleTimeString() : "";
+    meta.append(
+      el("strong", msg.sender || (msg.role === "user" ? "你" : cockpitActiveModelId)),
+      el("span", DELIVERY_LABELS[msg.delivery_status] || msg.delivery_status || ""),
+    );
+    if (when) meta.append(el("span", when));
+    wrap.append(meta);
+
+    if (msg.progress_summary) {
+      const ps = el("div", "", "chat-progress-summary");
+      ps.append(el("strong", msg.summary_source || "进展摘要"), el("span", msg.progress_summary));
+      wrap.append(ps);
+    }
+
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) {
+      const tools = el("div", "", "chat-tools");
+      for (const tc of msg.tool_calls) {
+        const label = tc.summary ? `⚙ ${tc.name} · ${tc.summary}` : `⚙ ${tc.name}`;
+        tools.append(el("span", label, "tool-chip"));
+      }
+      wrap.append(tools);
+    }
+
+    if (msg.content) {
+      wrap.append(el("div", msg.content, "chat-bubble"));
+    }
+    return wrap;
+  });
+  feed.replaceChildren(...nodes);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function startCockpitStream() {
+  if (cockpitEventSource || typeof EventSource === "undefined") return;
+  try {
+    cockpitEventSource = new EventSource("/api/v1/cockpit/stream");
+    cockpitEventSource.addEventListener("update", () => {
+      if (!authed) return;
+      void loadCockpitOverview();
+      if (v1ActiveView === "cockpit") void loadCockpitMessages();
+    });
+    cockpitEventSource.onerror = () => {
+      if (cockpitEventSource) {
+        cockpitEventSource.close();
+        cockpitEventSource = null;
+      }
+      setTimeout(() => { if (authed) startCockpitStream(); }, 6000);
+    };
+  } catch {}
+}
+
+byId("cockpit-conv-select")?.addEventListener("change", e => {
+  cockpitActiveConvId = e.target.value;
+  void loadCockpitMessages();
+});
+
+byId("cockpit-progress-toggle")?.addEventListener("change", async e => {
+  const m = getActiveCockpitModel();
+  if (!m || !cockpitActiveConvId) return;
+  try {
+    await api(`/api/v1/cockpit/sessions/${encodeURIComponent(cockpitActiveConvId)}/progress-summary`, {
+      method: "POST",
+      body: { model_id: m.model_id, enabled: Boolean(e.target.checked) },
+    });
+    cockpitNotice(e.target.checked ? "已为当前会话开启可见进展摘要（不采集原始 thinking）。" : "已关闭当前会话进展摘要。");
+    await loadCockpitMessages();
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    cockpitNotice(`切换进展摘要失败：${err.message}`, "err");
+  }
+});
+
+byId("cockpit-bind-session-toggle")?.addEventListener("click", () => {
+  const f = byId("cockpit-select-form");
+  if (f) {
+    f.hidden = !f.hidden;
+    if (!f.hidden) byId("cockpit-select-id")?.focus();
+  }
+});
+
+byId("cockpit-select-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = getActiveCockpitModel();
+  const cid = (byId("cockpit-select-id")?.value || "").trim();
+  if (!m || !cid) return;
+  try {
+    const res = await api("/api/v1/cockpit/sessions/select", {
+      method: "POST",
+      body: { model_id: m.model_id, conversation_id: cid },
+    });
+    byId("cockpit-select-id").value = "";
+    byId("cockpit-select-form").hidden = true;
+    cockpitActiveConvId = res.conversation_id;
+    cockpitNotice(`已绑定并镜像选定会话（${res.conversation_id.slice(0, 8)}）`);
+    await loadCockpitOverview();
+    await loadCockpitMessages();
+  } catch (err) {
+    cockpitNotice(`绑定会话失败：${err.message}`, "err");
+  }
+});
+
+byId("cockpit-new-session-btn")?.addEventListener("click", async () => {
+  const m = getActiveCockpitModel();
+  if (!m) return;
+  const input = byId("cockpit-input");
+  const promptText = (input?.value || "").trim() || `你好 ${m.display_name}，已通过 MeowAI 工作台开启新会话，请回复就绪。`;
+  try {
+    cockpitNotice("正在通过 Antigravity 创建新会话…");
+    const res = await api("/api/v1/cockpit/sessions/new", {
+      method: "POST",
+      body: {
+        model_id: m.model_id,
+        prompt: promptText,
+      },
+    });
+    if (input) input.value = "";
+    cockpitActiveConvId = res.conversation_id;
+    cockpitNotice(`已新建 Antigravity 会话（${res.conversation_id.slice(0, 8)}）`);
+    await loadCockpitOverview();
+    await loadCockpitMessages();
+  } catch (err) {
+    cockpitNotice(`新建会话失败：${err.message}`, "err");
+  }
+});
+
+byId("cockpit-input")?.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    byId("cockpit-send-form")?.requestSubmit();
+  }
+});
+
+byId("cockpit-send-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  const m = getActiveCockpitModel();
+  const input = byId("cockpit-input");
+  if (!m || !input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  const btn = byId("cockpit-send-btn");
+  if (btn) btn.disabled = true;
+  cockpitNotice("正在发送…");
+  try {
+    const res = await api("/api/v1/cockpit/send", {
+      method: "POST",
+      body: {
+        model_id: m.model_id,
+        content: text,
+        conversation_id: cockpitActiveConvId,
+      },
+    });
+    input.value = "";
+    if (res.conversation_id) cockpitActiveConvId = res.conversation_id;
+    cockpitNotice(
+      res.delivery_status === "QUEUED"
+        ? "已进入 MCP 租约队列，客户端领取并确认后标为送达。"
+        : "已发送至选定的 Antigravity 会话。"
+    );
+    await loadCockpitOverview();
+    await loadCockpitMessages();
+  } catch (err) {
+    cockpitNotice(`发送未完成：${err.message}`, "err");
+  } finally {
+    if (btn && !m.read_only) btn.disabled = false;
+  }
+});
+
+byId("cockpit-promote-btn")?.addEventListener("click", () => {
+  const m = getActiveCockpitModel();
+  switchWorkspaceView("v1");
+  const obj = byId("v1-objective");
+  if (obj && !obj.value.trim()) {
+    obj.value = `跟进 ${m ? m.display_name : "AI"} 会话中的实现方案，并在隔离 Worktree 中通过自动测试`;
+    obj.focus();
+  }
+});
+
+// MCP Setup Modal
+function toggleMcpModal(open) {
+  if (byId("mcp-modal")) byId("mcp-modal").hidden = !open;
+  if (byId("mcp-backdrop")) byId("mcp-backdrop").hidden = !open;
+}
+
+function renderMcpModalTab(tab) {
+  cockpitMcpTab = tab;
+  document.querySelectorAll("[data-mcp-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.mcpTab === tab)));
+  if (!cockpitMcpConfigs || !cockpitMcpConfigs[tab]) return;
+  const cfg = cockpitMcpConfigs[tab];
+  if (byId("mcp-tab-note")) byId("mcp-tab-note").textContent = `${cfg.title}：${cfg.note}`;
+  const payloadOut = cfg.recommended_permissions
+    ? { mcpServers: cfg.mcpServers, recommended_permissions: cfg.recommended_permissions }
+    : { mcpServers: cfg.mcpServers };
+  if (byId("mcp-config-code")) byId("mcp-config-code").textContent = JSON.stringify(payloadOut, null, 2);
+  if (byId("mcp-copy-status")) byId("mcp-copy-status").textContent = "";
+}
+
+async function openMcpModal(defaultTab) {
+  toggleMcpModal(true);
+  if (!cockpitMcpConfigs) {
+    try {
+      cockpitMcpConfigs = await api("/api/v1/cockpit/mcp-config");
+    } catch (err) {
+      if (byId("mcp-tab-note")) byId("mcp-tab-note").textContent = `加载配置失败：${err.message}`;
+      return;
+    }
+  }
+  const active = getActiveCockpitModel();
+  renderMcpModalTab(defaultTab || active?.client_app || "antigravity");
+}
+
+byId("open-mcp-setup-btn")?.addEventListener("click", () => void openMcpModal());
+byId("cockpit-mcp-btn")?.addEventListener("click", () => void openMcpModal());
+byId("close-mcp-modal-btn")?.addEventListener("click", () => toggleMcpModal(false));
+byId("mcp-backdrop")?.addEventListener("click", () => toggleMcpModal(false));
+document.querySelectorAll("[data-mcp-tab]").forEach(b => {
+  b.addEventListener("click", () => renderMcpModalTab(b.dataset.mcpTab));
+});
+byId("mcp-copy-btn")?.addEventListener("click", async () => {
+  const code = byId("mcp-config-code")?.textContent || "";
+  const status = byId("mcp-copy-status");
+  try {
+    await navigator.clipboard.writeText(code);
+    if (status) { status.textContent = "已复制到剪贴板！请替换 MEOW_COCKPIT_TOKEN 为本机令牌。"; status.className = "live-notice"; }
+  } catch {
+    if (status) { status.textContent = "浏览器限制自动复制，请手动全选上方 JSON 复制。"; status.className = "live-notice notice-warn"; }
+  }
+});
