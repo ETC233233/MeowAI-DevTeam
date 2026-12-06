@@ -40,10 +40,12 @@
 | `provider_status` | 统一显示 `NOT_CONNECTED`（直到真实采集器与 provider 接入并验收） |
 | `deny_reason` | 原样展示服务端返回的 `code` 与 `reason`，禁止前端二次猜测或美化为“可用” |
 
-### 2.2 空态与只读保护规则
+### 2.2 四态规范（只读态 / 空态 / 过期态 / 不可信态）与禁用控件
 
-* **空观测文件 / 无密钥态**：所有池卡片统一渲染 `status = unknown / unverified`，数值列显示 `—`（**禁止渲染 `0` 或 `100%` 误导用户**），底部提示“请由受控采集器写入经 `MEOWTEAM_COLLECTOR_SECRET` 签名的 `quota_observations.json`”。
-* **空告警态**：告警流显示“暂无拦截记录或充值提醒”。
+* **只读态（Read-Only）**：全页仅提供“刷新（GET）”操作，无任何写表单或状态切换按钮；Agent 令牌访问返回 `403`。
+* **空态（Empty / `unknown`）**：无观测文件、池未配置或缺少任一必需窗口（如缺 `weekly_pct`）时，卡片状态标灰 `UNKNOWN`，数值列统一显示 `—`（**禁止渲染 `0` 或 `100%` 误导用户**），缺失窗口标红 `MISSING (fail-closed)`；告警流为空时显示“暂无拦截记录或充值提醒”。
+* **过期态（Stale / `historical`）**：`checked_at` 超过 `ttl_seconds` 或当前时间已过 `expires_at` 时，卡片边框与徽章标橙 `STALE (QUOTA_STALE)`，显示已过期时长（如 `expired 18m ago`）并提示“已自动 fail-closed 拦截，等待受控采集器刷新”。
+* **不可信态（Untrusted / `unverified` / `invalid_ttl`）**：`MEOWTEAM_COLLECTOR_SECRET` 未配置/无效、观测无有效 HMAC 签名、`source` 不在 `TRUSTED_COLLECTOR_SOURCES` 白名单、或 `ttl_seconds`/`expires_at` 非法时，卡片标红 `UNVERIFIED` 或 `INVALID_TTL`，顶部横幅同步告警，提示“不可信观测已被 fail-closed 拒绝”。
 * **严格禁止出现的 UI 控件**：
   * 禁止“充值 / Top-up”按钮；
   * 禁止“修改日上限 / 编辑预算 / 忽略门禁”表单；
