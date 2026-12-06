@@ -175,22 +175,34 @@ def _decompress_complete_zstd_frames(buf: bytes) -> tuple[list[tuple[bytes, int]
                 pos += consumed
                 frames.append((b"".join(parts), pos))
                 continue
-            # Fallback for `zstandard` third-party library
+            # Fallback for `zstandard` third-party library on Python 3.11-3.13
             if hasattr(decomp, "decompressobj"):
                 obj = decomp.decompressobj()
+                win = 32768
+                cur = pos
+                parts = []
+                eof = False
+                consumed = 0
                 try:
-                    out = obj.decompress(bytes(mv[pos:]))
-                    if not getattr(obj, "eof", False):
-                        break
-                    unused = getattr(obj, "unused_data", b"")
-                    consumed = (n - pos) - len(unused)
-                    if consumed <= 0:
-                        break
-                    pos += consumed
-                    frames.append((out, pos))
-                    continue
+                    while cur < n:
+                        end = min(n, cur + win)
+                        out = obj.decompress(bytes(mv[cur:end]))
+                        if out:
+                            parts.append(out)
+                        if getattr(obj, "eof", False):
+                            unused = getattr(obj, "unused_data", b"")
+                            consumed = (end - pos) - len(unused)
+                            eof = True
+                            break
+                        cur = end
+                        win = min(win * 2, 1024 * 1024)
                 except zstd_err:
                     break
+                if not eof or consumed <= 0:
+                    break
+                pos += consumed
+                frames.append((b"".join(parts), pos))
+                continue
         break
     return frames, pos
 

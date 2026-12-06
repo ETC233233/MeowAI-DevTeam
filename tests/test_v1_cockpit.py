@@ -25,6 +25,7 @@ from meowteam.v1.cockpit import (
     CodexTranscriptReader,
     DeepSeekZstdTranscriptReader,
     _SQLiteReaderCursorStore,
+    zstd_decompression_available,
 )
 
 
@@ -759,6 +760,7 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertNotIn("ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK", m_on.text)
         self.assertNotIn("encrypted_content", m_on.text)
 
+    @unittest.skipUnless(zstd_decompression_available(), "requires Python 3.14+ compression.zstd or zstandard")
     def test_deepseek_zstd_partial_frame_append_and_zero_raw_reasoning(self) -> None:
         sess = self._login("p2-dsh-partial-0001")
 
@@ -903,6 +905,7 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertEqual(ds["output_tokens"], 220)
         self.assertEqual(ds["channel_label"], "DeepSeek 选定日志镜像")
 
+    @unittest.skipUnless(zstd_decompression_available(), "requires Python 3.14+ compression.zstd or zstandard")
     def test_deepseek_zstd_reconnect_resume_truncation_rotation_and_dedup(self) -> None:
         target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-resume" / "session.v4.jsonl.zstd"
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -991,6 +994,7 @@ class CockpitClosureTests(unittest.TestCase):
             ],
         )
 
+    @unittest.skipUnless(zstd_decompression_available(), "requires Python 3.14+ compression.zstd or zstandard")
     def test_deepseek_zstd_cross_frame_split_utf8_and_reasoning_never_persisted_to_sqlite(self) -> None:
         target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-utf8" / "session.v4.jsonl.zstd"
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1095,11 +1099,8 @@ class CockpitClosureTests(unittest.TestCase):
 
         target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-nozstd" / "session.v4.jsonl.zstd"
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_bytes(
-            _compress_zstd_frame(
-                {"type": "user/message", "seq": 1, "time": 1796584000000, "data": {"id": "u-nz", "content": [{"type": "text", "text": "不会在缺少解压器时静默失败"}]}}
-            )
-        )
+        # Write raw zstd magic bytes directly so this test runs even without any zstd library installed
+        target_path.write_bytes(b"\x28\xb5\x2f\xfd\x00\x00\x00\x00")
 
         # Simulate Python 3.11-3.13 without stdlib compression.zstd or optional zstandard
         orig_reader = self.hub_app.state.cockpit.deepseek_reader
