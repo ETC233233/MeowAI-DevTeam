@@ -1429,6 +1429,8 @@ function renderCockpitRoster() {
         cockpitActiveConvId = m.active_conversation_id || "";
         cockpitLastEventSource = "";
         cockpitLastUpdated = "";
+        cockpitDecompressionMissing = false;
+        cockpitDecompressionNotice = "";
         if (byId("cockpit-select-form")) byId("cockpit-select-form").hidden = true;
         renderCockpitRoster();
         renderCockpitHeader();
@@ -1443,6 +1445,8 @@ function renderCockpitRoster() {
 
 let cockpitLastEventSource = "";
 let cockpitLastUpdated = "";
+let cockpitDecompressionMissing = false;
+let cockpitDecompressionNotice = "";
 
 function renderCockpitHeader() {
   const m = getActiveCockpitModel();
@@ -1497,6 +1501,9 @@ function renderCockpitHeader() {
     if (isPaused) {
       guard.hidden = false;
       guardText.textContent = `${m.display_name} 本周处于 PAUSED 状态：服务端禁止新建、发送或唤醒；选定的历史会话仅可只读查看。`;
+    } else if (cockpitDecompressionMissing) {
+      guard.hidden = false;
+      guardText.textContent = cockpitDecompressionNotice || "缺少解压支持：当前 Python 环境缺少 zstd 解压器，请升级至 Python 3.14+ 或安装 zstandard。";
     } else if (m.live_status === "WAITING_APPROVAL") {
       guard.hidden = false;
       const leaseCnt = Number(m.active_lease_count || 0);
@@ -1540,6 +1547,8 @@ async function loadCockpitMessages() {
     }
     cockpitLastEventSource = data.event_source || "";
     cockpitLastUpdated = data.last_updated || "";
+    cockpitDecompressionMissing = Boolean(data.decompression_missing);
+    cockpitDecompressionNotice = data.decompression_notice || "";
     renderCockpitHeader();
     renderCockpitFeed(data.messages || []);
   } catch (err) {
@@ -1553,10 +1562,17 @@ function renderCockpitFeed(messages) {
   if (!messages.length) {
     const empty = el("div", "", "empty-state");
     const m = getActiveCockpitModel();
-    empty.append(
-      el("strong", `${m ? m.display_name : "该模型"} 暂无展示中的会话记录`),
-      el("span", "在下方直接输入一句话开始对话；若使用 ChatGPT / DeepSeek Harness，可点右上角「接入 MCP」完成一键绑定。"),
-    );
+    if (cockpitDecompressionMissing) {
+      empty.append(
+        el("strong", `${m ? m.display_name : "该模型"} 缺少解压支持`),
+        el("span", cockpitDecompressionNotice || "当前 Python 环境未提供 zstd 解压器，请使用 Python 3.14+ 或安装可选依赖 zstandard。"),
+      );
+    } else {
+      empty.append(
+        el("strong", `${m ? m.display_name : "该模型"} 暂无展示中的会话记录`),
+        el("span", "在下方直接输入一句话开始对话；若使用 ChatGPT / DeepSeek Harness，可点右上角「接入 MCP」完成一键绑定。"),
+      );
+    }
     feed.replaceChildren(empty);
     return;
   }

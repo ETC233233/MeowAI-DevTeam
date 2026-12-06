@@ -28,8 +28,7 @@ from meowteam.v1.cockpit import (
 )
 
 
-def _compress_zstd_frame(*events: dict) -> bytes:
-    payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+def _compress_zstd_bytes(payload: bytes) -> bytes:
     try:
         import compression.zstd as _czstd
 
@@ -38,6 +37,11 @@ def _compress_zstd_frame(*events: dict) -> bytes:
         import zstandard as _zstandard
 
         return _zstandard.ZstdCompressor().compress(payload)
+
+
+def _compress_zstd_frame(*events: dict) -> bytes:
+    payload = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events).encode("utf-8")
+    return _compress_zstd_bytes(payload)
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = "p2-cockpit-owner-secret-" + "a" * 24
@@ -986,6 +990,150 @@ class CockpitClosureTests(unittest.TestCase):
                 "轮换识别成功，旧内容已清空，仅展示新日志事件。",
             ],
         )
+
+    def test_deepseek_zstd_cross_frame_split_utf8_and_reasoning_never_persisted_to_sqlite(self) -> None:
+        target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-utf8" / "session.v4.jsonl.zstd"
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        store = _SQLiteReaderCursorStore(self.hub_app.state.v1_engine)
+
+        # Frame 0: cleanly terminated complete event -> establishes a safe checkpoint offset
+        frame0 = _compress_zstd_frame(
+            {"type": "model/selection", "seq": 1, "time": 1796583000000, "data": {"model": "deepseek-flash"}},
+            {"type": "user/message", "seq": 2, "time": 1796583000100, "data": {"id": "u-safe-0", "content": [{"type": "text", "text": "安全检查点之前的完整事件"}]}},
+        )
+
+        # Build ONE JSONL event containing BOTH raw reasoning AND multi-byte UTF-8 Chinese text
+        # Split it into TWO COMPLETE zstd frames right inside a 3-byte Chinese UTF-8 character ("中")!
+        split_event = {
+            "type": "assistant/message",
+            "seq": 3,
+            "time": 1796583001000,
+            "data": {
+                "message": {
+                    "id": "a-split-utf8",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "CROSS_FRAME_RAW_REASONING_NEVER_ON_DISK_秘密推理"},
+                        {"type": "text", "text": "跨帧中文测试：你好世界，完整无乱码。"},
+                    ],
+                }
+            },
+        }
+        # Also include a complete event inside Frame 1 BEFORE the half-line to verify restart dedup!
+        ev_mid = {
+            "type": "user/message",
+            "seq": 25,
+            "time": 1796583000500,
+            "data": {"id": "u-mid-1", "content": [{"type": "text", "text": "同帧前导完整事件"}]},
+        }
+        ev_mid_bytes = (json.dumps(ev_mid, ensure_ascii=False) + "\n").encode("utf-8")
+        split_line_bytes = (json.dumps(split_event, ensure_ascii=False) + "\n").encode("utf-8")
+
+        # Locate UTF-8 bytes of "中" (\xe4\xb8\xad) and cut right after byte 1 (\xe4) so UTF-8 char spans 2 frames!
+        zh_marker = "中文测试".encode("utf-8")
+        cut_idx = split_line_bytes.index(zh_marker) + 1
+        self.assertGreater(cut_idx, split_line_bytes.index(b"CROSS_FRAME_RAW_REASONING_NEVER_ON_DISK"))
+
+        frame1 = _compress_zstd_bytes(ev_mid_bytes + split_line_bytes[:cut_idx])
+        frame2 = _compress_zstd_bytes(split_line_bytes[cut_idx:])
+
+        # Step 1: Write Frame 0 + Frame 1 (complete zstd frame, but ends mid-JSONL-line & mid-UTF-8-char!)
+        target_path.write_bytes(frame0 + frame1)
+        r1 = DeepSeekZstdTranscriptReader(self.deepseek_dir, cursor_store=store)
+        s1 = r1.sync_session("dsh-utf8")
+        self.assertIsNotNone(s1)
+        # In-memory read offset advanced past frame1, but safe persisted checkpoint stayed at len(frame0)!
+        self.assertEqual(s1["byte_offset"], len(frame0) + len(frame1))
+        self.assertEqual(s1["safe_byte_offset"], len(frame0))
+        self.assertEqual([m["content"] for m in r1.read_visible_messages("dsh-utf8")], ["安全检查点之前的完整事件", "同帧前导完整事件"])
+
+        # Inspect SQLite directly: byte_offset MUST be safe checkpoint (len(frame0)), ZERO pending_line & ZERO reasoning!
+        row = self.hub_app.state.v1_engine._conn.execute(
+            "SELECT byte_offset, state_json FROM cockpit_reader_cursors WHERE session_key='deepseek_harness:dsh-utf8'"
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["byte_offset"], len(frame0))
+        state_raw = str(row["state_json"])
+        self.assertNotIn("pending_line", state_raw)
+        self.assertNotIn("CROSS_FRAME_RAW_REASONING_NEVER_ON_DISK", state_raw)
+        self.assertNotIn("秘密推理", state_raw)
+
+        # Step 2: Simulate process restart after Frame 2 arrives -> resumes from safe checkpoint, deduplicates, zero mojibake!
+        with target_path.open("ab") as fh:
+            fh.write(frame2)
+
+        r2 = DeepSeekZstdTranscriptReader(self.deepseek_dir, cursor_store=store)
+        s2 = r2.sync_session("dsh-utf8")
+        self.assertIsNotNone(s2)
+        self.assertEqual(s2["resets_count"], 0)
+        self.assertEqual(s2["safe_byte_offset"], len(frame0) + len(frame1) + len(frame2))
+        self.assertGreaterEqual(s2["duplicates_skipped"], 1)  # u-mid-1 re-read from safe checkpoint & deduplicated!
+
+        msgs = r2.read_visible_messages("dsh-utf8")
+        self.assertEqual(
+            [m["content"] for m in msgs],
+            [
+                "安全检查点之前的完整事件",
+                "同帧前导完整事件",
+                "跨帧中文测试：你好世界，完整无乱码。",
+            ],
+        )
+        dumped_msgs = json.dumps(msgs, ensure_ascii=False)
+        self.assertNotIn("\ufffd", dumped_msgs)
+        self.assertNotIn("CROSS_FRAME_RAW_REASONING_NEVER_ON_DISK", dumped_msgs)
+        self.assertNotIn("秘密推理", dumped_msgs)
+
+        row_after = self.hub_app.state.v1_engine._conn.execute(
+            "SELECT byte_offset, state_json FROM cockpit_reader_cursors WHERE session_key='deepseek_harness:dsh-utf8'"
+        ).fetchone()
+        self.assertEqual(row_after["byte_offset"], len(frame0) + len(frame1) + len(frame2))
+        self.assertNotIn("CROSS_FRAME_RAW_REASONING_NEVER_ON_DISK", str(row_after["state_json"]))
+        self.assertNotIn("秘密推理", str(row_after["state_json"]))
+
+    def test_deepseek_zstd_missing_decompression_reports_explicit_ui_status(self) -> None:
+        sess = self._login("p2-dsh-nozstd-0001")
+
+        target_path = self.deepseek_dir / "ws-alpha" / "session-dsh-nozstd" / "session.v4.jsonl.zstd"
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(
+            _compress_zstd_frame(
+                {"type": "user/message", "seq": 1, "time": 1796584000000, "data": {"id": "u-nz", "content": [{"type": "text", "text": "不会在缺少解压器时静默失败"}]}}
+            )
+        )
+
+        # Simulate Python 3.11-3.13 without stdlib compression.zstd or optional zstandard
+        orig_reader = self.hub_app.state.cockpit.deepseek_reader
+        self.hub_app.state.cockpit.deepseek_reader = DeepSeekZstdTranscriptReader(
+            self.deepseek_dir, zstd_available=False
+        )
+        self.addCleanup(setattr, self.hub_app.state.cockpit, "deepseek_reader", orig_reader)
+
+        sel = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "deepseek-v4.1-flash-1017", "conversation_id": "dsh-nozstd"},
+            headers=sess,
+        )
+        self.assertEqual(sel.status_code, 201, sel.text)
+
+        ov = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
+        ds = next(m for m in ov["models"] if m["model_id"] == "deepseek-v4.1-flash-1017")
+        self.assertIn("缺少解压支持", ds["channel_label"])
+        self.assertIn("缺少解压支持", ds["activity"])
+
+        m_res = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=deepseek-v4.1-flash-1017&conversation_id=dsh-nozstd",
+            headers=sess,
+        )
+        self.assertEqual(m_res.status_code, 200)
+        body = m_res.json()
+        self.assertTrue(body["decompression_missing"])
+        self.assertIn("缺少解压支持", body["decompression_notice"])
+        self.assertIn("zstandard", body["decompression_notice"])
+        self.assertIn("缺少解压支持", body["event_source"])
+
+        js_text = self.hub.get("/workbench.js").text
+        self.assertIn("decompression_missing", js_text)
+        self.assertIn("缺少解压支持", js_text)
 
 
 if __name__ == "__main__":
