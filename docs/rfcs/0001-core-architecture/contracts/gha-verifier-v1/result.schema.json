@@ -302,6 +302,7 @@
         },
         "failed_command_ids": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "type": "string",
             "minLength": 1
@@ -348,5 +349,31 @@
       "type": "integer",
       "minimum": 0
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "summary": { "properties": { "result": { "const": "failed" } } } }
+      },
+      "then": {
+        "properties": { "summary": { "properties": { "failed_command_ids": { "minItems": 1 } } } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "summary": { "properties": { "result": { "const": "passed" } } } }
+      },
+      "then": {
+        "properties": { "summary": { "properties": { "failed_command_ids": { "maxItems": 0 } } } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "summary": { "properties": { "result": { "const": "inconclusive" } } } }
+      },
+      "then": {
+        "properties": { "summary": { "properties": { "notes": { "minItems": 1 } } } }
+      }
+    }
+  ]
 }

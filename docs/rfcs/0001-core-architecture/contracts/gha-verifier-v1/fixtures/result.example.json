@@ -2,10 +2,10 @@
   "schema_version": "gha-verifier/v1",
   "correlation_id": "5f2a9c3e-1b7d-4a0e-9c11-7d3b2e8a4c60",
   "request_id": "vrq_01JQ8Z3K4M5N6P7Q8R9S0T",
-  "request_digest": "845e387bebd5f085602ef5074fac9fab26bfdf36aeda06c70224540cd1af2b70",
+  "request_digest": "0819ee6ae7c7953b88857414c65a793ba43da723b99c5e9d7f231ae8635f7c51",
   "repository": {
-    "full_name": "ETC233233/MeowAI-DevTeam",
-    "id": 812345678
+    "full_name": "example-org/example-repo",
+    "id": 424242
   },
   "run": {
     "id": "12345678901",
@@ -80,14 +80,19 @@
   "gate_eligible_candidate": true,
   "artifacts": [
     {
-      "name": "result.json",
-      "sha256": "3f1c2b4d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d60",
-      "size": 2048
+      "name": "logs/py.compile.log",
+      "sha256": "2c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2f4a6c8e0b2d4f6a8c0e2f4a6c8e0b2d4f",
+      "size": 812
     },
     {
-      "name": "envelope.json",
-      "sha256": "4a2d3c5e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081920",
-      "size": 512
+      "name": "logs/py.unittest.log",
+      "sha256": "9e1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8",
+      "size": 4096
+    },
+    {
+      "name": "SHA256SUMS",
+      "sha256": "5b3c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c",
+      "size": 256
     }
   ],
   "produced_at": 1764979232500

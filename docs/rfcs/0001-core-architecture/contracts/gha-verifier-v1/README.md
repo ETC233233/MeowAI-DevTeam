@@ -19,6 +19,8 @@
 
 workflow 文件固定为 `.github/workflows/meow-verify.yml`，只存在于受信任 ref；dispatch 的 `ref` 必须是受信任 ref（其 SHA 记为 trusted_sha）。
 
+`trusted_sha` 语义唯一：request.trusted_sha、result.workflow.sha、run.head_sha 三者必须相等；它只用于 C4/C5，**不是候选 SHA**。候选 SHA 只来自 `candidate_sha` / request.candidate_sha，base SHA 只来自 request.base_sha。
+
 | input | 约束 | 用途 |
 | --- | --- | --- |
 | correlation_id | `^[0-9a-fA-F-]{8,64}$`，一次性 | run-name 匹配、请求绑定 |
@@ -49,7 +51,7 @@ signature_hex  = HMAC-SHA256(key, canon(result_obj)).hexdigest()
 - 阶段一（MVP）：`alg=hmac-sha256`，key 只在 Verifier 服务进程内存/受保护配置中，轮换保留旧 key 验证窗口；
 - 阶段二（Owner 批准 `cryptography` 后）：`alg=ed25519`，私钥仍只在 Verifier 服务，公钥随验收报告发布，`signature_hex` 为 128 hex；
 - GHA 侧可选用 GitHub 原生 OIDC/Sigstore 产物证明作为**外部佐证**，但它不是本契约的信任根，也不替代控制面签名；
-- 这样消除了「GitHub environment secret 是否需要人工审批」这一阻塞项（原 A5），工作流因此不需要 secrets、不需要 attest job。
+- 这样消除了「GitHub environment secret 是否需要人工审批」这一阻塞项（原 A5），工作流因此不需要任何 secrets，也不需要额外的签名 job。
 
 verify 的判据：`key_id` 在密钥表中存在且未吊销、`payload_sha256` 等于控制面重算值、签名用对应算法复验通过。任一项失败记 `EVIDENCE_SIGNATURE_INVALID` / `EVIDENCE_DIGEST_MISMATCH`。
 
@@ -83,16 +85,16 @@ python -m jsonschema -i repo/docs/rfcs/0001-core-architecture/contracts/gha-veri
   repo/docs/rfcs/0001-core-architecture/contracts/gha-verifier-v1/envelope.schema.json
 ```
 
-本地已确认（Python 3.15 + jsonschema，2026-12-06；对齐轮改动后复跑）：
+本地已确认（Python 3 + jsonschema 4.26.0，2026-12-06；PR #9 清理后复跑）：
 
 | 校验 | 结果 |
 | --- | --- |
 | request.example.json vs request.schema.json | 通过 |
 | result.example.json vs result.schema.json | 通过 |
 | envelope.example.json vs envelope.schema.json | 通过 |
-| request canonical sha256 | 845e387bebd5f085602ef5074fac9fab26bfdf36aeda06c70224540cd1af2b70 |
-| result canonical sha256 | 58993f7c7998fb7523a85c12bbb3d0ba08eee0e4e7a3903c67ed08dad6760d81 |
-| HMAC(示例密钥) | f5055fee3954a8563e5d3855b854ce5d8a70dcfdee2dad0f5165693edc50f4d9 |
+| request canonical sha256 | 0819ee6ae7c7953b88857414c65a793ba43da723b99c5e9d7f231ae8635f7c51 |
+| result canonical sha256 | fb1e8862eb45b668d16b1d980f60a3ab9edf71c01461b1889966f1b11db132fd |
+| HMAC(示例密钥) | 08cea8bdac8a4ccc5e155bbe21ce22f11abacc0c8799b094c2c5f4250e238115 |
 
 这只是契约自身的自洽性校验，**不构成对任何实现的验证**。
 
@@ -116,4 +118,4 @@ python -m jsonschema -i repo/docs/rfcs/0001-core-architecture/contracts/gha-veri
 - verification_generation 绑定 attempt 的执行权轮次，旧 generation 的 result 一律 stale，不得复用；
 - correlation_id 一次性，禁止复用；重试必须新 correlation_id；
 - command_ids 必须与 registry 中 command_set_id 展开结果完全一致，顺序敏感；
-- result.json 由可信执行器生成，候选代码只能写自己的日志，不能写 /home/runner/verifier-out。
+- result.json 由可信执行器生成，候选代码只能写自己的日志，不能写 /home/runner/verifier-out；artifacts[] 只列 logs/ 与 SHA256SUMS，不得列 result.json 自身或 envelope.json。

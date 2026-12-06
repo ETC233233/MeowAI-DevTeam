@@ -9,6 +9,7 @@
     "request_id",
     "correlation_id",
     "repository",
+    "trusted_sha",
     "task_id",
     "attempt_id",
     "candidate_id",
@@ -54,6 +55,11 @@
           "minimum": 1
         }
       }
+    },
+    "trusted_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "dispatch 所用受信任 ref 的 commit SHA；等于 result.workflow.sha 与 run.head_sha，不是候选 SHA"
     },
     "task_id": {
       "type": "string",

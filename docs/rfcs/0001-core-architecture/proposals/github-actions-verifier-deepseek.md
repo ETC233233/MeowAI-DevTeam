@@ -23,9 +23,9 @@
 
 | 威胁 | 现有机制 | 本设计补充 |
 | --- | --- | --- |
-| 候选代码窃取密钥 | 候选 job 不注入任何 secret | attest job 与 verify job 分离；attest 只对下载到的文件做哈希与签名，不执行候选代码 |
+| 候选代码窃取密钥 | 候选 job 不注入任何 secret | 工作流收敛为单个 verify job；签名由控制面 Verifier 服务在 GHA 之外完成，工作流与候选代码都不接触密钥 |
 | 候选修改工作流冒充验证 | 工作流来自受信任 ref | 控制面按 dispatch 的 trusted_sha 读取工作流文件内容并计算 sha256，与 registry 中登记值比对；run 记录里的 path/workflow_id 也要一致 |
-| 伪造 result.json | — | HMAC 签名 + 控制面一次性 correlation_id 绑定 + provider 事实交叉校验（第 6.2 节 C1–C12） |
+| 伪造 result.json | — | HMAC 签名 + 控制面一次性 correlation_id 绑定 + provider 事实交叉校验（第 6.2 节 C1–C13） |
 | 重放旧 run 或旧 artifact | — | correlation_id 一次性、绑定 candidate/generation/spec_hash，ci_runs 对 (provider, provider_run_id) 唯一；已消费请求再次出现记审计并拒绝 |
 | Executor 自行 dispatch 制造「已验证」 | — | 没有 open verification_request 的 run 一律不写 evidence，只记审计事件 |
 | 日志注入/超大日志 | 日志按摘要引用 | 限长、脱敏、只存摘要与截断片段，正文不作为证据 |
@@ -54,6 +54,7 @@ request_json 字段：
 | request_id | 是 | 控制面生成，vrq_ 前缀 |
 | correlation_id | 是 | 与 input 一致 |
 | repository | 是 | {full_name, id}，校验 run 所属仓库 |
+| trusted_sha | 是 | dispatch 所用受信任 ref 的 commit SHA；等于 result.workflow.sha 与 run.head_sha，**不是候选 SHA** |
 | task_id / attempt_id / candidate_id | 是 | 绑定 v0.2 对象 |
 | verification_generation | 是 | 绑定 attempt 的 generation，旧 generation 结果一律 stale |
 | candidate_sha / base_sha | 是 | 候选与基线 |
@@ -77,7 +78,7 @@ result.json 字段（与 RFC §8 envelope 对齐后的字段超集）：
 | 字段组 | 字段 |
 | --- | --- |
 | 标识 | schema_version, correlation_id, request_id, request_digest（request_json 的 sha256） |
-| 仓库/运行 | repository.full_name, repository.id, run.id, run.attempt, run.workflow_id, workflow.path, workflow.ref, workflow.sha |
+| 仓库/运行 | repository.full_name, repository.id, run.id, run.attempt, run.workflow_id, workflow.path, workflow.ref, workflow.sha（=request.trusted_sha=run.head_sha） |
 | 候选 | candidate.sha, candidate.tree_sha, candidate.base_sha |
 | 测试树 | test_tree.sha（实际执行的测试树）, test_tree.source（trusted_overlay 或 candidate） |
 | 冻结标准 | spec_hash, registry_hash, actual_test_tree_sha |
@@ -88,7 +89,7 @@ result.json 字段（与 RFC §8 envelope 对齐后的字段超集）：
 | 产物 | artifacts[]: name, sha256, size |
 | 时间 | produced_at |
 
-envelope.json 字段：schema_version（gha-verifier-envelope/v1）、payload_sha256、alg（hmac-sha256）、key_id、signature_hex、signed_at。签名对象是 result.json 的 canonical 字节（UTF-8、键排序、分隔符为冒号与逗号、无空白、ensure_ascii=false、整数不带小数点）。canonical 规则与测试向量由 P1 的 contract 测试固化，任何一方不得私自改变。
+envelope.json 字段：schema_version（gha-verifier-envelope/v1）、payload_sha256、alg（阶段一 hmac-sha256；阶段二 ed25519）、key_id、signature_hex、signed_at。签名对象是 result.json 的 canonical 字节（UTF-8、键排序、分隔符为冒号与逗号、无空白、ensure_ascii=false、整数不带小数点）。canonical 规则与测试向量由 P1 的 contract 测试固化，任何一方不得私自改变。
 
 ### 3.3 命名与位置约定（Neon 工作流必须遵守）
 
@@ -96,7 +97,7 @@ envelope.json 字段：schema_version（gha-verifier-envelope/v1）、payload_sh
 | --- | --- |
 | workflow 文件 | .github/workflows/meow-verify.yml，只存在于受信任 ref |
 | run-name | meow-verify-${correlation_id}，控制面按 display_title 匹配 |
-| job 名 | 单 job verify（无 secrets）；不设 attest job，签名由控制面完成 |
+| job 名 | 单 job verify（无 secrets）；签名由控制面完成，工作流不设独立签名 job |
 | checkout | verify 检出受信任 ref，再按 candidate_sha/base_sha 取对象；凭据只在 fetch 命令内有效 |
 | 退出码 | 任一命令非零 → verify job 必须失败；verify 成功但 result.json 出现非零 exit_code 视为不一致，控制面直接判失败 |
 | 日志 | logs/<command_id>.log，单文件上限 5 MiB，超出截断并记录 truncated: true |
@@ -249,14 +250,14 @@ provider（github_actions）、provider_run_id、provider_run_attempt、provider
 | C10 | envelope 签名有效且 key_id 未吊销，payload_sha256 == sha256(canonical result) | EVIDENCE_SIGNATURE_INVALID / EVIDENCE_DIGEST_MISMATCH |
 | C11 | result.test_tree.sha == 实际执行树，且可信测试来源正确 | TEST_TREE_MISMATCH |
 | C12 | isolation_level 在策略允许集合内，且 verify job 未使用 secrets | GATE_INELIGIBLE_ISOLATION |
-| C13 | run.conclusion 与 result.summary.result 不矛盾（failed↔failure、passed↔success） | CONCLUSION_MISMATCH |
+| C13 | run.conclusion 与 result.summary.result 不矛盾：passed↔success；failed↔failure；inconclusive 只允许 failure/timed_out/cancelled，且 summary.notes 必须说明 infra 原因 | CONCLUSION_MISMATCH |
 
 ### 6.3 gate_check 伪代码
 
 ~~~python
 def gate(snapshot):
     if not request_open_and_fresh(snapshot): return deny("REQUEST_STALE")
-    if not cross_checks_c1_c12(snapshot):  return deny(snapshot.reason)
+    if not cross_checks_c1_c13(snapshot):  return deny(snapshot.reason)
     if snapshot.verification != "passed":  return deny("VERIFICATION_NOT_PASSED")
     if not all(c.exit_code == 0 for c in snapshot.commands): return deny("COMMAND_FAILED")
     if snapshot.review_state != "passed":  return deny("REVIEW_NOT_PASSED")
@@ -264,10 +265,11 @@ def gate(snapshot):
 ~~~
 
 说明：C5 必须由控制面自己按 trusted_sha 读取文件计算，不能读工作流内 GITHUB_WORKFLOW_SHA 自报值；该变量与 github.sha 都只是 ref SHA。C4 比对的是 trusted_sha，候选 SHA 只来自 request。
+C13 与 C1–C12 同属强制交叉校验：conclusion 与 summary.result 矛盾即拒；inconclusive 即使 job 因 infra 失败，也不得被 gate 当作 passed，只允许在 notes 说明原因后落库为 inconclusive。
 
 ### 6.4 攻击反例
 
-1. 伪造通过：候选在测试里写 exit 0 并生成 result.json 声称 passed。签名无法伪造（无密钥），attest job 不执行候选代码；且 result 由可信执行器生成，控制面还比对 commands 与 registry。
+1. 伪造通过：候选在测试里写 exit 0 并生成 result.json 声称 passed。签名无法伪造（工作流无密钥），候选代码只在受限 sandbox 中运行；且 result 由受信任 ref 的单 job 可信执行器生成，控制面还比对 commands 与 registry。
 2. 重放旧 run：复制上一次成功的 run id 构造请求。correlation_id 一次性且绑定 candidate/generation，ci_runs 唯一约束拒绝重复。
 3. 篡改 workflow：候选分支改 meow-verify.yml。dispatch 固定在 trusted ref，C3+C5 直接拒绝。
 4. 影子验证：Executor 自行 dispatch。没有 open request，run 被忽略并记审计。
@@ -279,7 +281,7 @@ def gate(snapshot):
 - 签名密钥只在控制面 Verifier 服务父进程（阶段一 HMAC-SHA256，阶段二 Ed25519）；GHA 不接触密钥，因此不需要 environment secret，也不存在审批阻断问题。key_id 参与签名，轮换保留旧 key 的验证窗口。
 - GitHub 侧只用自动注入的 github.token（contents: read），以单条 git -c http.extraheader 命令取对象，不写 config、不落凭据文件。
 - 不支持 fork PR；候选分支必须同仓库，否则直接不支持（A8）。
-- verify job 无 secrets、permissions 最小化；attest job 不检出候选、不执行候选代码。
+- 工作流只有一个 verify job：无 secrets、permissions 最小化（contents: read）；候选代码只在受限 sandbox 内运行，不接触签名密钥或控制面凭据。
 - 日志脱敏：只保留摘要与截断片段，禁止把 token、环境变量写入 artifact。
 - 私有仓库 Actions 分钟数与计费需 Owner 决策（A6）；MVP 建议用公开 scratch 仓库或 Owner 已确认的私有仓库。
 
@@ -317,7 +319,7 @@ curl -sS -H "Authorization: Bearer $GH_TOKEN" \
   "https://api.github.com/repos/$OWNER/$SCRATCH/actions/runs?event=workflow_dispatch&per_page=20"
 ~~~
 
-5. 下载 artifact，重算 sha256 与 HMAC，按第 6.2 节 C1–C12 校验；预期 verification=failed。
+5. 下载 artifact，重算 sha256 与 HMAC，按第 6.2 节 C1–C13 校验；预期 verification=failed。
 6. 换成通过的候选（candidate/demo-pass），重复 3–5；预期 verification=passed。
 7. 负例：把 artifact 中 result.json 改一个字节重新打包 → 预期 EVIDENCE_DIGEST_MISMATCH；用旧 correlation_id 再 dispatch → 预期 REQUEST_EXPIRED。
 
@@ -346,7 +348,7 @@ curl -sS -H "Authorization: Bearer $GH_TOKEN" \
 
 ## 10. 与 Neon 的对齐检查单
 
-- [ ] 工作流只从受信任 ref 分发，单 job verify，无 secrets、无 attest job
+- [ ] 工作流只从受信任 ref 分发，单 job verify，无 secrets、无独立签名 job
 - [ ] inputs 名称与 3.1 完全一致（correlation_id / candidate_sha / trusted_test_sha / request_json）
 - [ ] artifact 名固定为 meow-verify-result，内部为 result.json、logs/、SHA256SUMS
 - [ ] result.json 字段名与 3.2 完全一致，schema_version=gha-verifier/v1，不含 github_provenance 等自造字段
@@ -362,7 +364,7 @@ curl -sS -H "Authorization: Bearer $GH_TOKEN" \
 1. §3 增加 4.1 的 verification_requests、ci_runs、ci_jobs、ci_artifacts 与 4.2 的扩展列（可与我的 P1 DDL 对齐）。
 2. §4 增加 5.1 映射与 5.2 迁移行；明确 inconclusive 不得进入 review。
 3. §8 明确 envelope 由控制面 Verifier 服务生成与签名（GHA 零密钥），并增加 provider/* 与 request_digest 字段；C5 由控制面按 trusted_sha 自算，run.head_sha 只对 trusted_sha。
-4. §11 增加上表 C1–C12 的对抗测试与 L1 闭环验收。
+4. §11 增加上表 C1–C13 的对抗测试与 L1 闭环验收。
 5. 明确 GitHub-hosted Actions 的 isolation_level 命名（建议 L2-hosted-ci），与 L2 容器区分。
 
 ## 12. 不做什么

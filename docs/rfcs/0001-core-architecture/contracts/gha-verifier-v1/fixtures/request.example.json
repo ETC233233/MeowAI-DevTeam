@@ -2,9 +2,10 @@
   "schema_version": "gha-verifier/v1",
   "request_id": "vrq_01JQ8Z3K4M5N6P7Q8R9S0T",
   "correlation_id": "5f2a9c3e-1b7d-4a0e-9c11-7d3b2e8a4c60",
+  "trusted_sha": "7d2b9e4c1a6f8b0d3c5e7a9b1d3f5c7e9a0b2d4f",
   "repository": {
-    "full_name": "ETC233233/MeowAI-DevTeam",
-    "id": 812345678
+    "full_name": "example-org/example-repo",
+    "id": 424242
   },
   "task_id": "task_demo_0001",
   "attempt_id": "att_demo_0001",
