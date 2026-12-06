@@ -89,7 +89,10 @@ class Store:
 
     @staticmethod
     def public(task):
-        return {key: value for key, value in task.items() if key != "_lease"}
+        return {
+            key: value for key, value in task.items()
+            if key not in {"_lease", "_pending_commit_reservations"}
+        }
 
     @staticmethod
     def save(db, task):
@@ -297,6 +300,11 @@ class Store:
             task = self.active_run(db, task_id, actor, run_id)
             reservation_id = (task["_lease"] or {}).get("reservation_id")
             task["_lease"] = None
+            if reservation_id:
+                pending = list(task.get("_pending_commit_reservations") or [])
+                if reservation_id not in pending:
+                    pending.append(reservation_id)
+                task["_pending_commit_reservations"] = pending
             if isinstance(outcome, Ask):
                 if len(task["decisions"]) >= 8:
                     raise Problem(409, "此任务已达到决策往返上限")
@@ -312,8 +320,17 @@ class Store:
                 self.event(db, task, actor, "leader", "report.submitted", task["report"], run_id)
             self.save(db, task)
         if reservation_id:
-            self.budget.commit(reservation_id)
+            res = self.budget.commit(reservation_id)
+            if res.get("committed"):
+                self._clear_pending_commit(task_id, reservation_id)
         return self.public(task)
+
+    def _clear_pending_commit(self, task_id: str, reservation_id: str) -> None:
+        with self.write() as db:
+            task = self.load(db, task_id)
+            pending = [rid for rid in (task.get("_pending_commit_reservations") or []) if rid != reservation_id]
+            task["_pending_commit_reservations"] = pending
+            self.save(db, task)
 
     def fail(self, task_id, actor, run_id, reason):
         reservation_id = None
@@ -345,21 +362,39 @@ class Store:
         for reservation_id in to_release:
             self.budget.release(reservation_id, reason="lease_expired")
 
-    def reconcile_orphan_reservations(self) -> list[str]:
-        """Release any budget reservation in `reserved` state not held by a running task."""
+    def reconcile_orphan_reservations(self) -> dict[str, list[str]]:
+        """Reconcile active budget reservations by task state:
+        - running (unexpired lease) -> keep
+        - completed/paused with pending commit -> commit (idempotent), then clear marker
+        - failed/rejected/queued/unknown -> release (idempotent)
+        """
+        now_ts = time.time()
         with closing(self.connect()) as db:
-            rows = db.execute("SELECT data FROM tasks WHERE status='running'").fetchall()
-        active_ids = set()
+            rows = db.execute("SELECT data FROM tasks").fetchall()
+        active_running_ids: set[str] = set()
+        pending_commit_map: dict[str, str] = {}
         for row in rows:
             task = json.loads(row[0])
-            rid = (task.get("_lease") or {}).get("reservation_id")
-            if rid:
-                active_ids.add(rid)
-        released = []
+            lease = task.get("_lease") or {}
+            if task.get("status") == "running" and lease.get("reservation_id"):
+                if float(lease.get("expires") or 0) > now_ts:
+                    active_running_ids.add(lease["reservation_id"])
+            for rid in task.get("_pending_commit_reservations") or []:
+                pending_commit_map[rid] = task["task_id"]
+
+        committed: list[str] = []
+        released: list[str] = []
         for item in self.budget.list_active_reservations():
             rid = item["reservation_id"]
-            if rid not in active_ids:
-                result = self.budget.release(rid, reason="orphan_reservation_reconciled")
-                if result.get("released"):
+            if rid in active_running_ids:
+                continue
+            if rid in pending_commit_map:
+                res = self.budget.commit(rid)
+                if res.get("committed"):
+                    self._clear_pending_commit(pending_commit_map[rid], rid)
+                    committed.append(rid)
+            else:
+                res = self.budget.release(rid, reason="orphan_reservation_reconciled")
+                if res.get("released"):
                     released.append(rid)
-        return released
+        return {"committed": committed, "released": released}

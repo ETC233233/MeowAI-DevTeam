@@ -304,9 +304,49 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
         self.assertTrue(orphan["allow"])
         self.assertEqual(len(store.budget.list_active_reservations()), 2)
 
-        released = store.reconcile_orphan_reservations()
-        self.assertEqual(released, [orphan["reservation_id"]])
+        result = store.reconcile_orphan_reservations()
+        self.assertEqual(result["committed"], [])
+        self.assertEqual(result["released"], [orphan["reservation_id"]])
         self.assertEqual(len(store.budget.list_active_reservations()), 1)
+
+    def test_reconcile_commits_completed_task_when_budget_commit_failed(self):
+        _write_obs(self.root / "quota_observations.json", _fresh_obs())
+        store = Store(self.root / "meowteam.sqlite3")
+        self.addCleanup(store.close)
+
+        task_id = store.create("leader", _task_input("gemini-neon"))["task_id"]
+        _, run_id = store.claim("gemini-neon", 90, runner="bridge")
+        active = store.budget.list_active_reservations()
+        self.assertEqual(len(active), 1)
+        reservation_id = active[0]["reservation_id"]
+
+        report = Report(
+            kind="report",
+            summary="Completed before budget commit crash",
+            findings=[Finding(criterion="Verify gate behavior", result="unverified", detail="ok")],
+        )
+        # Simulate Store.complete succeeding in meowteam.sqlite3, then crashing on budget.commit
+        with patch.object(BudgetGate, "commit", side_effect=RuntimeError("simulated budget commit failure")):
+            with self.assertRaises(RuntimeError):
+                store.complete(task_id, "gemini-neon", run_id, report)
+
+        # Task is completed (review), reservation is still reserved (not committed yet)
+        self.assertEqual(store.get("leader", task_id)["status"], "review")
+        self.assertEqual(len(store.budget.list_active_reservations()), 1)
+        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 0.0)
+
+        # Reconciliation must COMMIT (not release!) the pending reservation
+        reconciled = store.reconcile_orphan_reservations()
+        self.assertEqual(reconciled["committed"], [reservation_id])
+        self.assertEqual(reconciled["released"], [])
+        self.assertEqual(store.budget.list_active_reservations(), [])
+        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 1.0)
+        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
+
+        # Repeated reconciliation is idempotent and never double-charges
+        reconciled_again = store.reconcile_orphan_reservations()
+        self.assertEqual(reconciled_again, {"committed": [], "released": []})
+        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 1.0)
 
     def test_complete_commits_and_fail_expire_release_by_reservation_id(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
