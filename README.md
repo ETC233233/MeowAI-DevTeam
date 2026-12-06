@@ -37,8 +37,9 @@
 
 ## 服务端 Budget Gate（Issue #11）
 
-* 正式队列领取路径（`POST /api/v1/agent/claim` / `Store.claim`）默认接入 fail-closed 服务端 Budget Gate。生产启动时必须由 Owner/协调员通过受控采集器提供最新 `quota_observations.json`，缺少合法来源、缺失必需额度窗口、过期或非法 TTL 一律拒绝（无 fallback allow）。
-* 策略默认状态：`gemini-hydrogen` 服务端暂停、`codex` 默认禁用、`claude` 需 Owner 逐单一次性审批、`gpt` 无 Owner 确认的 `account_bindings` 证据时 fail-closed 拒绝、`deepseek` 仅可创建充值提醒。
+* **门禁代码已接入，真实采集器尚未接入**：正式队列领取路径（`POST /api/v1/agent/claim` / `Store.claim`）已接入 fail-closed 服务端 Budget Gate，但**真实外部额度采集器与真实模型 Provider 均尚未接入（`NOT_CONNECTED`）**，不得将门禁代码接入视为真实额度已接通。
+* **签名密钥注入（`MEOWTEAM_COLLECTOR_SECRET`）**：启动入口 `python -m meowteam` 从环境变量 `MEOWTEAM_COLLECTOR_SECRET` 读取受控采集器 HMAC 验签密钥（要求至少 16 字节纯 ASCII、无首尾空白；绝不写入仓库、样例配置或日志）。环境变量缺失、为空或无效时保持 fail-closed（`QUOTA_UNVERIFIED`），绝不降级为无签名放行。
+* **默认策略**：`gemini-hydrogen` 服务端暂停、`codex` 默认禁用、`claude` 需 Owner 逐单一次性审批、`gpt` 无 Owner 确认的 `account_bindings` 证据时 fail-closed 拒绝、`deepseek` 仅可创建充值提醒。
 * **计账口径说明**：当前 `Store.complete()` 不接收真实厂商 token/费用回报，真实模型 Provider 仍为 **`NOT_CONNECTED`**；因此 `budget.sqlite3` 与 `GET /api/v1/budget` 中的 `committed` 均为**按预留估算值记账（`estimated_reservation_units`）**，不可视作真实 token 或金额消耗。
 
 ## 运行测试

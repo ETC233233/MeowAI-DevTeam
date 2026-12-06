@@ -1,16 +1,20 @@
 """Automated tests for Issue #11 server-side Budget Gate (isolated temporary SQLite only)."""
 from __future__ import annotations
 
+import io
 import json
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
+from meowteam.__main__ import COLLECTOR_SECRET_ENV, load_collector_secret, main as cli_main
 from meowteam.budget import BudgetGate
 from meowteam.protocol import AGENTS, Config, Report, Finding, TaskInput
 from meowteam.quota_center import write_signed_observations
@@ -639,6 +643,97 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
             r_n_claim = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
             self.assertEqual(r_n_claim.status_code, 200)
             self.assertEqual(r_n_claim.json()["task"]["status"], "running")
+
+
+class StartupCollectorSecretTests(unittest.TestCase):
+    """P0: MEOWTEAM_COLLECTOR_SECRET startup injection & fail-closed validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cfg_path = self.root / "bridge.json"
+        self.cfg_path.write_text(json.dumps({"mode": "bridge"}), encoding="utf-8")
+
+    def test_load_collector_secret_missing_invalid_and_valid(self):
+        self.assertEqual(load_collector_secret({}), (None, "missing"))
+        for bad in ("", "   ", "short-15-bytes!", "  padded-secret-16bytes ", "密钥密钥密钥密钥密钥密钥密钥密钥"):
+            self.assertEqual(
+                load_collector_secret({COLLECTOR_SECRET_ENV: bad}),
+                (None, "invalid"),
+                f"expected invalid for {bad!r}",
+            )
+        valid = "collector-secret-16bytes-ok"
+        self.assertEqual(
+            load_collector_secret({COLLECTOR_SECRET_ENV: valid}),
+            (valid.encode("ascii"), "configured"),
+        )
+
+    def _run_cli_and_capture_app(self, env_override: dict[str, str]):
+        captured = {}
+        real_build_app = build_app
+
+        def spy_build_app(data_dir, config, *, port=8765, budget_config=None, collector_secret=None):
+            captured["collector_secret"] = collector_secret
+            app = real_build_app(
+                data_dir, config, port=port, budget_config=budget_config, collector_secret=collector_secret,
+            )
+            captured["app"] = app
+            return app
+
+        def fake_uvicorn_run(app, **kwargs):
+            captured["uvicorn_app"] = app
+
+        buf = io.StringIO()
+        clean_env = {k: v for k, v in os.environ.items() if k != COLLECTOR_SECRET_ENV}
+        clean_env.update(env_override)
+        with patch.dict(os.environ, clean_env, clear=True):
+            with patch("meowteam.__main__.build_app", side_effect=spy_build_app):
+                with patch("meowteam.__main__.uvicorn.run", side_effect=fake_uvicorn_run):
+                    with redirect_stdout(buf):
+                        cli_main(["--config", str(self.cfg_path), "--data-dir", str(self.root)])
+        return captured, buf.getvalue()
+
+    def test_cli_missing_invalid_and_valid_secret_end_to_end(self):
+        secret_str = "super-secret-collector-key-01"
+        secret_bytes = secret_str.encode("ascii")
+        _write_obs(self.root / "quota_observations.json", _fresh_obs(), signed=True, secret=secret_bytes)
+
+        # 1. Missing env -> build_app receives None, claim fails closed (409 QUOTA_UNVERIFIED)
+        cap_missing, out_missing = self._run_cli_and_capture_app({})
+        self.assertIsNone(cap_missing["collector_secret"])
+        self.assertIn("missing (fail-closed)", out_missing)
+        with TestClient(cap_missing["app"], base_url="http://127.0.0.1:8765") as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+            client.post("/api/v1/tasks", headers=auth("leader"), json=_task_input("gemini-neon").model_dump())
+            r_deny = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
+            self.assertEqual(r_deny.status_code, 409)
+            self.assertEqual(r_deny.json()["detail"]["code"], "QUOTA_UNVERIFIED")
+
+        # 2. Invalid env (too short) -> build_app receives None, claim still fails closed
+        cap_invalid, out_invalid = self._run_cli_and_capture_app({COLLECTOR_SECRET_ENV: "too-short"})
+        self.assertIsNone(cap_invalid["collector_secret"])
+        self.assertIn("invalid (fail-closed)", out_invalid)
+        self.assertNotIn("too-short", out_invalid)
+        with TestClient(cap_invalid["app"], base_url="http://127.0.0.1:8765") as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+            r_deny2 = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
+            self.assertEqual(r_deny2.status_code, 409)
+            self.assertEqual(r_deny2.json()["detail"]["code"], "QUOTA_UNVERIFIED")
+
+        # 3. Valid env -> build_app receives exact bytes, secret never logged, signed observation passes
+        cap_valid, out_valid = self._run_cli_and_capture_app({COLLECTOR_SECRET_ENV: secret_str})
+        self.assertEqual(cap_valid["collector_secret"], secret_bytes)
+        self.assertIn("configured", out_valid)
+        self.assertNotIn(secret_str, out_valid)
+        with TestClient(cap_valid["app"], base_url="http://127.0.0.1:8765") as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+            r_ok = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()["task"]["status"], "running")
 
 
 if __name__ == "__main__":
