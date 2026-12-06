@@ -1,0 +1,472 @@
+"""Real Antigravity 8766 + Neon ClientAdapter (S1-02).
+
+Stage-1 scope:
+- Exclusively enables `gemini-neon` via Antigravity `agentapi` (rejects all other models).
+- Establishes L2+ session binding using live `agentapi get-conversation-metadata` plus a
+  short-lived platform-issued session token (honestly recording unverifiable model/effort as None).
+- Implements frozen ClientAdapter operations: `dispatch`, `status`, `cancel`, and `receive_report`
+  with full `dispatch_id` & `report_id` idempotency backed directly by V1ControlEngine.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import secrets
+import shutil
+import subprocess
+import time
+from typing import Any, Protocol
+
+from .engine import EngineError, V1ControlEngine
+
+
+class AgentApiProtocol(Protocol):
+    def get_conversation_metadata(self, conversation_id: str) -> dict[str, Any]: ...
+
+    def send_message(
+        self,
+        conversation_id: str,
+        content: str,
+        *,
+        title: str = "MeowAI Neon Task",
+        as_user: bool = True,
+    ) -> dict[str, Any]: ...
+
+
+class RealAgentApiClient:
+    """Subprocess wrapper over the local Antigravity `agentapi` CLI (never mocks)."""
+
+    def __init__(self, binary: str | None = None, *, timeout_seconds: float = 30.0) -> None:
+        self.binary = binary
+        self.timeout_seconds = float(timeout_seconds)
+
+    def _resolve_bin(self) -> str:
+        resolved = self.binary or shutil.which("agentapi")
+        if not resolved:
+            raise EngineError(503, "UNAVAILABLE", "agentapi CLI not found in PATH")
+        return resolved
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        binary = self._resolve_bin()
+        try:
+            proc = subprocess.run(
+                [binary, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_seconds,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise EngineError(504, "TIMEOUT", f"agentapi timed out after {self.timeout_seconds}s") from exc
+        except OSError as exc:
+            raise EngineError(503, "UNAVAILABLE", f"failed to invoke agentapi: {exc}") from exc
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise EngineError(503, "UNAVAILABLE", f"agentapi exited {proc.returncode}: {err}")
+        return proc
+
+    def get_conversation_metadata(self, conversation_id: str) -> dict[str, Any]:
+        proc = self._run("get-conversation-metadata", conversation_id)
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise EngineError(502, "UNAVAILABLE", "agentapi returned invalid JSON metadata") from exc
+        meta = (
+            data.get("response", {})
+            .get("conversationMetadata", {})
+            .get("metadata")
+        )
+        if not isinstance(meta, dict):
+            raise EngineError(502, "UNAVAILABLE", "agentapi metadata missing conversationMetadata.metadata")
+        return meta
+
+    def send_message(
+        self,
+        conversation_id: str,
+        content: str,
+        *,
+        title: str = "MeowAI Neon Task",
+        as_user: bool = True,
+    ) -> dict[str, Any]:
+        args = ["send-message", f"--title={title}"]
+        if as_user:
+            args.append("--as-user")
+        args.extend([conversation_id, content])
+        proc = self._run(*args)
+        return {"ok": True, "stdout": (proc.stdout or "").strip()}
+
+
+def _canonical_hash(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_neon_dispatch_prompt(
+    *,
+    task_id: str,
+    attempt_id: str,
+    dispatch_id: str,
+    objective: str,
+    workspace_ref: str,
+    base_sha: str,
+    session_id: str,
+    report_url: str,
+) -> str:
+    return (
+        f"[MeowAI V1 Real Dispatch]\n"
+        f"task_id={task_id}\n"
+        f"attempt_id={attempt_id}\n"
+        f"dispatch_id={dispatch_id}\n"
+        f"session_id={session_id}\n"
+        f"workspace={workspace_ref}\n"
+        f"base_sha={base_sha}\n"
+        f"report_url={report_url}\n"
+        f"objective={objective}\n"
+        f"Instructions: Work strictly inside the assigned worktree, commit your change, "
+        f"and POST your structured report (with stable report_id and commit_sha) to report_url."
+    )
+
+
+@dataclass
+class _DispatchRecord:
+    req_hash: str
+    response: dict[str, Any]
+
+
+class NeonBridgeAdapter:
+    """Stage-1 Antigravity 8766 + Neon ClientAdapter with L2+ short-lived session binding."""
+
+    adapter_id = "antigravity-8766"
+    allowed_models = frozenset({"gemini-neon", "neon"})
+
+    def __init__(
+        self,
+        engine: V1ControlEngine,
+        *,
+        agentapi: AgentApiProtocol | None = None,
+        clock=None,
+    ) -> None:
+        self.engine = engine
+        self.agentapi: AgentApiProtocol = agentapi or RealAgentApiClient()
+        self._clock = clock or time.time
+        self._dispatches: dict[str, _DispatchRecord] = {}
+
+    def _require_neon_model(self, model: str) -> str:
+        cleaned = (model or "").strip().lower()
+        if cleaned not in self.allowed_models:
+            raise EngineError(403, "UNSUPPORTED", f"Stage-1 8766 bridge only supports gemini-neon, rejected {model!r}")
+        return "gemini-neon"
+
+    def bind_session(
+        self,
+        *,
+        conversation_id: str,
+        requested_model: str = "gemini-neon",
+        requested_effort: str = "high",
+        provider_account_ref: str = "google-ai-pro",
+        ttl_seconds: float = 900.0,
+    ) -> dict[str, Any]:
+        canonical_model = self._require_neon_model(requested_model)
+        conv_id = conversation_id.strip()
+        if not conv_id:
+            raise EngineError(422, "INVALID_REQUEST", "conversation_id is required")
+
+        meta = self.agentapi.get_conversation_metadata(conv_id)
+        root_id = str(meta.get("rootConversationId") or conv_id)
+        if not root_id:
+            raise EngineError(502, "UNAVAILABLE", "Antigravity metadata lacked rootConversationId")
+
+        # Only populate verified_model / verified_effort if metadata explicitly exposes them.
+        observed_model = meta.get("verifiedModel")
+        observed_effort = meta.get("verifiedEffort")
+        if isinstance(observed_model, str) and observed_model.strip():
+            verified_model: str | None = observed_model.strip().lower()
+        else:
+            verified_model = None
+        if isinstance(observed_effort, str) and observed_effort.strip():
+            verified_effort: str | None = observed_effort.strip().lower()
+        else:
+            verified_effort = None
+
+        trust_level = "L3" if (verified_model is not None and verified_effort is not None) else "L2"
+        basis = (
+            f"agentapi:get-conversation-metadata(root={root_id},"
+            f"mode={meta.get('interactionMode', 'unknown')})+short_lived_session_token"
+        )
+        token = secrets.token_urlsafe(32)
+        session = self.engine.bind_session(
+            adapter_id=self.adapter_id,
+            provider_account_ref=provider_account_ref,
+            external_session_ref=conv_id,
+            trust_level=trust_level,
+            requested_model=canonical_model,
+            requested_effort=requested_effort,
+            verified_model=verified_model,
+            verified_effort=verified_effort,
+            verification_basis=basis,
+            session_token=token,
+            token_ttl_seconds=ttl_seconds,
+        )
+        return {
+            "session_id": session["session_id"],
+            "session_token": token,
+            "token_expires_at": session["token_expires_at"],
+            "external_session_ref": session["external_session_ref"],
+            "trust_level": session["trust_level"],
+            "requested_model": session["requested_model"],
+            "requested_effort": session["requested_effort"],
+            "verified_model": session["verified_model"],
+            "verified_effort": session["verified_effort"],
+            "verification_basis": session["verification_basis"],
+        }
+
+    def verify_session_token(self, session_id: str, session_token: str) -> dict[str, Any]:
+        if not session_id or not session_token:
+            raise EngineError(401, "AUTH_FAILED", "session_id and session_token are required")
+        session = self.engine.get_session(session_id)
+        if session["status"] != "ACTIVE":
+            raise EngineError(403, "SESSION_MISMATCH", f"session status is {session['status']}, not ACTIVE")
+        exp = session.get("token_expires_at")
+        if exp is None or float(exp) <= float(self._clock()):
+            raise EngineError(401, "AUTH_FAILED", "session token expired")
+        expected_hash = session.get("session_token_hash") or ""
+        supplied_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+        if not expected_hash or not secrets.compare_digest(expected_hash, supplied_hash):
+            raise EngineError(401, "AUTH_FAILED", "invalid session token")
+        return session
+
+    def dispatch(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        objective: str,
+        workspace_ref: str,
+        base_sha: str,
+        model: str,
+        effort: str,
+        session_id: str,
+        session_token: str,
+        report_url: str = "http://127.0.0.1:8766/api/v1/bridge/report",
+    ) -> dict[str, Any]:
+        canonical_model = self._require_neon_model(model)
+        session = self.verify_session_token(session_id, session_token)
+        if session["trust_level"] not in ("L2", "L3"):
+            raise EngineError(403, "SESSION_MISMATCH", "Stage-1 bridge requires L2+ session binding")
+
+        req_hash = _canonical_hash(
+            {
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+                "objective": objective,
+                "workspace_ref": workspace_ref,
+                "base_sha": base_sha,
+                "model": canonical_model,
+                "effort": effort,
+                "session_id": session_id,
+            }
+        )
+        prior = self._dispatches.get(dispatch_id)
+        if prior is not None:
+            if prior.req_hash == req_hash:
+                return {**prior.response, "status": "ALREADY_ACCEPTED"}
+            raise EngineError(409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload on bridge")
+
+        # Verify attempt exists and attach session in V1ControlEngine
+        att = self.engine.get_attempt(attempt_id)
+        if att["task_id"] != task_id or att["dispatch_id"] != dispatch_id:
+            raise EngineError(409, "INVALID_REQUEST", "attempt does not match task_id/dispatch_id")
+        self.engine.attach_attempt_session(
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            session_id=session_id,
+            source=self.adapter_id,
+        )
+
+        # Wake real bound Antigravity conversation (never includes raw session_token in wake logs)
+        prompt = build_neon_dispatch_prompt(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            objective=objective,
+            workspace_ref=workspace_ref,
+            base_sha=base_sha,
+            session_id=session_id,
+            report_url=report_url,
+        )
+        self.agentapi.send_message(
+            session["external_session_ref"],
+            prompt,
+            title=f"MeowAI Task {task_id[:8]}",
+            as_user=True,
+        )
+
+        response = {
+            "status": "ACCEPTED",
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "dispatch_id": dispatch_id,
+            "session_id": session_id,
+            "external_session_ref": session["external_session_ref"],
+            "trust_level": session["trust_level"],
+            "verification_basis": session["verification_basis"],
+        }
+        self._dispatches[dispatch_id] = _DispatchRecord(req_hash=req_hash, response=response)
+        return response
+
+    def status(self, *, dispatch_id: str, task_id: str | None = None, attempt_id: str | None = None) -> dict[str, Any]:
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT * FROM attempts WHERE dispatch_id=?",
+                (dispatch_id,),
+            ).fetchone()
+        if row is None:
+            return {
+                "status": "UNKNOWN",
+                "dispatch_id": dispatch_id,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "last_report_id": None,
+                "last_report": None,
+            }
+        att = self.engine._attempt_dict(row)
+        if (task_id and att["task_id"] != task_id) or (attempt_id and att["attempt_id"] != attempt_id):
+            raise EngineError(409, "INVALID_REQUEST", "dispatch_id does not match task_id/attempt_id")
+
+        with self.engine._lock:
+            rep = self.engine._conn.execute(
+                """
+                SELECT report_id, event_type, payload_summary, evidence_ref, created_at
+                FROM events
+                WHERE dispatch_id=? AND report_id IS NOT NULL
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (dispatch_id,),
+            ).fetchone()
+
+        mapped = att["status"]
+        if mapped in ("QUEUED", "DISPATCHING", "RECONCILING"):
+            mapped = "RUNNING" if att["status"] in ("QUEUED", "DISPATCHING") else "UNKNOWN"
+        elif mapped == "VERIFIED":
+            mapped = "SUBMITTED"
+
+        last_report = None
+        last_report_id = None
+        if rep is not None:
+            last_report_id = rep["report_id"]
+            last_report = {
+                "report_id": rep["report_id"],
+                "event_type": rep["event_type"],
+                "payload": json.loads(rep["payload_summary"]),
+                "evidence_ref": rep["evidence_ref"],
+                "created_at": rep["created_at"],
+            }
+
+        return {
+            "status": mapped,
+            "engine_attempt_status": att["status"],
+            "task_id": att["task_id"],
+            "attempt_id": att["attempt_id"],
+            "dispatch_id": att["dispatch_id"],
+            "session_id": att["session_id"],
+            "cancel_requested": att["cancel_requested"],
+            "commit_sha": att["commit_sha"],
+            "last_report_id": last_report_id,
+            "last_report": last_report,
+        }
+
+    def cancel(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        reason: str,
+        confirm: bool = False,
+    ) -> dict[str, Any]:
+        req = self.engine.request_cancel(
+            actor=actor,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            reason=reason,
+        )
+        if not confirm:
+            return {
+                "status": "CANCEL_REQUESTED",
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+                "attempt": req["attempt"],
+            }
+
+        # Confirmed cancellation transitions attempt to CANCELLED and releases slot.
+        att = req["attempt"]
+        if att["status"] == "RECONCILING":
+            updated = self.engine.resolve_reconciliation(
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                observed_status="CANCELLED",
+                reason=reason,
+                source=self.adapter_id,
+            )
+            return {
+                "status": "CANCELLED",
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+                "attempt": updated,
+            }
+        rec = self.engine.receive_client_report(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            report_id=f"cancel-confirm-{dispatch_id}",
+            event_type="CANCELLED",
+            payload={"reason": reason},
+            session_id=att.get("session_id"),
+            source=self.adapter_id,
+        )
+        return {
+            "status": "CANCELLED",
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "dispatch_id": dispatch_id,
+            "attempt": rec["attempt"],
+        }
+
+    def receive_report(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        report_id: str,
+        session_id: str,
+        session_token: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        commit_sha: str | None = None,
+        evidence_ref: str | None = None,
+    ) -> dict[str, Any]:
+        self.verify_session_token(session_id, session_token)
+        res = self.engine.receive_client_report(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            report_id=report_id,
+            event_type=event_type,
+            payload=payload,
+            commit_sha=commit_sha,
+            evidence_ref=evidence_ref,
+            session_id=session_id,
+            source=self.adapter_id,
+        )
+        return {"status": res["outcome"], "attempt": res["attempt"]}
