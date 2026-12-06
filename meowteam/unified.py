@@ -264,6 +264,8 @@ def build_hub(
     collector_secret: bytes | None = None,
     v1_db_path: Path | None = None,
     owner_token: str | None = None,
+    cockpit_brain_dir: Path | None = None,
+    cockpit_agy_driver=None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
@@ -291,12 +293,19 @@ def build_hub(
             collector_secret=effective_collector_secret,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
+    from .v1.cockpit import AntigravityTranscriptReader, CockpitService
+    from .v1.cockpit_routes import build_cockpit_routes
     from .v1.engine import EngineError as V1EngineError, V1ControlEngine
     from .v1.hub_routes import build_v1_engine_routes
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
     v1_engine = V1ControlEngine(resolved_v1_db)
+    cockpit = CockpitService(
+        v1_engine,
+        transcript_reader=AntigravityTranscriptReader(cockpit_brain_dir) if cockpit_brain_dir is not None else None,
+        agy_driver=cockpit_agy_driver,
+    )
 
     def mount(r: Request) -> BridgeMount:
         m = by_id.get(r.path_params["bridge"])
@@ -716,6 +725,12 @@ def build_hub(
         idem_regex=IDEMPOTENCY_KEY,
         owner_token=owner_token,
     )
+    cockpit_routes = build_cockpit_routes(
+        cockpit,
+        resolve_auth=resolve_auth,
+        port=port,
+        mcp_token=owner_token,
+    )
     app = Starlette(
         exception_handlers={
             Problem: lambda _, e: JSONResponse({"detail": e.detail}, status_code=e.status),
@@ -748,6 +763,7 @@ def build_hub(
             Route("/api/hub/{bridge}/tasks/{task_id}/verdict/{stage}", verdict, methods=["POST"]),
             Route("/api/hub/{bridge}/tasks/{task_id}/decision", decide, methods=["POST"]),
             *v1_routes,
+            *cockpit_routes,
         ],
     )
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -774,6 +790,7 @@ def build_hub(
     app.state.gate = gate
     app.state.org = org
     app.state.v1_engine = v1_engine
+    app.state.cockpit = cockpit
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 

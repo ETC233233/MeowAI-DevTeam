@@ -51,6 +51,9 @@ class ModelProfile:
     supported_efforts: tuple[str, ...]
     escalation: dict[str, Any] | None
     allowed_task_types: tuple[str, ...]
+    client_app: str = ""
+    display_name: str = ""
+    agentapi_model: str = ""
 
 
 class ModelProfilesRegistry:
@@ -108,6 +111,9 @@ class ModelProfilesRegistry:
                     "supported_efforts": list(p.supported_efforts),
                     "escalation": p.escalation,
                     "allowed_task_types": list(p.allowed_task_types),
+                    "client_app": p.client_app,
+                    "display_name": p.display_name or p.model_id,
+                    "agentapi_model": p.agentapi_model,
                 }
             )
         return out
@@ -143,6 +149,9 @@ def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
             supported_efforts=supported,
             escalation=item["escalation"],
             allowed_task_types=tuple(str(t).strip() for t in item["allowed_task_types"]),
+            client_app=str(item.get("client_app") or "").strip(),
+            display_name=str(item.get("display_name") or "").strip(),
+            agentapi_model=str(item.get("agentapi_model") or "").strip(),
         )
     active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
     return ModelProfilesRegistry(

@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -151,8 +151,45 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 """
 
+_MIGRATION_V2_SQL = """
+CREATE TABLE IF NOT EXISTS cockpit_presence (
+    model_id TEXT PRIMARY KEY,
+    client_app TEXT NOT NULL,
+    channel_type TEXT NOT NULL DEFAULT 'mcp',
+    live_status TEXT NOT NULL DEFAULT 'IDLE',
+    activity TEXT NOT NULL DEFAULT '',
+    active_conversation_id TEXT NOT NULL DEFAULT '',
+    observed_model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    last_seen_at REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cockpit_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    model_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+    sender TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    thinking TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    delivery_status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (
+        delivery_status IN ('QUEUED', 'SENT', 'DELIVERED', 'MIRRORED', 'FAILED')
+    ),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_messages_model_seq
+    ON cockpit_messages(model_id, conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cockpit_messages_inbox
+    ON cockpit_messages(model_id, role, delivery_status, seq);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
+    (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
 )
 
 

@@ -91,6 +91,15 @@
       <div class="sidebar-group">
         <div class="sidebar-label">工作区</div>
         <nav class="nav-list" role="tablist" aria-label="主界面切换">
+          <button id="nav-cockpit" type="button" class="nav-link" role="tab" aria-selected="false" data-view="cockpit">
+            <span class="nav-link-main">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>
+              </svg>
+              <span>AI 会话舱</span>
+            </span>
+            <span id="nav-cockpit-online" class="count-badge">0</span>
+          </button>
           <button id="nav-v1" type="button" class="nav-link" role="tab" aria-selected="true" data-view="v1">
             <span class="nav-link-main">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -167,6 +176,64 @@
     <main class="main-canvas">
       <div class="canvas-inner">
         <section id="partial-banner" class="alert-strip" role="alert" hidden></section>
+
+        <!-- 视图 0：AI 会话舱（多模型原生实时驾驶舱） -->
+        <section id="view-cockpit" class="view-section cockpit-view" aria-label="AI 会话舱" hidden>
+          <div class="cockpit-shell">
+            <aside class="cockpit-roster" aria-label="模型与会话状态">
+              <div class="cockpit-roster-head">
+                <div>
+                  <h2 class="section-heading">AI 会话舱</h2>
+                  <p class="muted">Antigravity 实时镜像 + MCP 插件直连</p>
+                </div>
+              </div>
+              <div id="cockpit-model-groups" class="cockpit-groups"></div>
+              <div class="cockpit-roster-foot">
+                <button id="open-mcp-setup-btn" type="button" class="btn-subtle btn-sm full-width">MCP / 插件接入向导</button>
+              </div>
+            </aside>
+
+            <div class="cockpit-stage">
+              <div class="cockpit-stage-head">
+                <div class="cockpit-active-info">
+                  <div class="cockpit-active-title-row">
+                    <h3 id="cockpit-active-name" class="card-heading">Gemini 4 Neon</h3>
+                    <span id="cockpit-active-channel" class="pill st-run">Antigravity</span>
+                    <span id="cockpit-active-status" class="pill">连接中</span>
+                  </div>
+                  <div id="cockpit-active-meta" class="muted">选择左侧任意模型即可查看实时对话、思考过程与工具执行记录</div>
+                </div>
+                <div class="cockpit-stage-actions">
+                  <select id="cockpit-conv-select" class="project-select cockpit-conv-select" aria-label="切换本机会话" hidden></select>
+                  <button id="cockpit-new-session-btn" type="button" class="btn-subtle btn-sm" hidden>+ 新建会话</button>
+                  <button id="cockpit-mcp-btn" type="button" class="btn-subtle btn-sm">接入 MCP</button>
+                  <button id="cockpit-promote-btn" type="button" class="btn-subtle btn-sm">转为验收任务</button>
+                </div>
+              </div>
+
+              <div id="cockpit-guard-banner" class="guide-banner warn" hidden>
+                <span id="cockpit-guard-text"></span>
+                <label id="cockpit-paused-confirm-wrap" class="cockpit-confirm-check" hidden>
+                  <input id="cockpit-paused-confirm" type="checkbox">
+                  <span>我已确认额度可用，本次允许唤醒</span>
+                </label>
+              </div>
+
+              <div id="cockpit-feed" class="cockpit-feed" role="log" aria-live="polite"></div>
+
+              <form id="cockpit-send-form" class="cockpit-composer">
+                <textarea id="cockpit-input" rows="2" maxlength="8000" required placeholder="直接给当前模型发消息或追问，Ctrl+Enter 立即发送…"></textarea>
+                <div class="cockpit-composer-bar">
+                  <span id="cockpit-notice" class="live-notice" role="status" aria-live="polite"></span>
+                  <div class="composer-tools-right">
+                    <span class="shortcut-hint">Ctrl+Enter</span>
+                    <button id="cockpit-send-btn" type="submit" class="btn-primary btn-send">发送消息</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
 
         <!-- 主视图：任务中心 -->
         <section id="v1-tasks-panel" class="view-section" aria-label="任务中心">
@@ -479,6 +546,35 @@
         </aside>
       </div>
     </main>
+  </div>
+
+  <!-- MCP / 插件接入向导弹窗 -->
+  <div id="mcp-backdrop" class="modal-backdrop" hidden></div>
+  <div id="mcp-modal" class="mcp-dialog" role="dialog" aria-modal="true" aria-label="MCP 与插件接入配置" hidden>
+    <div class="drawer-head">
+      <div>
+        <h3>各客户端 MCP / 插件接入配置</h3>
+        <p class="muted">将下方配置填入已安装的 Antigravity、ChatGPT 或 DeepSeek Harness 即可实时接入本工作台。</p>
+      </div>
+      <button id="close-mcp-modal-btn" type="button" class="icon-only-btn" aria-label="关闭接入向导">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="mcp-body">
+      <div class="filter-pills" id="mcp-client-tabs" role="tablist">
+        <button type="button" class="filter-pill" data-mcp-tab="antigravity" aria-selected="true">Antigravity (Gemini + Claude)</button>
+        <button type="button" class="filter-pill" data-mcp-tab="chatgpt" aria-selected="false">ChatGPT</button>
+        <button type="button" class="filter-pill" data-mcp-tab="deepseek_harness" aria-selected="false">DeepSeek Harness</button>
+      </div>
+      <div id="mcp-tab-note" class="muted"></div>
+      <pre id="mcp-config-code" class="mcp-code"></pre>
+      <div class="mcp-foot">
+        <span id="mcp-copy-status" class="live-notice"></span>
+        <button id="mcp-copy-btn" type="button" class="btn-primary btn-sm">复制 MCP JSON 配置</button>
+      </div>
+    </div>
   </div>
 
   <!-- Raycast 风格快捷指令面板 (Ctrl+K) -->
