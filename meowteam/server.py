@@ -13,7 +13,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from .protocol import AGENTS, ROLES, Config, Decision, Submission, TaskInput, Verdict
+from .protocol import AGENTS, ROLES, ClaimRequest, Config, Decision, Submission, TaskInput, Verdict
 from .runner import GitWorkspace, MockAdapter, Runner
 from .store import Problem, Store
 
@@ -75,14 +75,19 @@ def actor(request):
     raise Problem(401, "本地角色访问令牌无效")
 
 
-async def payload(request, model):
-    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+async def payload(request, model, *, allow_empty=False):
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json" and not allow_empty:
         raise Problem(415, "请求正文需要 application/json")
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_BODY:
             raise Problem(413, "请求正文过大")
         data.extend(chunk)
+    if allow_empty and not data:
+        return model()
+    if media_type != "application/json":
+        raise Problem(415, "请求正文需要 application/json")
     try:
         return model.model_validate_json(data)
     except ValidationError as exc:
@@ -102,7 +107,7 @@ def integer(request, name, default, lower, upper):
     return value
 
 
-def build_app(data_dir: Path, config: Config, *, port=8765):
+def build_app(data_dir: Path, config: Config, *, port=8765, archive=False):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -112,19 +117,21 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
             app.state.tokens = credentials(data_dir / "roles.local.json")
             app.state.store = Store(data_dir / "meowteam.sqlite3")
             app.state.runner = Runner(app.state.store, GitWorkspace(data_dir), config, MockAdapter())
-            worker = asyncio.create_task(app.state.runner.worker())
+            worker = None if archive else asyncio.create_task(app.state.runner.worker())
             try:
                 yield
             finally:
-                worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker
+                if worker is not None:
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
 
     async def problem_handler(request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status)
 
     async def health(request):
-        return JSONResponse({"status": "ok", "mode": config.mode, "protocol_version": "1"})
+        return JSONResponse({"status": "ok", "mode": config.mode, "protocol_version": "1",
+                             **({"read_only": True} if archive else {})})
 
     async def whoami(request):
         return JSONResponse({"role": actor(request), "mode": config.mode})
@@ -179,8 +186,10 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
 
     async def claim(request):
         role = bridge_actor(request)
+        body = await payload(request, ClaimRequest, allow_empty=True)
         work = await asyncio.to_thread(
-            request.app.state.store.claim, role, config.bridge_lease_seconds, runner="bridge",
+            request.app.state.store.claim, role, config.bridge_lease_seconds,
+            runner="bridge", task_id=body.task_id,
         )
         if work is None:
             return Response(status_code=204)
@@ -228,6 +237,8 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
         origin = request.headers.get("origin")
         if host not in local or (origin is not None and origin != f"http://{host}"):
             return JSONResponse({"detail": "仅允许来自本地控制台的请求"}, status_code=403)
+        if archive and request.method not in {"GET", "HEAD"}:
+            return JSONResponse({"detail": "旧模拟任务归档只读。请在真实工作台发布新任务。"}, status_code=403)
         result = await call_next(request)
         result.headers["Cache-Control"] = "no-store"
         result.headers["X-Content-Type-Options"] = "nosniff"

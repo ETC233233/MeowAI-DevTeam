@@ -1,0 +1,231 @@
+"""Read-only quota observations with strict collector allowlist and window/TTL validation.
+
+Adapted from the unversioned P0 reference asset (E:/MeowAI-DevTeam/meowteam/quota_center.py)
+and hardened for Issue #11 + PR #12 review (B1, B3):
+- Collector source allowlist: only registered collector source IDs in
+  TRUSTED_COLLECTOR_SOURCES[pool] are accepted; arbitrary/manual/fixture sources
+  are marked `unverified` and fail closed.
+- Required windows: percentage pools require ALL declared windows (e.g. both
+  `five_hour_pct` and `weekly_pct`) to be present and valid; missing any required
+  window fails closed (`status="unknown"`).
+- Strict TTL / expires_at: if `ttl_seconds` or `expires_at` is explicitly provided
+  but invalid (0, negative, string, bool, > MAX_AGE_SECONDS, malformed ISO, or
+  non-positive window), fail closed (`status="invalid_ttl"`) with zero fallback.
+- Account sharing is NEVER read or trusted from observation JSON.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import math
+from pathlib import Path
+
+GROUPS = (
+    ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
+     "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
+    ("antigravity_claude_gpt", "Claude 与 GPT · 共享额度", "Antigravity", "Google AI Pro",
+     "Claude（按需逐单审批）、经 Owner 确认绑定关系的 Antigravity GPT",
+     "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
+    ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
+     "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
+    ("work_codex", "Work / Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
+     "OpenAI 账户用量读取", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
+    ("dot", "Dot · 独立额度", "OpenAI", "未核实", "Dot（协调入口）",
+     "未接入独立额度来源；不使用 Work / Codex 数字", ()),
+)
+
+MAX_AGE_SECONDS = 900
+
+# Controlled collector source registry (allowlist per pool).
+# Manual, fixture, self-reported, or arbitrary strings are rejected as unverified.
+TRUSTED_COLLECTOR_SOURCES = {
+    "gemini": frozenset({"collector:antigravity_usage"}),
+    "antigravity_claude_gpt": frozenset({"collector:antigravity_usage"}),
+    "deepseek": frozenset({"collector:deepseek_wallet"}),
+    "work_codex": frozenset({"collector:openai_usage"}),
+    "dot": frozenset(),
+}
+
+# Required metric fields per pool (all must be present and valid for status="snapshot").
+REQUIRED_FIELDS = {
+    "gemini": ("five_hour_pct", "weekly_pct"),
+    "antigravity_claude_gpt": ("five_hour_pct", "weekly_pct"),
+    "deepseek": ("balance_cny",),
+    "work_codex": ("five_hour_pct", "weekly_pct"),
+    "dot": (),
+}
+
+
+def _trusted_source(pool: str, raw) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned in TRUSTED_COLLECTOR_SOURCES.get(pool, frozenset()):
+        return cleaned
+    return None
+
+
+def _parse_iso(raw) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        stamp = datetime.fromisoformat(raw.strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return stamp
+
+
+def _valid_metric_value(value, unit: str) -> bool:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return False
+    upper = 100 if unit == "%" else 1_000_000_000
+    return 0 <= value <= upper
+
+
+def sign_observation(pool: str, row: dict, secret: bytes) -> str:
+    """Compute canonical HMAC-SHA256 signature for one pool observation row."""
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        raise ValueError("collector secret must be non-empty bytes")
+    payload = {"pool": pool, **{k: v for k, v in row.items() if k != "signature"}}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(bytes(secret), canonical, hashlib.sha256).hexdigest()
+
+
+def write_signed_observations(path: Path, observations: dict, secret: bytes) -> None:
+    """Trusted collector write helper: signs every pool row before writing JSON."""
+    signed = {}
+    for pool, row in observations.items():
+        if isinstance(row, dict):
+            signed[pool] = {**row, "signature": sign_observation(pool, row, secret)}
+        else:
+            signed[pool] = row
+    Path(path).write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+
+
+def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
+    if not secret:
+        return False
+    sig = row.get("signature")
+    if not isinstance(sig, str) or len(sig) != 64:
+        return False
+    try:
+        expected = sign_observation(pool, row, secret)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, sig)
+
+
+def read_quota_center(
+    path: Path,
+    *,
+    now: datetime | None = None,
+    collector_secret: bytes | None = None,
+) -> dict:
+    """Read and validate quota observations from disk (strictly fail-closed).
+
+    An observation is only trusted (`status="snapshot"`) when BOTH:
+    1. `source` is in `TRUSTED_COLLECTOR_SOURCES[pool]`, AND
+    2. `signature` verifies against `collector_secret` (HMAC-SHA256).
+    Unsigned raw JSON—even with a registered collector source string—is rejected as `unverified`.
+    """
+    now = datetime.now(timezone.utc) if now is None else now
+    try:
+        with Path(path).open("rb") as fd:
+            data = json.loads(fd.read(65536))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+
+    groups = []
+    for key, title, provider, plan, models, default_source_hint, fields in GROUPS:
+        row = data.get(key)
+        row = row if isinstance(row, dict) else {}
+
+        # Strict TTL validation: explicit but invalid ttl_seconds MUST reject (no fallback).
+        ttl_invalid = False
+        if "ttl_seconds" in row:
+            ttl_raw = row.get("ttl_seconds")
+            if (
+                type(ttl_raw) not in (int, float)
+                or not math.isfinite(ttl_raw)
+                or not (0 < ttl_raw <= MAX_AGE_SECONDS)
+            ):
+                ttl_invalid = True
+                ttl_seconds = None
+            else:
+                ttl_seconds = float(ttl_raw)
+        else:
+            ttl_seconds = float(MAX_AGE_SECONDS)
+
+        # Strict expires_at validation: explicit but malformed expires_at MUST reject.
+        expires_invalid = False
+        expires_dt = None
+        if "expires_at" in row:
+            expires_dt = _parse_iso(row.get("expires_at"))
+            if expires_dt is None:
+                expires_invalid = True
+
+        checked_dt = _parse_iso(row.get("checked_at"))
+        checked_iso = None
+        age = None
+        if checked_dt is not None:
+            delta = (now - checked_dt).total_seconds()
+            if delta >= 0:
+                checked_iso, age = checked_dt.isoformat(), delta
+
+        if expires_dt is not None and checked_dt is not None and expires_dt <= checked_dt:
+            expires_invalid = True
+
+        trusted_src = _trusted_source(key, row.get("source"))
+        sig_valid = _verify_signature(key, row, collector_secret)
+
+        metrics = []
+        valid_fields: set[str] = set()
+        for field, label, unit in fields:
+            value = row.get(field)
+            is_valid = checked_iso is not None and _valid_metric_value(value, unit)
+            if is_valid:
+                valid_fields.add(field)
+            metrics.append({
+                "label": label,
+                "unit": unit,
+                "value": value if is_valid else None,
+            })
+
+        required = REQUIRED_FIELDS.get(key, ())
+        has_all_required = bool(required) and all(f in valid_fields for f in required)
+
+        if ttl_invalid or expires_invalid:
+            status = "invalid_ttl"
+        elif not has_all_required:
+            status = "unknown"
+        elif trusted_src is None or not sig_valid:
+            status = "unverified"
+        elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
+            status = "historical"
+        else:
+            status = "snapshot"
+
+        expires_iso = expires_dt.isoformat() if expires_dt is not None else None
+        groups.append({
+            "id": key,
+            "title": title,
+            "provider": provider,
+            "plan": plan,
+            "models": models,
+            "source": trusted_src,
+            "source_hint": default_source_hint,
+            "checked_at": checked_iso if has_all_required else None,
+            "expires_at": expires_iso if has_all_required else None,
+            "ttl_seconds": ttl_seconds,
+            "status": status,
+            "metrics": metrics,
+        })
+    return {"groups": groups}

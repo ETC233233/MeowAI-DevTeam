@@ -1,0 +1,778 @@
+from dataclasses import dataclass
+from contextlib import closing
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+import httpx
+from pydantic import Field
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+from starlette.routing import Route
+
+from .private_directory import protect_directory, verify_role_file
+from .protocol import Agent, Decision, LongText, ShortText, StrictModel, TaskInput, Verdict
+from .quota_center import read_quota_center
+from .server import STATIC, Problem, integer, payload
+
+TID = re.compile(r"^[0-9a-f]{32}$")
+IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+COOKIE_NAME = "meow_hub_session"
+SESSION_TTL = 900
+IDEMPOTENCY_TTL = 86400
+IN_FLIGHT_STALE_SECONDS = 30
+
+
+def default_state_dir() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share"))
+    return base / "MeowAI" / "hub"
+
+
+def default_bootstrap_dir() -> Path:
+    return default_state_dir() / "bootstrap"
+
+
+@dataclass(frozen=True)
+class BridgeMount:
+    id: str
+    label: str
+    port: int
+    allowed: frozenset[Agent]
+    data_dir: Path | None = None
+
+    @property
+    def url(self) -> str:
+        if not 1024 <= self.port <= 65535:
+            raise ValueError("port")
+        return f"http://127.0.0.1:{self.port}"
+
+
+@dataclass(frozen=True)
+class RouteTarget:
+    bridge: str
+    assignee: Agent
+    requires_explicit_manual: bool = False
+
+
+MODEL_ROUTES: dict[str, RouteTarget] = {
+    "default": RouteTarget("neon", "gemini-neon"),
+    "neon": RouteTarget("neon", "gemini-neon"),
+    "gemini-neon": RouteTarget("neon", "gemini-neon"),
+    "hydrogen": RouteTarget("neon", "gemini-hydrogen"),
+    "gemini-hydrogen": RouteTarget("neon", "gemini-hydrogen"),
+    "claude": RouteTarget("neon", "claude"),
+    "deepseek": RouteTarget("deepseek", "deepseek", requires_explicit_manual=True),
+}
+
+
+@dataclass
+class HubSession:
+    session_id: str
+    role: str
+    csrf_token: str
+    expires_at: float
+
+
+class BootstrapExchange(StrictModel):
+    code: str = Field(min_length=16, max_length=256)
+
+
+class DispatchInput(StrictModel):
+    objective: ShortText
+    context: LongText | None = None
+    acceptance_criteria: list[ShortText] = Field(
+        default_factory=lambda: ["完成指定分析并提交可核查报告"],
+        min_length=1,
+        max_length=12,
+    )
+    model: str = Field(default="default", min_length=1, max_length=64)
+    explicit_manual: bool = False
+    complex_engineering: bool = False
+
+
+class OrgMemberInput(StrictModel):
+    member_id: ShortText
+    name: ShortText
+    model: ShortText
+    provider: ShortText = "unknown"
+    group_id: ShortText = "default"
+    role: ShortText = "member"
+    duties: LongText | None = None
+    capabilities: list[ShortText] = Field(default_factory=list)
+    permissions: list[ShortText] = Field(default_factory=list)
+    client_kind: str = ""
+    client_endpoint: str = ""
+    session_id: str = ""
+    pool_id: str = ""
+    status: str = "OFFLINE"
+
+
+class ApprovalInput(StrictModel):
+    assignee: ShortText
+    scope: ShortText = "claude"
+    ttl_seconds: int = Field(default=86400, ge=60, le=604800)
+    note: str = ""
+
+
+MOUNTS = (
+    BridgeMount("neon", "Gemini / Claude (8766)", 8766, frozenset({"gemini-neon", "gemini-hydrogen", "claude"})),
+    BridgeMount("deepseek", "DeepSeek (18765)", 18765, frozenset({"deepseek"})),
+)
+
+
+class DispatchDedupStore:
+    """Persistent idempotency store surviving session changes, restarts, and upstream 5xx."""
+
+    def __init__(self, db_path: Path):
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._path = db_path
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_dedup (
+                    idem_key TEXT PRIMARY KEY,
+                    req_hash TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    status_code INTEGER,
+                    response_json TEXT,
+                    updated_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+                """
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._path, timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def acquire(self, idem_key: str, req_hash: str) -> tuple[str, int, dict | None]:
+        now = time.time()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT req_hash, state, status_code, response_json, updated_at, expires_at "
+                "FROM dispatch_dedup WHERE idem_key = ?",
+                (idem_key,),
+            ).fetchone()
+            if row is not None:
+                stored_hash, state, status_code, response_json, updated_at, expires_at = row
+                if expires_at <= now:
+                    conn.execute("DELETE FROM dispatch_dedup WHERE idem_key = ?", (idem_key,))
+                else:
+                    if stored_hash != req_hash:
+                        conn.execute("ROLLBACK")
+                        return ("conflict", 409, None)
+                    if state == "completed":
+                        conn.execute("ROLLBACK")
+                        body = json.loads(response_json) if response_json else {}
+                        return ("completed", int(status_code or 201), body)
+                    if state == "ambiguous":
+                        conn.execute("ROLLBACK")
+                        return ("ambiguous", 409, None)
+                    if state == "in_flight":
+                        if now - float(updated_at) > IN_FLIGHT_STALE_SECONDS:
+                            conn.execute(
+                                "UPDATE dispatch_dedup SET state = 'ambiguous', updated_at = ? WHERE idem_key = ?",
+                                (now, idem_key),
+                            )
+                            conn.execute("COMMIT")
+                            return ("ambiguous", 409, None)
+                        conn.execute("ROLLBACK")
+                        return ("in_flight", 409, None)
+            conn.execute(
+                "INSERT INTO dispatch_dedup (idem_key, req_hash, state, status_code, response_json, updated_at, expires_at) "
+                "VALUES (?, ?, 'in_flight', NULL, NULL, ?, ?)",
+                (idem_key, req_hash, now, now + IDEMPOTENCY_TTL),
+            )
+            conn.execute("COMMIT")
+            return ("acquired", 0, None)
+
+    def complete(self, idem_key: str, status_code: int, body: dict) -> None:
+        now = time.time()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE dispatch_dedup SET state = 'completed', status_code = ?, response_json = ?, updated_at = ?, expires_at = ? "
+                "WHERE idem_key = ?",
+                (status_code, json.dumps(body, ensure_ascii=False), now, now + IDEMPOTENCY_TTL, idem_key),
+            )
+            conn.execute("COMMIT")
+
+    def mark_ambiguous(self, idem_key: str) -> None:
+        now = time.time()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE dispatch_dedup SET state = 'ambiguous', updated_at = ?, expires_at = ? WHERE idem_key = ?",
+                (now, now + IDEMPOTENCY_TTL, idem_key),
+            )
+            conn.execute("COMMIT")
+
+    def release(self, idem_key: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM dispatch_dedup WHERE idem_key = ?", (idem_key,))
+            conn.execute("COMMIT")
+
+
+def _load_leader_tokens(
+    mounts,
+    explicit_tokens: dict[str, str] | None,
+    *,
+    require_default_leader: bool = True,
+) -> dict[str, str]:
+    if explicit_tokens is not None:
+        loaded = dict(explicit_tokens)
+    else:
+        loaded = {}
+        for m in mounts:
+            if m.data_dir is None:
+                continue
+            roles_file = m.data_dir / "roles.local.json"
+            if not roles_file.exists():
+                continue
+            verify_role_file(roles_file)
+            data = json.loads(roles_file.read_text(encoding="utf-8"))
+            tok = data.get("leader") if isinstance(data, dict) else None
+            if isinstance(tok, str) and tok.isascii() and len(tok) >= 32:
+                loaded[m.id] = tok
+    if require_default_leader:
+        default_bridge = MODEL_ROUTES["default"].bridge
+        tok = loaded.get(default_bridge)
+        if not isinstance(tok, str) or not tok.isascii() or len(tok) < 32:
+            raise RuntimeError(f"默认队列 {default_bridge} 缺少有效的 leader 角色配置，拒绝静默启动")
+    return loaded
+
+
+def build_hub(
+    mounts=MOUNTS,
+    *,
+    port: int = 8770,
+    transport=None,
+    bridge_tokens: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    bootstrap_dir: Path | None = None,
+    require_default_leader: bool = True,
+    collector_secret: bytes | None = None,
+):
+    by_id = {m.id: m for m in mounts}
+    leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
+    hub_state_dir = state_dir or default_state_dir()
+    otp_dir = bootstrap_dir or (hub_state_dir / "bootstrap")
+    protect_directory(hub_state_dir)
+    protect_directory(otp_dir)
+    dedup = DispatchDedupStore(hub_state_dir / "dispatch_idempotency.sqlite3")
+    sessions: dict[str, HubSession] = {}
+    effective_collector_secret = collector_secret
+    if effective_collector_secret is None:
+        raw_secret = os.environ.get("MEOWTEAM_COLLECTOR_SECRET", "").strip()
+        if raw_secret:
+            effective_collector_secret = raw_secret.encode("utf-8")
+    gate_enabled = os.environ.get("MEOW_HUB_BUDGET_GATE", "1") != "0"
+    gate = None
+    org = None
+    if gate_enabled:
+        from .budget import BudgetGate
+        from .org import OrgStore
+
+        gate = BudgetGate(
+            hub_state_dir / "budget.sqlite3",
+            hub_state_dir / "quota-observations.json",
+            collector_secret=effective_collector_secret,
+        )
+        org = OrgStore(hub_state_dir / "org.sqlite3")
+
+    def mount(r: Request) -> BridgeMount:
+        m = by_id.get(r.path_params["bridge"])
+        if not m:
+            raise Problem(404, "目标桥不存在")
+        return m
+
+    def resolve_auth(r: Request) -> tuple[str, HubSession | None]:
+        auth = r.headers.get("authorization", "")
+        if auth:
+            s, _, t = auth.partition(" ")
+            if s.lower() != "bearer" or not t or not t.isascii():
+                raise Problem(401, "需要该桥令牌")
+            return auth, None
+        sid = r.cookies.get(COOKIE_NAME)
+        if sid:
+            sess = sessions.get(sid)
+            if not sess or sess.expires_at <= time.time():
+                sessions.pop(sid, None)
+                raise Problem(401, "本机会话已失效或未登录")
+            if r.method not in {"GET", "HEAD", "OPTIONS"}:
+                csrf = r.headers.get("x-csrf-token", "")
+                if not csrf or not secrets.compare_digest(csrf, sess.csrf_token):
+                    raise Problem(403, "CSRF 校验失败")
+            return "", sess
+        raise Problem(401, "需要认证（本机会话或桥令牌）")
+
+    def bridge_auth_for(m: BridgeMount, bearer: str, sess: HubSession | None) -> str:
+        if bearer:
+            return bearer
+        if sess is None:
+            raise Problem(401, "未认证")
+        tok = leader_tokens.get(m.id)
+        if not tok:
+            raise Problem(503, f"桥 {m.id} 未配置本机 Leader 会话令牌")
+        return f"Bearer {tok}"
+
+    async def fwd_raw(m: BridgeMount, method: str, path: str, auth: str, *, body=None, params=None, check: bool = True) -> tuple[int, dict]:
+        try:
+            async with httpx.AsyncClient(base_url=m.url, timeout=10, trust_env=False, follow_redirects=False, transport=transport) as c:
+                if check:
+                    h = await c.get("/health")
+                    identity = h.json() if h.status_code == 200 else {}
+                    if (
+                        not isinstance(identity, dict)
+                        or identity.get("mode") != "bridge"
+                        or identity.get("read_only")
+                        or identity.get("protocol_version") != "1"
+                    ):
+                        raise Problem(409, f"桥 {m.id} 不是可写 bridge")
+                res = await c.request(method, path, headers={"Authorization": auth}, json=body, params=params)
+                if res.is_redirect:
+                    raise Problem(502, "真实桥返回意外跳转，未跟随")
+                data = res.json() if res.content else {}
+        except Problem:
+            raise
+        except (httpx.HTTPError, ValueError) as e:
+            raise Problem(502, f"桥 {m.id} 不可达或响应无效；请先查任务列表，不要重复提交") from e
+        return res.status_code, data
+
+    async def fwd(m: BridgeMount, method: str, path: str, auth: str, *, body=None, params=None, check: bool = True):
+        status_code, data = await fwd_raw(m, method, path, auth, body=body, params=params, check=check)
+        return JSONResponse(data, status_code=status_code)
+
+    async def exchange_session(r: Request):
+        body = await payload(r, BootstrapExchange)
+        code_hash = hashlib.sha256(body.code.encode("utf-8")).hexdigest()
+        otp_file = otp_dir / f"{code_hash}.json"
+        used_file = otp_dir / f"{code_hash}.used"
+        try:
+            otp_file.rename(used_file)
+        except FileNotFoundError as exc:
+            raise Problem(401, "引导码无效或已使用") from exc
+        try:
+            record = json.loads(used_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Problem(401, "引导码无效") from exc
+        finally:
+            used_file.unlink(missing_ok=True)
+        if not isinstance(record, dict) or float(record.get("expires_at", 0)) <= time.time():
+            raise Problem(401, "引导码已过期")
+        if record.get("role") != "leader":
+            raise Problem(403, "本机引导仅允许签发 leader 会话")
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        sessions[sid] = HubSession(session_id=sid, role="leader", csrf_token=csrf, expires_at=time.time() + SESSION_TTL)
+        res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": SESSION_TTL})
+        res.set_cookie(COOKIE_NAME, sid, max_age=SESSION_TTL, httponly=True, samesite="strict", path="/")
+        return res
+
+    async def session_info(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "当前未使用本机会话")
+        return JSONResponse(
+            {
+                "authenticated": True,
+                "role": sess.role,
+                "csrf_token": sess.csrf_token,
+                "expires_in": int(max(0, sess.expires_at - time.time())),
+            }
+        )
+
+    async def quota_center(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "需要本机授权会话")
+        data = read_quota_center(
+            hub_state_dir / "quota-observations.json",
+            collector_secret=effective_collector_secret,
+        )
+        if gate is not None:
+            data["budget"] = gate.budget_view()
+        return JSONResponse(data)
+
+    async def logout(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is not None:
+            sessions.pop(sess.session_id, None)
+        res = JSONResponse({"authenticated": False})
+        res.delete_cookie(COOKIE_NAME, path="/")
+        return res
+
+    async def bridges(_):
+        return JSONResponse(
+            {
+                "mode": "unified_bridge",
+                "bridges": [{"id": m.id, "label": m.label, "allowed_assignees": sorted(m.allowed)} for m in mounts],
+            }
+        )
+
+    async def merged_tasks(r: Request):
+        bearer, sess = resolve_auth(r)
+        limit = integer(r, "limit", 40, 1, 100)
+        before = integer(r, "before", 2**63 - 1, 1, 2**63 - 1)
+        all_tasks: list[dict] = []
+        errors: list[dict] = []
+        for m in mounts:
+            try:
+                auth = bridge_auth_for(m, bearer, sess)
+                status_code, data = await fwd_raw(
+                    m, "GET", "/api/v1/tasks", auth, params={"limit": limit, "before": before}, check=True
+                )
+                if status_code != 200 or not isinstance(data, dict):
+                    detail = data.get("detail", "查询失败") if isinstance(data, dict) else "查询失败"
+                    errors.append({"bridge": m.id, "label": m.label, "status": status_code, "detail": detail})
+                    continue
+                for item in data.get("tasks", []):
+                    if isinstance(item, dict):
+                        all_tasks.append({**item, "bridge": m.id, "bridge_label": m.label})
+            except Problem as exc:
+                errors.append({"bridge": m.id, "label": m.label, "status": exc.status, "detail": exc.detail})
+        all_tasks.sort(key=lambda t: (str(t.get("updated_at", "")), str(t.get("task_id", ""))), reverse=True)
+        return JSONResponse({"tasks": all_tasks[:limit], "errors": errors, "partial_failure": bool(errors)})
+
+    async def dispatch(r: Request):
+        bearer, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "新版派单只接受已授权本机会话")
+        if os.environ.get("MEOW_HUB_DISPATCH_PAUSED") == "1":
+            raise Problem(503, "派单已暂停（MEOW_HUB_DISPATCH_PAUSED=1），请先恢复")
+        idem_key = r.headers.get("idempotency-key")
+        if not idem_key or not IDEMPOTENCY_KEY.fullmatch(idem_key):
+            raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
+        body = await payload(r, DispatchInput)
+        key = body.model.strip().lower()
+        if key == "codex":
+            raise Problem(403, "Codex 自动派单尚未验证，暂不开放")
+        target = MODEL_ROUTES.get(key)
+        if target is None:
+            raise Problem(422, f"未知模型路由: {body.model}")
+        if target.requires_explicit_manual and not body.explicit_manual:
+            raise Problem(403, f"{target.assignee} 必须显式手动选择后才能派发")
+        m = by_id.get(target.bridge)
+        if m is None:
+            raise Problem(404, "目标桥不存在")
+        spec = TaskInput(
+            objective=body.objective,
+            context=body.context or body.objective,
+            acceptance_criteria=body.acceptance_criteria,
+            assignee=target.assignee,
+            risk="low",
+            operation="analysis",
+            complex_engineering=body.complex_engineering,
+            mock_request_decision=False,
+        )
+        if spec.assignee == "claude" and not spec.complex_engineering:
+            raise Problem(403, "派发 Claude 必须开启 complex_engineering 并经 Owner 审批")
+        req_hash = hashlib.sha256(spec.model_dump_json().encode("utf-8")).hexdigest()
+        outcome, cached_status, cached_body = dedup.acquire(idem_key, req_hash)
+        if outcome == "conflict":
+            raise Problem(409, "幂等键冲突，请求内容不一致")
+        if outcome == "in_flight":
+            raise Problem(409, "同一任务正在派发，请勿重复提交")
+        if outcome == "ambiguous":
+            raise Problem(409, "上次派发结果未明，禁止重复提交；请先刷新任务列表确认后再用新 Idempotency-Key")
+        if outcome == "completed":
+            return JSONResponse(cached_body, status_code=cached_status)
+        reservation_id = None
+        if gate is not None:
+            decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
+            if not decision.get("allow"):
+                dedup.release(idem_key)
+                return JSONResponse(
+                    {"detail": decision.get("reason") or "额度门禁拒绝", "code": decision.get("code"), "gate": decision},
+                    status_code=403,
+                )
+            reservation_id = decision.get("reservation_id")
+        try:
+            auth = bridge_auth_for(m, bearer, sess)
+            status_code, data = await fwd_raw(m, "POST", "/api/v1/tasks", auth, body=spec.model_dump(mode="json"), check=True)
+        except Problem as exc:
+            if reservation_id:
+                gate.release(reservation_id, reason=exc.detail)
+            if exc.status >= 500:
+                dedup.mark_ambiguous(idem_key)
+            else:
+                dedup.release(idem_key)
+            raise
+        if status_code >= 500:
+            if reservation_id:
+                gate.release(reservation_id, reason="upstream_5xx")
+            dedup.mark_ambiguous(idem_key)
+            raise Problem(502, f"桥 {m.id} 返回上游错误({status_code})；结果未明，请先查任务列表")
+        if status_code >= 400:
+            if reservation_id:
+                gate.release(reservation_id, reason="upstream_4xx")
+            dedup.release(idem_key)
+            return JSONResponse(data, status_code=status_code)
+        if reservation_id:
+            gate.commit(reservation_id)
+        dedup.complete(idem_key, status_code, data)
+        return JSONResponse(data, status_code=status_code)
+
+    def owner_only(bearer: str, sess: HubSession | None) -> None:
+        if sess is not None:
+            raise Problem(403, "该操作仅限 Owner 令牌，禁止使用本机会话")
+        if not bearer:
+            raise Problem(401, "需要 Owner 令牌")
+
+    async def budget_preflight(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "需要本机授权会话")
+        if gate is None:
+            raise Problem(503, "额度门禁未启用（MEOW_HUB_BUDGET_GATE=0）")
+        assignee = r.query_params.get("assignee", "").strip()
+        if not assignee:
+            raise Problem(422, "缺少 assignee")
+        est_raw = r.query_params.get("estimated_cost")
+        try:
+            estimated = float(est_raw) if est_raw not in (None, "") else None
+        except ValueError as exc:
+            raise Problem(422, "estimated_cost 必须是数字") from exc
+        model = r.query_params.get("model", "").strip()
+        return JSONResponse(gate.preflight(assignee=assignee, model=model, estimated_cost=estimated))
+
+    async def queue_preflight(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "需要本机授权会话")
+        rows = []
+        for m in mounts:
+            try:
+                status_code, data = await fwd_raw(m, "GET", "/health", bridge_auth_for(m, "", sess), check=False)
+                healthy = status_code == 200 and isinstance(data, dict) and data.get("mode") == "bridge"
+                rows.append({"id": m.id, "healthy": healthy, "detail": None if healthy else data})
+            except Problem as exc:
+                rows.append({"id": m.id, "healthy": False, "detail": exc.detail})
+        return JSONResponse(
+            {
+                "read_only": True,
+                "gate_enabled": gate is not None,
+                "dispatch_paused": os.environ.get("MEOW_HUB_DISPATCH_PAUSED") == "1",
+                "bridges": rows,
+            }
+        )
+
+    async def org_tree(r: Request):
+        _, sess = resolve_auth(r)
+        if sess is None:
+            raise Problem(401, "需要本机授权会话")
+        if org is None:
+            raise Problem(503, "组织模型未启用")
+        return JSONResponse(org.tree())
+
+    async def org_member_create(r: Request):
+        bearer, sess = resolve_auth(r)
+        owner_only(bearer, sess)
+        if org is None:
+            raise Problem(503, "组织模型未启用")
+        body = await payload(r, OrgMemberInput)
+        try:
+            if body.group_id:
+                org.upsert_group(body.group_id, body.group_id)
+            member = org.upsert_member(
+                body.member_id,
+                body.name,
+                body.model,
+                body.provider,
+                body.group_id,
+                body.role,
+                duties=body.duties or "",
+                capabilities=body.capabilities,
+                permissions=body.permissions,
+                client_kind=body.client_kind,
+                client_endpoint=body.client_endpoint,
+                session_id=body.session_id,
+                pool_id=body.pool_id,
+                status=body.status,
+            )
+        except (ValueError, KeyError) as exc:
+            raise Problem(422, str(exc)) from exc
+        return JSONResponse(member or {"member_id": body.member_id}, status_code=201)
+
+    async def approvals_create(r: Request):
+        bearer, sess = resolve_auth(r)
+        owner_only(bearer, sess)
+        if gate is None:
+            raise Problem(503, "额度门禁未启用")
+        body = await payload(r, ApprovalInput)
+        try:
+            record = gate.register_approval(
+                assignee=body.assignee, approver="owner", scope=body.scope, ttl_seconds=body.ttl_seconds, note=body.note
+            )
+        except (ValueError, KeyError) as exc:
+            raise Problem(422, str(exc)) from exc
+        return JSONResponse(record or {"assignee": body.assignee}, status_code=201)
+
+    async def me(r: Request):
+        bearer, sess = resolve_auth(r)
+        m = mount(r)
+        return await fwd(m, "GET", "/api/v1/me", bridge_auth_for(m, bearer, sess), check=True)
+
+    async def tasks(r: Request):
+        bearer, sess = resolve_auth(r)
+        m = mount(r)
+        a = bridge_auth_for(m, bearer, sess)
+        if r.method == "POST":
+            if sess is not None:
+                raise Problem(403, "本机会话禁止直接调用旧桥派单接口，请使用 /api/hub/dispatch")
+            sp = await payload(r, TaskInput)
+            if sp.mock_request_decision:
+                raise Problem(403, "禁止模拟决策")
+            if sp.assignee not in m.allowed:
+                raise Problem(403, f"桥 {m.id} 不允许派给 {sp.assignee}")
+            if sp.operation != "analysis":
+                raise Problem(403, "仅允许 analysis")
+            return await fwd(m, "POST", "/api/v1/tasks", a, body=sp.model_dump(mode="json"), check=True)
+        return await fwd(
+            m,
+            "GET",
+            "/api/v1/tasks",
+            a,
+            params={"limit": integer(r, "limit", 40, 1, 100), "before": integer(r, "before", 2**63 - 1, 1, 2**63 - 1)},
+        )
+
+    async def detail(r: Request):
+        bearer, sess = resolve_auth(r)
+        m, tid = mount(r), r.path_params["task_id"]
+        if not TID.fullmatch(tid):
+            raise Problem(422, "无效 task_id")
+        return await fwd(m, "GET", f"/api/v1/tasks/{tid}", bridge_auth_for(m, bearer, sess))
+
+    async def events(r: Request):
+        bearer, sess = resolve_auth(r)
+        m, tid = mount(r), r.path_params["task_id"]
+        if not TID.fullmatch(tid):
+            raise Problem(422, "无效 task_id")
+        return await fwd(
+            m,
+            "GET",
+            f"/api/v1/tasks/{tid}/events",
+            bridge_auth_for(m, bearer, sess),
+            params={"after": integer(r, "after", 0, 0, 2**63 - 1), "limit": integer(r, "limit", 40, 1, 200)},
+        )
+
+    async def verdict(r: Request):
+        bearer, sess = resolve_auth(r)
+        m, tid, st = mount(r), r.path_params["task_id"], r.path_params["stage"]
+        if not TID.fullmatch(tid) or st not in {"execution", "review", "merge"}:
+            raise Problem(404, "无效路径")
+        if sess is not None and st in {"execution", "merge"}:
+            raise Problem(403, "Owner 审批阶段禁止使用本机会话，请使用 Owner 令牌")
+        b = await payload(r, Verdict)
+        return await fwd(
+            m, "POST", f"/api/v1/tasks/{tid}/verdict/{st}", bridge_auth_for(m, bearer, sess), body=b.model_dump(mode="json"), check=True
+        )
+
+    async def decide(r: Request):
+        bearer, sess = resolve_auth(r)
+        m, tid = mount(r), r.path_params["task_id"]
+        if not TID.fullmatch(tid):
+            raise Problem(422, "无效 task_id")
+        b = await payload(r, Decision)
+        return await fwd(
+            m, "POST", f"/api/v1/tasks/{tid}/decision", bridge_auth_for(m, bearer, sess), body=b.model_dump(mode="json"), check=True
+        )
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            if gate is not None:
+                gate.close()
+            if org is not None:
+                org.close()
+
+    app = Starlette(
+        exception_handlers={Problem: lambda _, e: JSONResponse({"detail": e.detail}, status_code=e.status)},
+        lifespan=lifespan,
+        routes=[
+            Route("/", lambda _: FileResponse(STATIC / "workbench.html")),
+            Route("/legacy", lambda _: FileResponse(STATIC / "index.html")),
+            Route("/workbench.js", lambda _: FileResponse(STATIC / "workbench.js", media_type="text/javascript")),
+            Route("/workbench.css", lambda _: FileResponse(STATIC / "workbench.css", media_type="text/css")),
+            Route("/app.js", lambda _: FileResponse(STATIC / "app.js", media_type="text/javascript")),
+            Route("/style.css", lambda _: FileResponse(STATIC / "style.css", media_type="text/css")),
+            Route("/api/hub/session/exchange", exchange_session, methods=["POST"]),
+            Route("/api/hub/session", session_info, methods=["GET"]),
+            Route("/api/hub/quotas", quota_center, methods=["GET"]),
+            Route("/api/hub/session/logout", logout, methods=["POST"]),
+            Route("/api/hub/tasks", merged_tasks, methods=["GET"]),
+            Route("/api/hub/dispatch", dispatch, methods=["POST"]),
+            Route("/api/hub/bridges", bridges),
+            Route("/api/hub/budget/preflight", budget_preflight, methods=["GET"]),
+            Route("/api/hub/queue/preflight", queue_preflight, methods=["GET"]),
+            Route("/api/hub/org", org_tree, methods=["GET"]),
+            Route("/api/hub/org/members", org_member_create, methods=["POST"]),
+            Route("/api/hub/approvals", approvals_create, methods=["POST"]),
+            Route("/api/hub/{bridge}/me", me),
+            Route("/api/hub/{bridge}/tasks", tasks, methods=["GET", "POST"]),
+            Route("/api/hub/{bridge}/tasks/{task_id}", detail),
+            Route("/api/hub/{bridge}/tasks/{task_id}/events", events),
+            Route("/api/hub/{bridge}/tasks/{task_id}/verdict/{stage}", verdict, methods=["POST"]),
+            Route("/api/hub/{bridge}/tasks/{task_id}/decision", decide, methods=["POST"]),
+        ],
+    )
+    local = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    async def guard(req: Request, call_next):
+        h, o = req.headers.get("host"), req.headers.get("origin")
+        sfs = req.headers.get("sec-fetch-site")
+        if (
+            h not in local
+            or (o is not None and o != f"http://{h}")
+            or (req.method not in {"GET", "HEAD", "OPTIONS"} and o != f"http://{h}")
+            or (req.url.path.startswith("/api/") and sfs is not None and sfs not in {"same-origin", "none"})
+        ):
+            return JSONResponse({"detail": "仅限本机同源"}, status_code=403)
+        res = await call_next(req)
+        res.headers["Cache-Control"] = "no-store"
+        res.headers["X-Content-Type-Options"] = "nosniff"
+        res.headers["Referrer-Policy"] = "no-referrer"
+        res.headers["Content-Security-Policy"] = (
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        )
+        return res
+
+    app.state.gate = gate
+    app.state.org = org
+    app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
+    return app
+
+
+def main():
+    import uvicorn
+
+    from dataclasses import replace
+
+    mounts = []
+    for mount in MOUNTS:
+        configured = os.environ.get(f"MEOW_HUB_{mount.id.upper()}_DATA_DIR")
+        if configured:
+            directory = Path(configured)
+            if not directory.is_absolute() or ".." in directory.parts:
+                raise ValueError("An explicit absolute bridge data directory is required")
+            mount = replace(mount, data_dir=directory)
+        mounts.append(mount)
+    uvicorn.run(build_hub(tuple(mounts)), host="127.0.0.1", port=8770, access_log=False)
+
+
+if __name__ == "__main__":
+    main()

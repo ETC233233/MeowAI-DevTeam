@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)]
 LongText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+Identifier = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 Agent = Literal["codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude"]
 AGENTS = ("codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude")
 ROLES = ("owner", "leader", *AGENTS)
@@ -12,6 +13,10 @@ ROLES = ("owner", "leader", *AGENTS)
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class ClaimRequest(StrictModel):
+    task_id: Identifier | None = None
 
 
 class TaskInput(StrictModel):

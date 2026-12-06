@@ -20,9 +20,10 @@ WAKE_EVENT_TYPES = frozenset({"task.assigned", "execution.verdict", "decision.an
 
 
 def build_wake_message(task_id: str, role: str) -> str:
+    namespace = "meowai-hydrogen_platform" if role == "gemini-hydrogen" else "meowai-team_platform"
     return (
         f"MeowAI 新任务已入队：task_id={task_id}（assignee={role}）。"
-        "请只通过 meowai-team_platform MCP 查询该任务，确认状态为 queued 且分配给 "
+        f"请只通过 {namespace} MCP 查询该任务，确认状态为 queued 且分配给 "
         f"{role} 后领取并按验收标准提交报告；若已有报告则只核对不重复提交。"
     )
 
