@@ -1,119 +1,618 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="porcelain" data-accent="indigo" data-layout="balanced" data-density="comfortable" data-font="normal" data-tech="off">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MeowAI 工作台</title>
+  <title>MeowAI 工作室</title>
   <link rel="stylesheet" href="/workbench.css">
   <script src="/workbench.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="hdr">
-      <div>
-        <h1>MeowAI 工作台</h1>
-        <p class="meta">一句话派单 · 统一查看真实进度与结果</p>
-      </div>
-      <span id="conn" class="pill">连接中</span>
-    </header>
+  <div class="ambient-glow" aria-hidden="true"></div>
 
-    <section id="unlock-card" class="panel unlock" aria-label="本机解锁提示" hidden>
-      <h2>需要先解锁本机工作台</h2>
-      <p id="unlock-reason">尚未建立本机授权会话。请通过本机 <code>Start-MeowAI.cmd</code> 打开已授权链接，无需手动粘贴令牌。</p>
-      <div class="row">
-        <button id="retry-auth" type="button">重新检查会话</button>
+  <!-- 顶部极简导航栏 -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 5.5c-4.4 0-7.8 2.8-7.8 7 0 3.4 2.7 6 7.8 6s7.8-2.6 7.8-6c0-4.2-3.4-7-7.8-7Z"/>
+          <path d="M6.2 7.2 4.8 3.6 9.1 5.6"/>
+          <path d="M17.8 7.2 19.2 3.6 14.9 5.6"/>
+          <circle cx="9.2" cy="12.2" r="1" fill="currentColor" stroke="none"/>
+          <circle cx="14.8" cy="12.2" r="1" fill="currentColor" stroke="none"/>
+        </svg>
       </div>
-      <details class="recovery">
-        <summary>高级 / 故障恢复（旧版入口）</summary>
-        <p class="meta">仅在排障或 Owner 本人逐单审批时使用，本页不保存任何角色令牌：</p>
-        <div class="row">
-          <a href="http://127.0.0.1:8766/">旧版 Gemini / Claude 入口（8766）</a>
-          <a href="http://127.0.0.1:18765/">旧版 DeepSeek 入口（18765）</a>
+      <span id="brand-name-display" class="brand-name">MeowAI 工作室</span>
+      <span class="topbar-sep" aria-hidden="true">/</span>
+      <span id="conn" class="status-chip">
+        <span class="pulse-dot" aria-hidden="true"></span>
+        <span id="conn-label">连接中</span>
+      </span>
+    </div>
+
+    <!-- Raycast 风格快捷命令入口 -->
+    <button id="open-cmd-btn" type="button" class="cmd-trigger" title="打开快捷指令面板（Ctrl+K）">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+      </svg>
+      <span>快速搜索、切换主题或套用模板…</span>
+      <kbd>Ctrl K</kbd>
+    </button>
+
+    <div class="topbar-right">
+      <div class="segmented" role="group" aria-label="布局模式切换">
+        <button type="button" class="seg-btn" data-set-layout="focus" aria-pressed="false" title="专注模式：隐藏侧栏">专注</button>
+        <button type="button" class="seg-btn" data-set-layout="balanced" aria-pressed="true" title="标准双栏：清爽宽敞">双栏</button>
+        <button type="button" class="seg-btn" data-set-layout="studio" aria-pressed="false" title="全景三栏：完整监控">全景</button>
+      </div>
+      <button id="theme-quick-btn" type="button" class="ghost-btn" title="快速切换明暗主题">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <span id="theme-quick-label">瓷白</span>
+      </button>
+      <button id="open-customizer-btn" type="button" class="ghost-btn accent-outline">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>
+          <circle cx="9" cy="6" r="2" fill="var(--surface)"/><circle cx="15" cy="12" r="2" fill="var(--surface)"/><circle cx="11" cy="18" r="2" fill="var(--surface)"/>
+        </svg>
+        <span>界面工坊</span>
+      </button>
+      <button id="v1-refresh" type="button" class="icon-only-btn" title="刷新最新状态" aria-label="刷新最新状态">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
+      <a class="legacy-link tech-only" href="/legacy">旧版</a>
+    </div>
+  </header>
+
+  <!-- 未解锁提示页 -->
+  <section id="unlock-card" class="unlock-stage" aria-label="本机解锁提示" hidden>
+    <div class="unlock-card">
+      <div class="unlock-icon" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+        </svg>
+      </div>
+      <h2>先解锁你的本机工作台</h2>
+      <p id="unlock-reason" class="muted">当前尚未建立本机授权会话。双击电脑上的 <code>Start-MeowAI.cmd</code> 即可一键打开，无需手动输入密码。</p>
+      <div class="unlock-actions">
+        <button id="retry-auth" type="button" class="btn-primary">重新检查登录</button>
+        <a class="btn-subtle" href="/legacy">前往旧版页面</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 主工作区壳层 -->
+  <div id="workbench" class="app-shell" hidden>
+    <!-- 左侧安静导航栏（无嵌套卡片边框） -->
+    <aside id="left-rail" class="sidebar">
+      <div class="sidebar-group">
+        <div class="sidebar-label">工作区</div>
+        <nav class="nav-list" role="tablist" aria-label="主界面切换">
+          <button id="nav-v1" type="button" class="nav-link" role="tab" aria-selected="true" data-view="v1">
+            <span class="nav-link-main">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l1.9 4.9L19 9.8l-5.1 1.9L12 16.6l-1.9-4.9L5 9.8l5.1-1.9Z"/>
+              </svg>
+              <span>任务中心</span>
+            </span>
+            <span id="nav-v1-count" class="count-badge">0</span>
+          </button>
+          <button id="nav-quota" type="button" class="nav-link" role="tab" aria-selected="false" data-view="quota">
+            <span class="nav-link-main">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+              </svg>
+              <span>套餐与额度</span>
+            </span>
+          </button>
+          <button id="nav-legacy-queue" type="button" class="nav-link" role="tab" aria-selected="false" data-view="bridge">
+            <span class="nav-link-main">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/>
+              </svg>
+              <span>历史双桥</span>
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-divider"></div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-label-row">
+          <span class="sidebar-label">当前项目</span>
+          <button id="sidebar-manage-projects" type="button" class="text-link">管理</button>
         </div>
-      </details>
-    </section>
+        <div id="active-project-summary" class="project-pill-card"></div>
+      </div>
 
-    <div id="workbench" hidden>
-      <section id="partial-banner" class="panel warn-banner" role="alert" hidden></section>
+      <div class="sidebar-divider"></div>
 
-      <details class="panel" id="team-overview">
-        <summary><strong>团队状态</strong></summary>
-        <p class="meta">任务数取自当前工作台最近任务，不代表厂商用量。</p>
-        <p class="meta" id="team-note">等待读取最近任务…</p>
-        <ul id="team-members"></ul>
-      </details>
+      <div class="sidebar-group">
+        <div class="sidebar-label">AI 协作团队</div>
+        <ul class="team-list" id="v1-roster-list">
+          <li>
+            <span class="member-name"><span class="dot dot-ok"></span>Gemini Neon</span>
+            <span class="member-role ok">主力执行</span>
+          </li>
+          <li>
+            <span class="member-name"><span class="dot dot-idle"></span>Gemini Hydrogen</span>
+            <span class="member-role">待命</span>
+          </li>
+          <li>
+            <span class="member-name"><span class="dot dot-accent"></span>GPT-6.2 Sol</span>
+            <span class="member-role">规划把关</span>
+          </li>
+          <li>
+            <span class="member-name"><span class="dot dot-off"></span>Claude 5.5</span>
+            <span class="member-role off">本周暂停</span>
+          </li>
+        </ul>
+      </div>
 
-      <details class="panel" id="quota-center" open>
-        <summary><strong>额度中心</strong></summary>
-        <p class="meta">按实际套餐和共享额度组显示。这里是只读快照，不参与派单；历史读数不代表当前额度。</p>
-        <div class="row"><p class="meta" id="quota-status" role="status">等待读取额度…</p><button class="secondary" id="quota-refresh" type="button">刷新工作台快照</button></div>
-        <div class="quota-grid" id="quota-groups"></div>
-      </details>
+      <div class="sidebar-footer">
+        <button id="sidebar-customize-btn" type="button" class="sidebar-footer-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+          </svg>
+          <span>自定义外观与模块</span>
+        </button>
+      </div>
+    </aside>
 
-      <section class="panel hero" aria-label="快捷派单">
-        <form id="quick-form">
-          <label for="quick-objective">一句话描述任务</label>
-          <div class="quick-row">
-            <textarea id="quick-objective" name="objective" rows="2" required maxlength="600"
-              placeholder="例如：审查导航栏在 390px 窄屏下的换行问题（Ctrl/Cmd + Enter 发送）"></textarea>
-            <button id="quick-submit" type="submit">派发任务</button>
-          </div>
-          <p class="meta">默认交给 Gemini Neon。DeepSeek 需要手动唤醒；Claude 按需审批；Codex 暂停派单。</p>
-          <details id="advanced-box" class="advanced">
-            <summary>高级选项（可选：补充说明 / 验收标准 / 指定模型）</summary>
-            <div class="adv-stack">
-              <label>补充上下文（可选）
-                <textarea name="context" rows="2" maxlength="12000" placeholder="可留空，由后端补全默认约束"></textarea>
-              </label>
-              <label>验收标准（可选，每行一项）
-                <textarea name="criteria" rows="2" placeholder="可留空"></textarea>
-              </label>
-              <label>执行模型（默认交给后端路由）
-                <select id="model-select" name="model">
-                  <option value="default" selected>自动分配（默认 Gemini Neon）</option>
-                  <option value="gemini-neon">Gemini Neon · 自动唤醒</option>
-                  <option value="gemini-hydrogen">Gemini Hydrogen · 自动唤醒</option>
-                  <option value="deepseek">DeepSeek · 手动唤醒</option>
-                  <option value="claude">Claude Sonnet · 按需使用，逐单审批</option>
-                  <option value="codex" disabled>Codex · 额度不足时暂停</option>
-                </select>
-              </label>
-              <div class="checks">
-                <label id="manual-wrap" hidden><input type="checkbox" name="explicitManual">我会到原 DeepSeek Harness 会话启动这张任务</label>
-                <label><input type="checkbox" name="complex">复杂开发或重构（指定 Claude 时必选）</label>
+    <!-- 中间主画布 -->
+    <main class="main-canvas">
+      <div class="canvas-inner">
+        <section id="partial-banner" class="alert-strip" role="alert" hidden></section>
+
+        <!-- 主视图：任务中心 -->
+        <section id="v1-tasks-panel" class="view-section" aria-label="任务中心">
+          <!-- 顶部问候与轻量数据摘要 -->
+          <div class="hero-header">
+            <div class="hero-copy">
+              <h1 id="workspace-greeting" class="hero-title">今天想让 AI 帮你完成什么？</h1>
+              <p id="workspace-subtitle" class="hero-sub">用一句自然的话描述需求，系统会自动隔离修改、运行测试，最后由你确认通过。</p>
+            </div>
+            <div id="v1-kpi-wrap" class="metric-strip" aria-label="任务概览">
+              <div class="metric-item">
+                <span class="metric-label">全部任务</span>
+                <strong id="kpi-total" class="metric-num">0</strong>
+              </div>
+              <div class="metric-sep" aria-hidden="true"></div>
+              <div class="metric-item">
+                <span class="metric-label">待处理</span>
+                <strong id="kpi-open" class="metric-num tone-warn">0</strong>
+              </div>
+              <div class="metric-sep" aria-hidden="true"></div>
+              <div class="metric-item">
+                <span class="metric-label">已过测</span>
+                <strong id="kpi-verified" class="metric-num tone-ok">0</strong>
+              </div>
+              <div class="metric-sep" aria-hidden="true"></div>
+              <div class="metric-item">
+                <span class="metric-label">可用工位</span>
+                <strong id="kpi-slot" class="metric-num tone-accent">1/1</strong>
               </div>
             </div>
-          </details>
-          <p id="notice" role="status" aria-live="polite"></p>
-        </form>
-      </section>
-
-      <div class="split">
-        <section class="panel inbox" aria-label="统一任务列表">
-          <div class="title-row">
-            <div class="tabs" role="tablist" aria-label="任务筛选">
-              <button id="tab-all" type="button" role="tab" aria-selected="true" class="tab">全部</button>
-              <button id="tab-attention" type="button" role="tab" aria-selected="false" class="tab">需我处理 <span id="attn-count" class="pill st-warn" hidden>0</span></button>
-            </div>
-            <button id="refresh" type="button" class="secondary">刷新</button>
           </div>
-          <div id="tasks" role="list"></div>
+
+          <!-- 旗舰级 Hero 输入卡片（Notion AI / Claude / Cursor 风格） -->
+          <form id="v1-create-form" class="hero-composer">
+            <div class="composer-input-wrap">
+              <textarea id="v1-objective" name="objective" rows="2" required maxlength="600" placeholder="描述你想完成的任务，例如：给资源筛选功能补 2 条离线边界测试并确保全部通过…"></textarea>
+            </div>
+
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <label class="project-select-wrap" title="选择目标项目">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+                  </svg>
+                  <select id="v1-project-picker" class="project-select" aria-label="选择目标项目"></select>
+                </label>
+
+                <span class="composer-agent-tag">
+                  <span class="dot dot-ok"></span>
+                  <span>Gemini Neon</span>
+                </span>
+              </div>
+
+              <div class="composer-tools-right">
+                <span class="shortcut-hint">Ctrl+Enter</span>
+                <button id="v1-create-btn" type="submit" class="btn-primary btn-send">
+                  <span>发布任务</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14"/><path d="m13 5 7 7-7 7"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <details id="v1-advanced-fields" class="composer-advanced">
+              <summary>展开项目技术参数（已按所选项目自动填好）</summary>
+              <div class="meta-inputs">
+                <label>项目仓库标识
+                  <input id="v1-repo-ref" name="repo_ref" type="text" maxlength="500" placeholder="如 meowlauncher">
+                </label>
+                <label>基准代码版本（SHA）
+                  <input id="v1-base-sha" name="base_sha" type="text" maxlength="64" placeholder="如 f67848a">
+                </label>
+                <label>自动测试命令编号
+                  <input id="v1-verify-cmd" name="verify_cmd_id" type="text" maxlength="128" placeholder="如 test_resource_filters">
+                </label>
+              </div>
+            </details>
+          </form>
+
+          <!-- 快捷模板胶囊栏 + 状态反馈 -->
+          <div id="v1-template-row" class="template-row">
+            <div id="v1-template-chips" class="chip-bar" aria-label="快捷任务模板"></div>
+            <button id="quick-add-tpl-btn" type="button" class="chip-add-btn" title="添加自定义快捷模板">+ 自定义模板</button>
+          </div>
+          <p id="v1-notice" class="live-notice" role="status" aria-live="polite"></p>
+
+          <!-- Linear 风格纯净任务列表 -->
+          <div class="stream-section">
+            <div class="stream-header">
+              <div class="stream-title-wrap">
+                <h2 class="section-heading">我的任务</h2>
+                <div class="filter-pills" role="group" aria-label="按状态筛选">
+                  <button type="button" class="filter-pill" data-v1-filter="ALL" aria-pressed="true">全部</button>
+                  <button type="button" class="filter-pill" data-v1-filter="OPEN" aria-pressed="false">待处理</button>
+                  <button type="button" class="filter-pill" data-v1-filter="VERIFIED" aria-pressed="false">已过测</button>
+                  <button type="button" class="filter-pill" data-v1-filter="MERGED" aria-pressed="false">已完成</button>
+                </div>
+              </div>
+              <input id="v1-task-search" type="search" class="inline-search" placeholder="筛选任务关键词…" aria-label="筛选任务关键词">
+            </div>
+
+            <div id="v1-task-list" class="task-stream" role="list"></div>
+          </div>
+
+          <!-- 选中任务的清爽详情卡片 -->
+          <section id="v1-selected-detail" class="inspector-card" aria-label="任务详情与进度" hidden>
+            <div class="inspector-head">
+              <div class="inspector-title-group">
+                <span id="v1-sel-status" class="pill">待开始</span>
+                <h3 id="v1-sel-title" class="inspector-title">任务详情</h3>
+              </div>
+              <button id="v1-sel-dispatch-btn" type="button" class="btn-primary btn-sm">让 AI 开始做</button>
+            </div>
+
+            <div class="stepper" id="v1-sel-stepper">
+              <div class="step-node" data-step="OPEN">
+                <span class="step-num">1</span>
+                <span class="step-text">待开始</span>
+              </div>
+              <div class="step-node" data-step="SUBMITTED">
+                <span class="step-num">2</span>
+                <span class="step-text">AI 已提交</span>
+              </div>
+              <div class="step-node" data-step="VERIFIED">
+                <span class="step-num">3</span>
+                <span class="step-text">测试已通过</span>
+              </div>
+              <div class="step-node" data-step="MERGED">
+                <span class="step-num">4</span>
+                <span class="step-text">批准完成</span>
+              </div>
+            </div>
+
+            <div id="v1-next-step-hint" class="guide-banner"></div>
+            <div id="v1-sel-meta" class="meta-grid"></div>
+          </section>
         </section>
 
-        <section class="panel detail" aria-label="任务详情" id="detail">
-          <p class="meta">选择左侧任务查看结果报告、真实状态或待处理提示。</p>
+        <!-- 视图 2：套餐与额度总览 -->
+        <section id="view-quota" class="view-section" hidden>
+          <div class="surface-card" id="quota-center">
+            <div class="card-head">
+              <div>
+                <h2 class="section-heading">套餐与额度总览</h2>
+                <p class="muted">按你本机真实订阅套餐分组展示；过期的旧数字会自动标记，避免误判。</p>
+              </div>
+              <button class="btn-subtle btn-sm" id="quota-refresh" type="button">刷新额度</button>
+            </div>
+            <p class="muted" id="quota-status" role="status">等待读取额度…</p>
+            <div class="quota-grid" id="quota-groups"></div>
+          </div>
         </section>
+
+        <!-- 视图 3：历史双桥队列（向后兼容保留） -->
+        <section id="view-bridge" class="view-section" hidden>
+          <div class="surface-card" aria-label="历史双桥快捷派单">
+            <div class="card-head">
+              <div>
+                <h2 class="section-heading">历史双桥队列（兼容旧入口）</h2>
+                <p class="muted">用于查看或操作旧版 8766 / 18765 独立通道里的历史任务。</p>
+              </div>
+              <button id="refresh" type="button" class="btn-subtle btn-sm">刷新列表</button>
+            </div>
+            <form id="quick-form" class="stack-form">
+              <label for="quick-objective">任务说明</label>
+              <div class="inline-row">
+                <textarea id="quick-objective" name="objective" rows="2" required maxlength="600" placeholder="输入发给旧通道的任务说明"></textarea>
+                <button id="quick-submit" type="submit" class="btn-primary">发送到旧通道</button>
+              </div>
+              <details id="advanced-box" class="subtle-details">
+                <summary>更多选项（上下文 / 验收标准 / 模型）</summary>
+                <div class="stack-form">
+                  <label>补充说明<textarea name="context" rows="2" maxlength="12000" placeholder="可留空"></textarea></label>
+                  <label>验收标准（每行一条）<textarea name="criteria" rows="2" placeholder="可留空"></textarea></label>
+                  <label>选择成员
+                    <select id="model-select" name="model">
+                      <option value="default" selected>自动选择（默认 Gemini Neon）</option>
+                      <option value="gemini-neon">Gemini Neon</option>
+                      <option value="gemini-hydrogen">Gemini Hydrogen</option>
+                      <option value="deepseek">DeepSeek（需手动唤醒）</option>
+                      <option value="claude">Claude（本周暂停）</option>
+                      <option value="codex" disabled>Codex（暂未开放）</option>
+                    </select>
+                  </label>
+                  <div class="check-row">
+                    <label id="manual-wrap" hidden><input type="checkbox" name="explicitManual">我会到 DeepSeek 客户端手动启动</label>
+                    <label><input type="checkbox" name="complex">标记为复杂工程任务</label>
+                  </div>
+                </div>
+              </details>
+              <p id="notice" class="live-notice" role="status" aria-live="polite"></p>
+            </form>
+          </div>
+
+          <div class="bridge-split">
+            <section class="surface-card inbox" aria-label="旧通道任务列表">
+              <div class="card-head">
+                <div class="filter-pills" role="tablist" aria-label="任务筛选">
+                  <button id="tab-all" type="button" role="tab" aria-selected="true" class="filter-pill">全部</button>
+                  <button id="tab-attention" type="button" role="tab" aria-selected="false" class="filter-pill">需我处理 <span id="attn-count" class="count-badge" hidden>0</span></button>
+                </div>
+              </div>
+              <div id="tasks" role="list" class="legacy-list"></div>
+            </section>
+            <section class="surface-card detail" aria-label="旧通道任务详情" id="detail">
+              <p class="muted">点击左侧任意任务查看旧通道详情。</p>
+            </section>
+          </div>
+
+          <details class="surface-card subtle-details" id="team-overview">
+            <summary>旧通道任务统计</summary>
+            <p class="muted" id="team-note">等待读取最近任务…</p>
+            <ul id="team-members" class="team-list"></ul>
+          </details>
+        </section>
+
+        <!-- 辅助 Bento 区（在「双栏」下呈清爽双列卡片，在「全景」下无缝吸附到右侧栏） -->
+        <aside id="right-rail" class="utility-rail" aria-label="额度保护、审批与操作动态">
+          <section class="surface-card" id="v1-pools-panel" aria-label="额度保护与工位">
+            <div class="card-head">
+              <div class="card-title-icon">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+                </svg>
+                <h3 class="card-heading">额度保护与工位</h3>
+              </div>
+              <span class="pill st-warn">自动防超额</span>
+            </div>
+            <p class="muted compact-desc">额度未同步或耗尽时会自动拦截，防止误耗费套餐余额。</p>
+            <ul id="v1-pool-list" class="pool-list"></ul>
+
+            <details id="v1-override-box" class="subtle-details">
+              <summary>临时放行一次（你已确认本机有额度时）</summary>
+              <form id="v1-override-form" class="stack-form">
+                <label>目标任务（点击任务自动填入）
+                  <input id="v1-ov-task-id" type="text" required placeholder="请先点选一条任务">
+                </label>
+                <div class="form-2col">
+                  <label>资源池
+                    <input id="v1-ov-pool-id" type="text" value="gemini" required>
+                  </label>
+                  <label>对应账户
+                    <input id="v1-ov-account" type="text" value="google-ai-pro" required>
+                  </label>
+                </div>
+                <label>放行说明（写入审计日志）
+                  <input id="v1-ov-reason" type="text" required placeholder="例如：已核实 Google AI Pro 额度充足">
+                </label>
+                <button id="v1-ov-submit" type="submit" class="btn-subtle">批准临时放行一次</button>
+              </form>
+            </details>
+          </section>
+
+          <div class="utility-stack">
+            <details class="surface-card approval-details" id="v1-owner-approval-box" aria-label="负责人最终批准">
+              <summary>
+                <span class="card-title-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>
+                  </svg>
+                  <span class="card-heading">负责人批准合并</span>
+                </span>
+                <span class="pill st-rev">测试通过后可用</span>
+              </summary>
+              <p class="muted compact-desc">仅通过自动测试的任务可批准合并。密钥仅用于本次提交，绝不保存在浏览器中。</p>
+              <form id="v1-merge-form" class="stack-form">
+                <label>负责人密钥（Owner Token）
+                  <input id="v1-owner-token" type="password" autocomplete="off" placeholder="粘贴你的负责人密钥">
+                </label>
+                <label>任务编号（点选任务自动填入）
+                  <input id="v1-merge-task-id" type="text" required placeholder="点选任务自动填入">
+                </label>
+                <div class="form-2col tech-only">
+                  <label>执行编号（Attempt ID）
+                    <input id="v1-merge-attempt-id" type="text" required placeholder="自动填入">
+                  </label>
+                  <label>验证版本（Commit SHA）
+                    <input id="v1-merge-commit-sha" type="text" required placeholder="自动填入">
+                  </label>
+                </div>
+                <label class="tech-only">测试证据路径
+                  <input id="v1-merge-evidence-ref" type="text" required placeholder="自动填入">
+                </label>
+                <div class="form-2col">
+                  <label>合并后版本号
+                    <input id="v1-merge-sha" type="text" required placeholder="合并后的 Git SHA">
+                  </label>
+                  <label>批准备注
+                    <input id="v1-merge-reason" type="text" value="负责人确认通过并合并" required>
+                  </label>
+                </div>
+                <button id="v1-merge-submit" type="submit" class="btn-primary">确认批准合并</button>
+              </form>
+            </details>
+
+            <section class="surface-card" id="v1-ops-panel" aria-label="最近操作记录">
+              <div class="card-head">
+                <div class="card-title-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/>
+                  </svg>
+                  <h3 class="card-heading">最近动态</h3>
+                </div>
+                <button id="v1-reconcile-btn" type="button" class="text-link">检查卡住任务</button>
+              </div>
+              <ul id="v1-event-list" class="timeline-list"></ul>
+            </section>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Raycast 风格快捷指令面板 (Ctrl+K) -->
+  <div id="cmd-backdrop" class="modal-backdrop" hidden></div>
+  <div id="cmd-dialog" class="cmd-dialog" role="dialog" aria-modal="true" aria-label="快捷指令面板" hidden>
+    <div class="cmd-head">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+      </svg>
+      <input id="cmd-input" type="text" placeholder="输入关键词：切换主题、切换布局、选择项目、套用模板…" autocomplete="off">
+      <kbd>ESC</kbd>
+    </div>
+    <div id="cmd-results" class="cmd-results" role="listbox"></div>
+  </div>
+
+  <!-- 界面工坊：深度自定义滑出抽屉 -->
+  <div id="customizer-backdrop" class="modal-backdrop" hidden></div>
+  <aside id="customize-drawer" class="studio-drawer" aria-label="界面工坊设置" hidden>
+    <div class="drawer-head">
+      <div>
+        <h3>界面工坊</h3>
+        <p class="muted">随心定制视觉风格、布局与工作流；偏好仅保存在本机浏览器，绝不存密钥。</p>
+      </div>
+      <button id="close-customizer-btn" type="button" class="icon-only-btn" aria-label="关闭界面工坊">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="cust-block">
+        <div class="cust-heading">工作台名称与问候语</div>
+        <div class="stack-form">
+          <label>左上角标题
+            <input id="cust-brand-input" type="text" maxlength="32" placeholder="MeowAI 工作室">
+          </label>
+          <label>首页大标题问候语
+            <input id="cust-greeting-input" type="text" maxlength="60" placeholder="今天想让 AI 帮你完成什么？">
+          </label>
+        </div>
       </div>
 
-      <details class="panel recovery-footer">
-        <summary>高级 / Owner 审批与旧版入口</summary>
-        <p class="meta">普通工作台会话不提供 Owner 审批按钮。需逐单批准 Claude 或执行故障恢复时，请使用独立身份访问旧版入口：</p>
-        <div class="row">
-          <a href="http://127.0.0.1:8766/">旧版 8766（Gemini / Claude · Owner 审批）</a>
-          <a href="http://127.0.0.1:18765/">旧版 18765（DeepSeek 独立队列）</a>
+      <div class="cust-block">
+        <div class="cust-heading">主题风格（4 套精选配色）</div>
+        <div class="theme-cards" id="cust-theme-row">
+          <button type="button" class="theme-card" data-set-theme="porcelain" aria-pressed="true">
+            <span class="theme-preview tp-porcelain"></span>
+            <span>瓷白极简</span>
+          </button>
+          <button type="button" class="theme-card" data-set-theme="paper" aria-pressed="false">
+            <span class="theme-preview tp-paper"></span>
+            <span>暖纸阅读</span>
+          </button>
+          <button type="button" class="theme-card" data-set-theme="obsidian" aria-pressed="false">
+            <span class="theme-preview tp-obsidian"></span>
+            <span>深邃暗夜</span>
+          </button>
+          <button type="button" class="theme-card" data-set-theme="midnight" aria-pressed="false">
+            <span class="theme-preview tp-midnight"></span>
+            <span>星海午夜</span>
+          </button>
         </div>
-      </details>
+      </div>
+
+      <div class="cust-block">
+        <div class="cust-heading">主题强调色</div>
+        <div class="accent-dots" id="cust-accent-row">
+          <button type="button" class="accent-btn" data-set-accent="indigo" aria-pressed="true"><span class="swatch sw-indigo"></span>靛蓝</button>
+          <button type="button" class="accent-btn" data-set-accent="violet" aria-pressed="false"><span class="swatch sw-violet"></span>极光紫</button>
+          <button type="button" class="accent-btn" data-set-accent="emerald" aria-pressed="false"><span class="swatch sw-emerald"></span>翡翠绿</button>
+          <button type="button" class="accent-btn" data-set-accent="ocean" aria-pressed="false"><span class="swatch sw-ocean"></span>深海青</button>
+          <button type="button" class="accent-btn" data-set-accent="amber" aria-pressed="false"><span class="swatch sw-amber"></span>暖琥珀</button>
+          <button type="button" class="accent-btn" data-set-accent="rose" aria-pressed="false"><span class="swatch sw-rose"></span>珊瑚粉</button>
+        </div>
+      </div>
+
+      <div class="cust-block">
+        <div class="cust-heading">布局、字号与间距</div>
+        <div class="option-grid">
+          <button type="button" class="opt-pill" data-set-layout="focus" aria-pressed="false">专注极简</button>
+          <button type="button" class="opt-pill" data-set-layout="balanced" aria-pressed="true">标准双栏</button>
+          <button type="button" class="opt-pill" data-set-layout="studio" aria-pressed="false">全景三栏</button>
+        </div>
+        <div class="option-grid">
+          <button type="button" class="opt-pill" data-set-density="comfortable" aria-pressed="true">宽敞呼吸感</button>
+          <button type="button" class="opt-pill" data-set-density="compact" aria-pressed="false">紧凑信息流</button>
+          <button type="button" class="opt-pill" data-set-font="normal" aria-pressed="true">标准字号</button>
+          <button type="button" class="opt-pill" data-set-font="large" aria-pressed="false">舒适大字</button>
+        </div>
+      </div>
+
+      <div class="cust-block">
+        <div class="cust-heading">界面模块自由开关</div>
+        <div class="toggle-list">
+          <label class="toggle-row"><span>显示顶部数据概览条</span><input id="opt-show-kpi" type="checkbox" checked></label>
+          <label class="toggle-row"><span>显示快捷任务模板胶囊</span><input id="opt-show-templates" type="checkbox" checked></label>
+          <label class="toggle-row"><span>显示左侧导航与团队栏</span><input id="opt-show-left" type="checkbox" checked></label>
+          <label class="toggle-row"><span>显示额度保护与审批区</span><input id="opt-show-right" type="checkbox" checked></label>
+          <label class="toggle-row"><span>显示最近动态时间线</span><input id="opt-show-ops" type="checkbox" checked></label>
+          <label class="toggle-row"><span>开发者模式（显示完整 ID / SHA / 路径）</span><input id="opt-show-tech" type="checkbox"></label>
+        </div>
+      </div>
+
+      <div class="cust-block">
+        <div class="cust-heading">自定义项目预设</div>
+        <div id="cust-project-list" class="preset-list"></div>
+        <form id="cust-add-project-form" class="stack-form">
+          <div class="form-2col">
+            <input id="new-proj-name" type="text" required placeholder="项目显示名（如 我的网站）">
+            <input id="new-proj-repo" type="text" required placeholder="仓库标识（如 my-site）">
+          </div>
+          <div class="form-2col">
+            <input id="new-proj-sha" type="text" placeholder="默认基准 SHA（可选）">
+            <input id="new-proj-cmd" type="text" placeholder="默认测试命令 ID（可选）">
+          </div>
+          <button type="submit" class="btn-subtle btn-sm">+ 添加项目预设</button>
+        </form>
+      </div>
+
+      <div class="cust-block">
+        <div class="cust-heading">自定义快捷任务模板</div>
+        <div id="cust-template-list" class="preset-list"></div>
+        <form id="cust-add-template-form" class="stack-form">
+          <input id="new-tpl-label" type="text" required placeholder="胶囊名称（如 写接口单测）">
+          <input id="new-tpl-text" type="text" required placeholder="点击后自动填入的完整任务描述">
+          <button type="submit" class="btn-subtle btn-sm">+ 添加快捷模板</button>
+        </form>
+      </div>
+
+      <div class="cust-block cust-footer-actions">
+        <button id="cust-reset-btn" type="button" class="btn-subtle">恢复全部默认设置</button>
+      </div>
     </div>
-  </main>
+  </aside>
 </body>
 </html>

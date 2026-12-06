@@ -1321,3 +1321,72 @@ class V1ControlEngine:
         if row is None:
             raise EngineError(404, "NOT_FOUND", f"session not found: {session_id}")
         return dict(row)
+
+    def list_pool_states(self) -> list[dict[str, Any]]:
+        now = self._now()
+        with self._lock:
+            rows = self._conn.execute("SELECT pool_id FROM pool_states ORDER BY pool_id").fetchall()
+            return [self._effective_pool_state(self._conn, str(r["pool_id"]), now) for r in rows]
+
+    def list_overrides(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = "SELECT * FROM audit_overrides"
+        params: list[Any] = []
+        if task_id is not None:
+            query += " WHERE task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 200)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_approvals(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = "SELECT * FROM approvals"
+        params: list[Any] = []
+        if task_id is not None:
+            query += " WHERE task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 200)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def reopen_verified_task(self, *, actor: str, task_id: str, reason: str) -> dict[str, Any]:
+        """Reopen a VERIFIED task to OPEN for a fresh attempt, invalidating prior verification binding."""
+        if actor != "owner":
+            self._audit_rejection(code="AUTH_FAILED", detail="only owner can reopen verified task", source=actor, task_id=task_id)
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可重开已验证任务")
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise EngineError(404, "NOT_FOUND", "task not found")
+            if task["status"] != "VERIFIED":
+                raise EngineError(409, "INVALID_STATE", f"only VERIFIED tasks can be reopened, got {task['status']}")
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status='OPEN',
+                    verified_attempt_id=NULL,
+                    verified_commit_sha=NULL,
+                    verified_evidence_ref=NULL,
+                    updated_at=?
+                WHERE task_id=?
+                """,
+                (now_iso, task_id),
+            )
+            self._append_event(
+                conn,
+                event_type="task.reopened",
+                source=actor,
+                task_id=task_id,
+                payload_summary={
+                    "reason": clean_reason,
+                    "invalidated_attempt_id": task["verified_attempt_id"],
+                    "invalidated_commit_sha": task["verified_commit_sha"],
+                },
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        return self._task_dict(updated)
