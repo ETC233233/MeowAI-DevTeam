@@ -14,3 +14,10 @@ neon-acceptance/
 *.log
 *.jsonl
 *.jsonl.zstd
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.lock
+quota-observations.json
+quota_observations.json

@@ -204,14 +204,19 @@ class Store:
                        {"answer": decision.answer}, decision.request_id)
         return self.public(task)
 
-    def claim(self, actor, lease_seconds, *, runner):
+    def claim(self, actor, lease_seconds, *, runner, task_id=None):
+        if task_id is not None and actor not in AGENTS:
+            raise Problem(403, "此操作仅由被分配的 Agent 执行")
         with self.write() as db:
-            params = [] if actor is None else [actor]
-            scope = "" if actor is None else " AND assignee=?"
-            row = db.execute(
-                "SELECT data FROM tasks WHERE status='queued'" + scope + " ORDER BY rowid LIMIT 1",
-                params,
-            ).fetchone()
+            query = "SELECT data FROM tasks WHERE status='queued'"
+            params = []
+            if actor is not None:
+                query += " AND assignee=?"
+                params.append(actor)
+            if task_id is not None:
+                query += " AND id=?"
+                params.append(task_id)
+            row = db.execute(query + " ORDER BY rowid LIMIT 1", params).fetchone()
             if row is None:
                 return None
             task = json.loads(row[0])

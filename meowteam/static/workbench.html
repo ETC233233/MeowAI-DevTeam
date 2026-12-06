@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MeowAI 工作台</title>
+  <link rel="stylesheet" href="/workbench.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="hdr">
+      <div>
+        <h1>MeowAI 工作台</h1>
+        <p class="meta">一句话派单 · 统一查看真实进度与结果</p>
+      </div>
+      <span id="conn" class="pill">连接中</span>
+    </header>
+
+    <section id="unlock-card" class="panel unlock" aria-label="本机解锁提示" hidden>
+      <h2>需要先解锁本机工作台</h2>
+      <p id="unlock-reason">尚未建立本机授权会话。请通过本机 <code>Start-MeowAI.cmd</code> 打开已授权链接，无需手动粘贴令牌。</p>
+      <div class="row">
+        <button id="retry-auth" type="button">重新检查会话</button>
+      </div>
+      <details class="recovery">
+        <summary>高级 / 故障恢复（旧版入口）</summary>
+        <p class="meta">仅在排障或 Owner 本人逐单审批时使用，本页不保存任何角色令牌：</p>
+        <div class="row">
+          <a href="http://127.0.0.1:8766/">旧版 Gemini / Claude 入口（8766）</a>
+          <a href="http://127.0.0.1:18765/">旧版 DeepSeek 入口（18765）</a>
+        </div>
+      </details>
+    </section>
+
+    <div id="workbench" hidden>
+      <section id="partial-banner" class="panel warn-banner" role="alert" hidden></section>
+
+      <details class="panel" id="team-overview">
+        <summary><strong>团队状态</strong></summary>
+        <p class="meta">任务数取自当前工作台最近任务，不代表厂商用量。</p>
+        <p class="meta" id="team-note">等待读取最近任务…</p>
+        <ul id="team-members"></ul>
+      </details>
+
+      <details class="panel" id="quota-center" open>
+        <summary><strong>额度中心</strong></summary>
+        <p class="meta">按实际套餐和共享额度组显示。这里是只读快照，不参与派单；历史读数不代表当前额度。</p>
+        <div class="row"><p class="meta" id="quota-status" role="status">等待读取额度…</p><button class="secondary" id="quota-refresh" type="button">刷新工作台快照</button></div>
+        <div class="quota-grid" id="quota-groups"></div>
+      </details>
+
+      <section class="panel hero" aria-label="快捷派单">
+        <form id="quick-form">
+          <label for="quick-objective">一句话描述任务</label>
+          <div class="quick-row">
+            <textarea id="quick-objective" name="objective" rows="2" required maxlength="600"
+              placeholder="例如：审查导航栏在 390px 窄屏下的换行问题（Ctrl/Cmd + Enter 发送）"></textarea>
+            <button id="quick-submit" type="submit">派发任务</button>
+          </div>
+          <p class="meta">默认交给 Gemini Neon。DeepSeek 需要手动唤醒；Claude 按需审批；Codex 暂停派单。</p>
+          <details id="advanced-box" class="advanced">
+            <summary>高级选项（可选：补充说明 / 验收标准 / 指定模型）</summary>
+            <div class="adv-stack">
+              <label>补充上下文（可选）
+                <textarea name="context" rows="2" maxlength="12000" placeholder="可留空，由后端补全默认约束"></textarea>
+              </label>
+              <label>验收标准（可选，每行一项）
+                <textarea name="criteria" rows="2" placeholder="可留空"></textarea>
+              </label>
+              <label>执行模型（默认交给后端路由）
+                <select id="model-select" name="model">
+                  <option value="default" selected>自动分配（默认 Gemini Neon）</option>
+                  <option value="gemini-neon">Gemini Neon · 自动唤醒</option>
+                  <option value="gemini-hydrogen">Gemini Hydrogen · 自动唤醒</option>
+                  <option value="deepseek">DeepSeek · 手动唤醒</option>
+                  <option value="claude">Claude Sonnet · 按需使用，逐单审批</option>
+                  <option value="codex" disabled>Codex · 额度不足时暂停</option>
+                </select>
+              </label>
+              <div class="checks">
+                <label id="manual-wrap" hidden><input type="checkbox" name="explicitManual">我会到原 DeepSeek Harness 会话启动这张任务</label>
+                <label><input type="checkbox" name="complex">复杂开发或重构（指定 Claude 时必选）</label>
+              </div>
+            </div>
+          </details>
+          <p id="notice" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <div class="split">
+        <section class="panel inbox" aria-label="统一任务列表">
+          <div class="title-row">
+            <div class="tabs" role="tablist" aria-label="任务筛选">
+              <button id="tab-all" type="button" role="tab" aria-selected="true" class="tab">全部</button>
+              <button id="tab-attention" type="button" role="tab" aria-selected="false" class="tab">需我处理 <span id="attn-count" class="pill st-warn" hidden>0</span></button>
+            </div>
+            <button id="refresh" type="button" class="secondary">刷新</button>
+          </div>
+          <div id="tasks" role="list"></div>
+        </section>
+
+        <section class="panel detail" aria-label="任务详情" id="detail">
+          <p class="meta">选择左侧任务查看结果报告、真实状态或待处理提示。</p>
+        </section>
+      </div>
+
+      <details class="panel recovery-footer">
+        <summary>高级 / Owner 审批与旧版入口</summary>
+        <p class="meta">普通工作台会话不提供 Owner 审批按钮。需逐单批准 Claude 或执行故障恢复时，请使用独立身份访问旧版入口：</p>
+        <div class="row">
+          <a href="http://127.0.0.1:8766/">旧版 8766（Gemini / Claude · Owner 审批）</a>
+          <a href="http://127.0.0.1:18765/">旧版 18765（DeepSeek 独立队列）</a>
+        </div>
+      </details>
+    </div>
+  </main>
+</body>
+</html>

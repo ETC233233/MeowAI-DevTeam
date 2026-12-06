@@ -8,12 +8,13 @@ import httpx
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, StringConstraints
+from pydantic import Field
 
-from .protocol import AGENTS, Agent, Ask, DecisionRequest, Finding, LongText, Report, ShortText, TaskInput
+from .protocol import (
+    AGENTS, Agent, Ask, DecisionRequest, Finding, Identifier, LongText, Report, ShortText, TaskInput,
+)
 
 
-Identifier = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 Limit = Annotated[int, Field(ge=1, le=100)]
 Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -122,9 +123,10 @@ def register_agent(mcp, platform):
         )
 
     @mcp.tool(annotations=WRITE)
-    async def claim_task() -> dict[str, Any]:
-        """Claim the next task assigned to this member. Save the returned run_id."""
-        return await platform.request("agent/claim", method="POST")
+    async def claim_task(task_id: Identifier | None = None) -> dict[str, Any]:
+        """Claim an assigned queued task by ID, or the next assigned task if omitted."""
+        body = None if task_id is None else {"task_id": task_id}
+        return await platform.request("agent/claim", method="POST", body=body)
 
     @mcp.tool(annotations=WRITE)
     async def request_decision(
