@@ -1113,6 +1113,7 @@ class CockpitService:
 
     def build_mcp_configs(self, *, port: int = 8770) -> dict[str, Any]:
         py_bin = sys.executable or "python"
+        repo_root = str(Path(__file__).resolve().parents[2])
 
         def _entry(client: str, default_model: str, session_placeholder: str) -> dict[str, Any]:
             return {
@@ -1129,7 +1130,10 @@ class CockpitService:
                     "--port",
                     str(port),
                 ],
-                "env": {"MEOW_COCKPIT_TOKEN": "<填入为该客户端+会话单独签发的绑定凭据，绝不写入 Git>"},
+                "env": {
+                    "PYTHONPATH": repo_root,
+                    "MEOW_COCKPIT_TOKEN": "<填入为该客户端+会话单独签发的绑定凭据，绝不写入 Git>",
+                },
             }
 
         return {
