@@ -5,6 +5,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from starlette.testclient import TestClient
@@ -28,6 +29,12 @@ class ApiTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        (self.root / "quota_observations.json").write_text(json.dumps({
+            "gemini": {"checked_at": now_iso, "source": "fixture:antigravity", "five_hour_pct": 80, "weekly_pct": 80},
+            "deepseek": {"checked_at": now_iso, "source": "fixture:deepseek-wallet", "balance_cny": 50.0, "today_cny": 0.0},
+            "antigravity_claude_gpt": {"checked_at": now_iso, "source": "fixture:antigravity", "five_hour_pct": 80, "weekly_pct": 80},
+        }), encoding="utf-8")
 
     def client(self, **options):
         return TestClient(build_app(self.root, Config(**options)), base_url="http://127.0.0.1:8765")
@@ -159,6 +166,7 @@ class ApiTest(unittest.TestCase):
 
     def test_concurrent_claim_expiry_and_append_only_events(self):
         store = Store(self.root / "test.sqlite3")
+        self.addCleanup(store.close)
         task_id = store.create("leader", TaskInput(**SPEC))["task_id"]
         with ThreadPoolExecutor(max_workers=8) as pool:
             attempts = list(pool.map(lambda _: store.claim(None, 0, runner="test"), range(8)))
@@ -172,6 +180,7 @@ class ApiTest(unittest.TestCase):
 
     def test_case_approval_is_single_transition(self):
         store = Store(self.root / "test.sqlite3")
+        self.addCleanup(store.close)
         task_id = store.create("leader", TaskInput(**SPEC, risk="medium"))["task_id"]
         def approve(index):
             try:

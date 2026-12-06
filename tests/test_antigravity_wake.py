@@ -48,6 +48,7 @@ class AntigravityWakeTests(unittest.TestCase):
         self.db_path = self.root / "meowteam.sqlite3"
         self.state_path = self.root / "state.json"
         self.store = Store(self.db_path)
+        self.addCleanup(self.store.close)
 
     def test_ignores_historical_tasks_and_wakes_only_new_target_role_once(self) -> None:
         # Historical queued task before watcher starts must NOT be replayed.

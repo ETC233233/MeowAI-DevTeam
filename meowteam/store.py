@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .budget import BudgetGate, DENY_HTTP_STATUS
 from .protocol import AGENTS, Ask, Decision, Outcome, TaskInput, Verdict
 
 
 class Problem(Exception):
-    def __init__(self, status: int, detail: str):
-        super().__init__(detail)
+    def __init__(self, status: int, detail: str | dict):
+        super().__init__(detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False))
         self.status = status
         self.detail = detail
 
@@ -30,8 +31,12 @@ def require_role(actual, expected):
 
 
 class Store:
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, *, budget_gate: BudgetGate | None = None):
+        self.path = Path(path)
+        self.budget = budget_gate or BudgetGate(
+            self.path.parent / "budget.sqlite3",
+            self.path.parent / "quota_observations.json",
+        )
         with closing(self.connect()) as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -50,6 +55,9 @@ class Store:
                 CREATE TRIGGER IF NOT EXISTS immutable_event_delete
                     BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'append only'); END;
             """)
+
+    def close(self):
+        self.budget.close()
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
@@ -205,7 +213,12 @@ class Store:
         return self.public(task)
 
     def claim(self, actor, lease_seconds, *, runner):
-        with self.write() as db:
+        # Cross-DB safe order (budget.sqlite3 + meowteam.sqlite3):
+        # 1. Peek next queued task without mutating status.
+        # 2. Reserve in BudgetGate BEFORE marking task running (fail-closed).
+        # 3. Persist running + _lease.reservation_id in Store BEGIN IMMEDIATE.
+        # 4. On any Store failure or concurrent claim race, release reservation.
+        with closing(self.connect()) as db:
             params = [] if actor is None else [actor]
             scope = "" if actor is None else " AND assignee=?"
             row = db.execute(
@@ -214,14 +227,51 @@ class Store:
             ).fetchone()
             if row is None:
                 return None
-            task = json.loads(row[0])
-            run_id = uuid4().hex
-            task["_lease"] = {"run_id": run_id, "expires": time.time() + lease_seconds}
-            task["attempts"] += 1
-            task["status"] = "running"
-            self.save(db, task)
-            self.event(db, task, "system", task["assignee"], "run.claimed",
-                       {"run_id": run_id, "runner": runner, "lease_seconds": lease_seconds})
+            candidate = json.loads(row[0])
+
+        run_id = uuid4().hex
+        decision = self.budget.reserve(assignee=candidate["assignee"], execution_id=run_id)
+        if not decision["allow"]:
+            denial = {
+                "code": decision["code"],
+                "reason": decision["reason"],
+                "pool": decision["pool"],
+                "assignee": candidate["assignee"],
+                "observation": decision["observation"],
+            }
+            with self.write() as db:
+                current = self.load(db, candidate["task_id"])
+                self.event(db, current, "system", current["assignee"], "budget.denied", denial)
+            raise Problem(DENY_HTTP_STATUS.get(decision["code"], 409), denial)
+
+        reservation_id = decision["reservation_id"]
+        try:
+            with self.write() as db:
+                task = self.load(db, candidate["task_id"])
+                if task["status"] != "queued" or (actor is not None and task["assignee"] != actor):
+                    self.budget.release(reservation_id, reason="claim_race_lost")
+                    return None
+                task["_lease"] = {
+                    "run_id": run_id,
+                    "expires": time.time() + lease_seconds,
+                    "reservation_id": reservation_id,
+                }
+                task["attempts"] += 1
+                task["status"] = "running"
+                self.save(db, task)
+                self.event(
+                    db, task, "system", task["assignee"], "run.claimed",
+                    {
+                        "run_id": run_id,
+                        "runner": runner,
+                        "lease_seconds": lease_seconds,
+                        "reservation_id": reservation_id,
+                        "pool": decision["pool"],
+                    },
+                )
+        except BaseException:
+            self.budget.release(reservation_id, reason="store_claim_failed")
+            raise
         return self.public(task), run_id
 
     def active_run(self, db, task_id, actor, run_id):
@@ -242,8 +292,10 @@ class Store:
         return self.public(task)
 
     def complete(self, task_id, actor, run_id, outcome: Outcome):
+        reservation_id = None
         with self.write() as db:
             task = self.active_run(db, task_id, actor, run_id)
+            reservation_id = (task["_lease"] or {}).get("reservation_id")
             task["_lease"] = None
             if isinstance(outcome, Ask):
                 if len(task["decisions"]) >= 8:
@@ -259,12 +311,18 @@ class Store:
                 task["report"] = outcome.model_dump()
                 self.event(db, task, actor, "leader", "report.submitted", task["report"], run_id)
             self.save(db, task)
+        if reservation_id:
+            self.budget.commit(reservation_id)
         return self.public(task)
 
     def fail(self, task_id, actor, run_id, reason):
+        reservation_id = None
         with self.write() as db:
             task = self.active_run(db, task_id, actor, run_id)
+            reservation_id = (task["_lease"] or {}).get("reservation_id")
             self.mark_failed(db, task, reason)
+        if reservation_id:
+            self.budget.release(reservation_id, reason=reason)
 
     def mark_failed(self, db, task, reason):
         run_id = task["_lease"]["run_id"]
@@ -274,9 +332,34 @@ class Store:
         self.event(db, task, "system", "leader", "run.failed", {"reason": reason}, run_id)
 
     def expire(self):
+        to_release = []
         with self.write() as db:
             rows = db.execute("SELECT data FROM tasks WHERE status='running'").fetchall()
             for row in rows:
                 task = json.loads(row[0])
                 if task["_lease"]["expires"] <= time.time():
+                    reservation_id = (task["_lease"] or {}).get("reservation_id")
                     self.mark_failed(db, task, "lease_expired")
+                    if reservation_id:
+                        to_release.append(reservation_id)
+        for reservation_id in to_release:
+            self.budget.release(reservation_id, reason="lease_expired")
+
+    def reconcile_orphan_reservations(self) -> list[str]:
+        """Release any budget reservation in `reserved` state not held by a running task."""
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT data FROM tasks WHERE status='running'").fetchall()
+        active_ids = set()
+        for row in rows:
+            task = json.loads(row[0])
+            rid = (task.get("_lease") or {}).get("reservation_id")
+            if rid:
+                active_ids.add(rid)
+        released = []
+        for item in self.budget.list_active_reservations():
+            rid = item["reservation_id"]
+            if rid not in active_ids:
+                result = self.budget.release(rid, reason="orphan_reservation_reconciled")
+                if result.get("released"):
+                    released.append(rid)
+        return released

@@ -13,9 +13,12 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from .protocol import AGENTS, ROLES, Config, Decision, Submission, TaskInput, Verdict
+from .protocol import (
+    AGENTS, ROLES, AlertInput, ApprovalInput, Config, Decision,
+    PreflightInput, Submission, TaskInput, Verdict,
+)
 from .runner import GitWorkspace, MockAdapter, Runner
-from .store import Problem, Store
+from .store import Problem, Store, require_role
 
 
 STATIC = Path(__file__).parent / "static"
@@ -102,7 +105,7 @@ def integer(request, name, default, lower, upper):
     return value
 
 
-def build_app(data_dir: Path, config: Config, *, port=8765):
+def build_app(data_dir: Path, config: Config, *, port=8765, budget_config: dict | None = None):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -110,7 +113,14 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
         data_dir.mkdir(parents=True, exist_ok=True)
         with instance_lock(data_dir / ".instance.lock"):
             app.state.tokens = credentials(data_dir / "roles.local.json")
-            app.state.store = Store(data_dir / "meowteam.sqlite3")
+            from .budget import BudgetGate
+            gate = BudgetGate(
+                data_dir / "budget.sqlite3",
+                data_dir / "quota_observations.json",
+                config=budget_config,
+            )
+            app.state.store = Store(data_dir / "meowteam.sqlite3", budget_gate=gate)
+            app.state.store.reconcile_orphan_reservations()
             app.state.runner = Runner(app.state.store, GitWorkspace(data_dir), config, MockAdapter())
             worker = asyncio.create_task(app.state.runner.worker())
             try:
@@ -119,6 +129,7 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+                app.state.store.close()
 
     async def problem_handler(request, exc):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status)
@@ -201,6 +212,57 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
             role, body.run_id, body.outcome,
         ))
 
+    async def budget_view(request):
+        role = actor(request)
+        if role not in {"owner", "leader"}:
+            raise Problem(403, "此操作仅由 owner 或 leader 执行")
+        return JSONResponse(await asyncio.to_thread(request.app.state.store.budget.budget_view))
+
+    async def budget_preflight(request):
+        role = actor(request)
+        if role not in {"owner", "leader"}:
+            raise Problem(403, "此操作仅由 owner 或 leader 执行")
+        body = await payload(request, PreflightInput)
+        return JSONResponse(await asyncio.to_thread(
+            request.app.state.store.budget.preflight,
+            assignee=body.assignee,
+            estimated_cost=body.estimated_cost,
+            require_approval=body.require_approval,
+            target_enabled=body.target_enabled,
+        ))
+
+    async def budget_approval(request):
+        role = actor(request)
+        require_role(role, "owner")
+        body = await payload(request, ApprovalInput)
+        return JSONResponse(
+            await asyncio.to_thread(
+                request.app.state.store.budget.register_approval,
+                assignee=body.assignee,
+                approver="owner",
+                scope=body.scope,
+                ttl_seconds=body.ttl_seconds,
+                note=body.note,
+            ),
+            status_code=201,
+        )
+
+    async def budget_alert(request):
+        role = actor(request)
+        if role not in {"deepseek", "leader", "owner"}:
+            raise Problem(403, "此操作仅由协调员或 Owner 创建充值提醒")
+        body = await payload(request, AlertInput)
+        return JSONResponse(
+            await asyncio.to_thread(
+                request.app.state.store.budget.create_recharge_alert,
+                actor=role,
+                pool=body.pool,
+                message=body.message,
+                assignee=body.assignee,
+            ),
+            status_code=201,
+        )
+
     async def index(request):
         return FileResponse(STATIC / "index.html")
 
@@ -220,6 +282,10 @@ def build_app(data_dir: Path, config: Config, *, port=8765):
         Route("/api/v1/tasks/{task_id}/decision", decide, methods=["POST"]),
         Route("/api/v1/agent/claim", claim, methods=["POST"]),
         Route("/api/v1/agent/tasks/{task_id}/outcome", outcome, methods=["POST"]),
+        Route("/api/v1/budget", budget_view),
+        Route("/api/v1/budget/preflight", budget_preflight, methods=["POST"]),
+        Route("/api/v1/budget/approvals", budget_approval, methods=["POST"]),
+        Route("/api/v1/budget/alerts", budget_alert, methods=["POST"]),
     ])
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
 

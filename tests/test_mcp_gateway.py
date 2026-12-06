@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Thread
 
@@ -32,6 +33,12 @@ class McpGatewayTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        (root / "quota_observations.json").write_text(json.dumps({
+            "work_codex": {"checked_at": now_iso, "source": "fixture:codex-test", "five_hour_pct": 80, "weekly_pct": 80},
+            "deepseek": {"checked_at": now_iso, "source": "fixture:deepseek-test", "balance_cny": 50.0, "today_cny": 0.0},
+            "gemini": {"checked_at": now_iso, "source": "fixture:gemini-test", "five_hour_pct": 80, "weekly_pct": 80},
+        }), encoding="utf-8")
         self.tokens_path = root / "roles.local.json"
         previous = {role: secrets.token_urlsafe(32) for role in ROLES if role != "codex"}
         self.tokens_path.write_text(json.dumps(previous), encoding="utf-8")
@@ -40,7 +47,11 @@ class McpGatewayTest(unittest.TestCase):
         listener.bind(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(
-            build_app(root, Config(mode="bridge"), port=self.port), log_level="error",
+            build_app(
+                root, Config(mode="bridge"), port=self.port,
+                budget_config={"targets": {"work_codex": True}},
+            ),
+            log_level="error",
             access_log=False,
         ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)

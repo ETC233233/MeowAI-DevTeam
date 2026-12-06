@@ -133,9 +133,15 @@ class Runner:
             try:
                 await asyncio.to_thread(self.store.expire)
                 if self.config.mode == "mock":
-                    claim = await asyncio.to_thread(
-                        self.store.claim, None, self.config.agent_timeout_seconds + 60, runner="mock",
-                    )
+                    try:
+                        claim = await asyncio.to_thread(
+                            self.store.claim, None, self.config.agent_timeout_seconds + 60, runner="mock",
+                        )
+                    except Problem as exc:
+                        # Mock-only worker obeys the same server-side BudgetGate; backoff on denial.
+                        logging.getLogger(__name__).info("Mock worker claim denied: %s", exc.detail)
+                        await asyncio.sleep(0.5)
+                        continue
                     if claim:
                         task, run_id = claim
                         try:

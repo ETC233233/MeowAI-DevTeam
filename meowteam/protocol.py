@@ -72,3 +72,23 @@ class Config(StrictModel):
     mode: Literal["mock", "bridge"] = "mock"
     agent_timeout_seconds: int = Field(default=20, ge=2, le=180)
     bridge_lease_seconds: int = Field(default=90, ge=30, le=600)
+
+
+class ApprovalInput(StrictModel):
+    assignee: Agent
+    scope: ShortText = "claude"
+    ttl_seconds: int = Field(default=86400, ge=1, le=604800)
+    note: ShortText = "Owner one-time approval"
+
+
+class AlertInput(StrictModel):
+    pool: Literal["gemini", "antigravity_claude_gpt", "deepseek", "work_codex", "dot"]
+    message: ShortText
+    assignee: ShortText = ""
+
+
+class PreflightInput(StrictModel):
+    assignee: Literal["codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude", "gpt"]
+    estimated_cost: float | None = Field(default=None, ge=0)
+    require_approval: bool = False
+    target_enabled: bool = True
