@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - issue/11-budget-gate
   push:
     branches:
       - issue/11-budget-gate
