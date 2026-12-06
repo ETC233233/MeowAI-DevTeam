@@ -36,9 +36,31 @@ class ApiTest(unittest.TestCase):
         now_iso = datetime.now(timezone.utc).isoformat()
         write_signed_observations(self.root / "quota_observations.json", {
             "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
-            "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
+            "deepseek": {
+                "checked_at": now_iso,
+                "source": "collector:deepseek_wallet",
+                "currency": "CNY",
+                "balance_cny": "50.0",
+                "today_cny": "0.0",
+                "account_binding": {"api_account_id": "ds-test-acct"},
+            },
             "antigravity_claude_gpt": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
         }, TEST_COLLECTOR_SECRET)
+        seed_gate = BudgetGate(
+            self.root / "budget.sqlite3",
+            self.root / "quota_observations.json",
+            collector_secret=TEST_COLLECTOR_SECRET,
+        )
+        try:
+            seed_gate.register_account_binding(
+                assignee="deepseek",
+                pool="deepseek",
+                account_id="ds-test-acct",
+                confirmed_by="owner",
+                note="Test owner binding",
+            )
+        finally:
+            seed_gate.close()
 
     def client(self, **options):
         return TestClient(

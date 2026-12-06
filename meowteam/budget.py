@@ -1,21 +1,23 @@
 """Server-side Budget Gate and idempotent reservation ledger (Issue #11).
 
 Adapted from the unversioned P0 reference asset (E:/MeowAI-DevTeam/meowteam/budget.py)
-and aligned to origin/main + Issue #11 + PR #12 review (B1, B2, B3):
-- Fail-closed on UNKNOWN, UNVERIFIED source, INVALID TTL/expires_at, STALE/EXPIRED,
-  missing required quota windows, EXHAUSTED, or unreservable quota.
-- Trusted collector allowlist: observations must come from registered collector IDs in
-  `quota_center.TRUSTED_COLLECTOR_SOURCES`; manual/fixture/arbitrary sources are rejected.
-- Owner-confirmed account bindings: `gpt` ONLY maps to `antigravity_claude_gpt` when an
-  Owner-confirmed row exists in `account_bindings` (never self-asserted in observation JSON).
+and aligned to origin/main + Issue #11 + PR #12 / PR #13 review (B1-B3, F1-F7):
+- Fail-closed on UNKNOWN, UNVERIFIED source, INVALID TTL/expires_at, OVERSIZED/CORRUPT
+  observation file, STALE/EXPIRED, missing required quota windows, EXHAUSTED, or
+  unreservable quota.
+- End-to-end exact Decimal arithmetic and SQLite TEXT decimal persistence (with safe
+  idempotent migration from legacy REAL columns).
+- Trusted collector allowlist + HMAC verification (including key_id rotation).
+- Owner-confirmed account bindings in SQLite (`account_bindings`):
+  - `gpt` ONLY maps to `antigravity_claude_gpt` when an active Owner-confirmed row exists.
+  - `deepseek` ONLY passes when the signed observation's `account_binding.api_account_id`
+    matches an active (non-revoked) Owner-confirmed row in `account_bindings`.
 - Server-side assignee policy: `gemini-hydrogen` (paused) and `codex` (disabled) are
   rejected by server policy regardless of request or preflight parameters.
-- Accounting note: `committed` currently records **estimated reservation units** because
-  `Store.complete()` does not receive real provider token/currency usage and real
-  providers remain `NOT_CONNECTED`.
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
@@ -56,10 +58,11 @@ DENY_HTTP_STATUS = {
 }
 
 POOLS = ("gemini", "antigravity_claude_gpt", "deepseek", "work_codex", "dot")
+SUPPORTED_DEEPSEEK_CURRENCIES = ("CNY", "USD")
 
 # Static assignee -> default pool mapping.
 # Note: `gpt` is intentionally mapped to `dot` (no assumed sharing with Claude) unless
-# verified account_evidence explicitly confirms `gpt` shares `antigravity_claude_gpt`.
+# an active Owner-confirmed account_binding maps `gpt` to `antigravity_claude_gpt`.
 ASSIGNEE_POOL = {
     "gemini-neon": "gemini",
     "gemini-hydrogen": "gemini",
@@ -88,21 +91,21 @@ DEFAULT_ASSIGNEE_ENABLED = {
 
 DEFAULTS = {
     "default_reserve": {
-        "gemini": 1.0,
-        "antigravity_claude_gpt": 1.0,
-        "deepseek": 0.05,
-        "work_codex": 0.5,
-        "dot": 1.0,
+        "gemini": Decimal("1"),
+        "antigravity_claude_gpt": Decimal("1"),
+        "deepseek": Decimal("0.05"),
+        "work_codex": Decimal("0.5"),
+        "dot": Decimal("1"),
     },
     "daily_cap": {
-        "gemini": 100.0,
-        "antigravity_claude_gpt": 100.0,
-        "deepseek": 10.0,
-        "work_codex": 100.0,
-        "dot": 0.0,
+        "gemini": Decimal("100"),
+        "antigravity_claude_gpt": Decimal("100"),
+        "deepseek": Decimal("10"),
+        "work_codex": Decimal("100"),
+        "dot": Decimal("0"),
     },
-    "member_daily_cap": 20.0,
-    "task_cap": 5.0,
+    "member_daily_cap": Decimal("20"),
+    "task_cap": Decimal("5"),
 }
 
 ALERT_CODES = (
@@ -116,8 +119,6 @@ ALERT_CODES = (
     "RECHARGE_REMINDER",
 )
 
-_TOLERANCE = 1e-9
-
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS reservations (
     reservation_id TEXT PRIMARY KEY,
@@ -125,7 +126,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     model TEXT NOT NULL DEFAULT '',
     pool TEXT NOT NULL,
     execution_id TEXT NOT NULL,
-    estimated REAL NOT NULL,
+    estimated TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
@@ -136,7 +137,7 @@ CREATE TABLE IF NOT EXISTS ledger (
     reservation_id TEXT,
     assignee TEXT NOT NULL,
     pool TEXT NOT NULL,
-    units REAL NOT NULL,
+    units TEXT NOT NULL,
     kind TEXT NOT NULL,
     at REAL NOT NULL
 );
@@ -183,10 +184,41 @@ def _day_key(now: float) -> str:
     return datetime.fromtimestamp(now, timezone.utc).date().isoformat()
 
 
-def _to_decimal(value) -> Decimal:
-    if isinstance(value, Decimal):
-        return value
-    return Decimal(str(value))
+def _parse_decimal_strict(value) -> Decimal | None:
+    """Parse a finite non-negative Decimal; reject bool, NaN, Inf, negative, or invalid input."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, Decimal):
+            dec = value
+        elif isinstance(value, int):
+            dec = Decimal(value)
+        elif isinstance(value, float):
+            if math.isnan(value) or math.isinf(value):
+                return None
+            dec = Decimal(str(value))
+        elif isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            dec = Decimal(stripped)
+        else:
+            return None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite() or dec < Decimal("0"):
+        return None
+    return dec
+
+
+def _format_decimal(value: Decimal) -> str:
+    """Render a finite Decimal as a canonical non-scientific string."""
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
 
 
 def _merge_config(config: dict | None) -> dict:
@@ -216,12 +248,18 @@ class BudgetGate:
 
     def __init__(self, db_path: Path | str, observations_path: Path | str,
                  config: dict | None = None, *, clock=time.time,
-                 collector_secret: bytes | None = None):
+                 collector_secret: bytes | None = None,
+                 collector_keys: dict[str, bytes] | None = None):
         self.db_path = str(db_path)
         self.observations_path = Path(observations_path)
         self.config = _merge_config(config)
         self._clock = clock
         self._collector_secret = bytes(collector_secret) if collector_secret else None
+        self._collector_keys = (
+            {str(k): bytes(v) for k, v in collector_keys.items()}
+            if collector_keys
+            else None
+        )
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -232,11 +270,13 @@ class BudgetGate:
         with self._lock:
             self._conn.execute("PRAGMA busy_timeout = 30000")
             self._conn.executescript(_SCHEMA)
+            self._migrate_real_columns()
 
     # ------------------------------------------------------------------ API
 
     def preflight(self, *, assignee: str, model: str = "", execution_id: str | None = None,
-                  estimated_cost: float | None = None, require_approval: bool = False,
+                  estimated_cost: Decimal | str | int | float | None = None,
+                  require_approval: bool = False,
                   target_enabled: bool = True) -> dict:
         """Check only, never reserve."""
         now = float(self._clock())
@@ -255,7 +295,7 @@ class BudgetGate:
             return result
 
     def reserve(self, *, assignee: str, model: str = "", execution_id: str,
-                estimated_cost: float | None = None) -> dict:
+                estimated_cost: Decimal | str | int | float | None = None) -> dict:
         """Transactional reservation; idempotent per (assignee, execution_id)."""
         now = float(self._clock())
         with self._transaction():
@@ -263,7 +303,7 @@ class BudgetGate:
                 observation = {"status": "unknown", "checked_at": None, "source": None, "expires_at": None}
                 result = self._result(
                     False, "CONFIG_INVALID", "execution_id is required",
-                    ASSIGNEE_POOL.get(assignee), 0.0,
+                    ASSIGNEE_POOL.get(assignee), Decimal("0"),
                     self._needs_approval(assignee, False), observation,
                 )
                 return {**result, "reservation_id": None}
@@ -275,9 +315,10 @@ class BudgetGate:
             if row is not None and row["state"] in ("reserved", "committed"):
                 group = self._read_observation(row["pool"], now)
                 observation = self._obs_summary(group)
+                existing_est = _parse_decimal_strict(row["estimated"]) or Decimal("0")
                 result = self._result(
                     True, None, "reservation already exists for this execution",
-                    row["pool"], float(row["estimated"]),
+                    row["pool"], existing_est,
                     self._needs_approval(assignee, False), observation,
                 )
                 return {**result, "reservation_id": row["reservation_id"]}
@@ -302,24 +343,25 @@ class BudgetGate:
                 )
 
             pool = result["pool"]
-            estimated = float(result["estimated_cost"])
+            estimated_str = result["estimated_cost"]
             if row is not None:
                 reservation_id = row["reservation_id"]
                 self._conn.execute(
                     "UPDATE reservations SET model = ?, pool = ?, estimated = ?, state = 'reserved',"
                     " created_at = ?, updated_at = ? WHERE reservation_id = ?",
-                    (model, pool, estimated, now, now, reservation_id),
+                    (model, pool, estimated_str, now, now, reservation_id),
                 )
             else:
                 reservation_id = uuid.uuid4().hex
                 self._conn.execute(
                     "INSERT INTO reservations(reservation_id, assignee, model, pool, execution_id,"
                     " estimated, state, created_at, updated_at) VALUES(?,?,?,?,?,?, 'reserved', ?, ?)",
-                    (reservation_id, assignee, model, pool, execution_id, estimated, now, now),
+                    (reservation_id, assignee, model, pool, execution_id, estimated_str, now, now),
                 )
             return {**result, "reservation_id": reservation_id}
 
-    def commit(self, reservation_id: str, actual_cost: float | None = None) -> dict:
+    def commit(self, reservation_id: str,
+               actual_cost: Decimal | str | int | float | None = None) -> dict:
         """Confirm consumption; idempotent for the same reservation."""
         now = float(self._clock())
         with self._transaction():
@@ -327,29 +369,32 @@ class BudgetGate:
                 "SELECT * FROM reservations WHERE reservation_id = ?", (reservation_id,)
             ).fetchone()
             if row is None:
-                return {"committed": False, "actual_cost": 0.0, "code": "CONFLICT",
+                return {"committed": False, "actual_cost": "0", "code": "CONFLICT",
                         "reason": "unknown reservation"}
             if row["state"] == "released":
-                return {"committed": False, "actual_cost": 0.0, "code": "CONFLICT",
+                return {"committed": False, "actual_cost": "0", "code": "CONFLICT",
                         "reason": "reservation was released"}
             if row["state"] == "committed":
                 recorded = self._conn.execute(
                     "SELECT units FROM ledger WHERE reservation_id = ? AND kind = 'commit'"
                     " ORDER BY id DESC LIMIT 1", (reservation_id,)
                 ).fetchone()
-                actual = float(recorded["units"]) if recorded is not None else float(row["estimated"])
-                return {"committed": True, "actual_cost": actual}
+                raw_actual = recorded["units"] if recorded is not None else row["estimated"]
+                actual_dec = _parse_decimal_strict(raw_actual) or Decimal("0")
+                return {"committed": True, "actual_cost": _format_decimal(actual_dec)}
 
             if actual_cost is None:
-                actual = float(row["estimated"])
-            elif (isinstance(actual_cost, bool)
-                  or not isinstance(actual_cost, (int, float))
-                  or actual_cost < 0):
-                return {"committed": False, "actual_cost": 0.0, "code": "CONFIG_INVALID",
-                        "reason": "actual_cost must be a non-negative number"}
+                actual_dec = _parse_decimal_strict(row["estimated"])
+                if actual_dec is None:
+                    return {"committed": False, "actual_cost": "0", "code": "CONFIG_INVALID",
+                            "reason": "stored reservation estimate is invalid"}
             else:
-                actual = float(actual_cost)
+                actual_dec = _parse_decimal_strict(actual_cost)
+                if actual_dec is None:
+                    return {"committed": False, "actual_cost": "0", "code": "CONFIG_INVALID",
+                            "reason": "actual_cost must be a finite non-negative number"}
 
+            actual_str = _format_decimal(actual_dec)
             self._conn.execute(
                 "UPDATE reservations SET state = 'committed', updated_at = ? WHERE reservation_id = ?",
                 (now, reservation_id),
@@ -357,9 +402,9 @@ class BudgetGate:
             self._conn.execute(
                 "INSERT INTO ledger(reservation_id, assignee, pool, units, kind, at)"
                 " VALUES(?,?,?,?, 'commit', ?)",
-                (reservation_id, row["assignee"], row["pool"], actual, now),
+                (reservation_id, row["assignee"], row["pool"], actual_str, now),
             )
-            return {"committed": True, "actual_cost": actual}
+            return {"committed": True, "actual_cost": actual_str}
 
     def release(self, reservation_id: str, reason: str = "") -> dict:
         """Release a reservation (not executed / failed / orphan). Idempotent."""
@@ -382,7 +427,7 @@ class BudgetGate:
             self._conn.execute(
                 "INSERT INTO ledger(reservation_id, assignee, pool, units, kind, at)"
                 " VALUES(?,?,?,?, 'release', ?)",
-                (reservation_id, row["assignee"], row["pool"], 0.0, now),
+                (reservation_id, row["assignee"], row["pool"], "0", now),
             )
             return {"released": True}
 
@@ -424,7 +469,7 @@ class BudgetGate:
 
     def register_account_binding(self, *, assignee: str, pool: str, account_id: str,
                                  confirmed_by: str = "owner", note: str = "") -> dict:
-        """Persist Owner-confirmed account sharing evidence (cannot be self-asserted via JSON)."""
+        """Persist Owner-confirmed account binding (cannot be self-asserted via JSON)."""
         if confirmed_by != "owner":
             raise PermissionError("only owner can confirm account bindings")
         if assignee not in ASSIGNEE_POOL:
@@ -452,6 +497,26 @@ class BudgetGate:
             "confirmed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
         }
 
+    def revoke_account_binding(self, *, assignee: str, revoked_by: str = "owner") -> dict:
+        """Revoke an active Owner-confirmed account binding."""
+        if revoked_by != "owner":
+            raise PermissionError("only owner can revoke account bindings")
+        if assignee not in ASSIGNEE_POOL:
+            raise ValueError(f"unknown assignee {assignee!r}")
+        now = float(self._clock())
+        with self._transaction():
+            cur = self._conn.execute(
+                "UPDATE account_bindings SET revoked_at = ?"
+                " WHERE assignee = ? AND revoked_at IS NULL",
+                (now, assignee),
+            )
+            revoked = cur.rowcount > 0
+        return {
+            "assignee": assignee,
+            "revoked": revoked,
+            "revoked_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        }
+
     def create_recharge_alert(self, *, actor: str, pool: str, message: str,
                               assignee: str = "") -> dict:
         """Create a recharge reminder alert only (never tops up, edits caps, or bypasses gate)."""
@@ -476,34 +541,38 @@ class BudgetGate:
         }
 
     def budget_view(self) -> dict:
-        """Pool / member balances plus recent alerts for the quota center."""
+        """Pool / member balances plus recent alerts for the quota center (exact Decimal strings)."""
         now = float(self._clock())
+        deepseek_currency = self._deepseek_currency()
+        deepseek_unit = deepseek_currency.lower() if deepseek_currency else POOL_UNITS["deepseek"]
         with self._transaction():
             pools = {}
             for pool in POOLS:
-                cap = float(self.config["daily_cap"][pool])
-                reserved = self._reserved_units(now=now, pool=pool)
-                committed = self._committed_units(now=now, pool=pool)
+                cap = _parse_decimal_strict(self.config["daily_cap"][pool]) or Decimal("0")
+                reserved = self._reserved_decimal(now=now, pool=pool)
+                committed = self._committed_decimal(now=now, pool=pool)
+                remaining = max(Decimal("0"), cap - reserved - committed)
                 pools[pool] = {
-                    "unit": POOL_UNITS[pool],
-                    "daily_cap": cap,
-                    "reserved": reserved,
-                    "committed": committed,
-                    "remaining": max(0.0, cap - reserved - committed),
+                    "unit": deepseek_unit if pool == "deepseek" else POOL_UNITS[pool],
+                    "daily_cap": _format_decimal(cap),
+                    "reserved": _format_decimal(reserved),
+                    "committed": _format_decimal(committed),
+                    "remaining": _format_decimal(remaining),
                 }
             members = {}
+            member_cap = _parse_decimal_strict(self.config["member_daily_cap"]) or Decimal("0")
             for assignee, default_pool in ASSIGNEE_POOL.items():
                 pool = self._resolve_pool(assignee, now) or default_pool
-                cap = float(self.config["member_daily_cap"])
-                reserved = self._reserved_units(now=now, assignee=assignee)
-                committed = self._committed_units(now=now, assignee=assignee)
+                reserved = self._reserved_decimal(now=now, assignee=assignee)
+                committed = self._committed_decimal(now=now, assignee=assignee)
+                remaining = max(Decimal("0"), member_cap - reserved - committed)
                 members[assignee] = {
                     "pool": pool,
-                    "unit": POOL_UNITS[pool],
-                    "daily_cap": cap,
-                    "reserved": reserved,
-                    "committed": committed,
-                    "remaining": max(0.0, cap - reserved - committed),
+                    "unit": deepseek_unit if pool == "deepseek" else POOL_UNITS[pool],
+                    "daily_cap": _format_decimal(member_cap),
+                    "reserved": _format_decimal(reserved),
+                    "committed": _format_decimal(committed),
+                    "remaining": _format_decimal(remaining),
                 }
             return {
                 "accounting_mode": "estimated_reservation_units",
@@ -527,6 +596,96 @@ class BudgetGate:
 
     # ------------------------------------------------------------- internals
 
+    def _migrate_real_columns(self) -> None:
+        """Idempotently migrate legacy SQLite REAL estimated/units columns to TEXT."""
+        res_cols = {
+            row["name"]: str(row["type"]).upper()
+            for row in self._conn.execute("PRAGMA table_info(reservations)").fetchall()
+        }
+        ledger_cols = {
+            row["name"]: str(row["type"]).upper()
+            for row in self._conn.execute("PRAGMA table_info(ledger)").fetchall()
+        }
+        needs_res = res_cols.get("estimated") != "TEXT"
+        needs_ledger = ledger_cols.get("units") != "TEXT"
+        if not needs_res and not needs_ledger:
+            return
+
+        with self._transaction():
+            if needs_res:
+                self._conn.execute(
+                    """
+                    CREATE TABLE reservations_v2 (
+                        reservation_id TEXT PRIMARY KEY,
+                        assignee TEXT NOT NULL,
+                        model TEXT NOT NULL DEFAULT '',
+                        pool TEXT NOT NULL,
+                        execution_id TEXT NOT NULL,
+                        estimated TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        UNIQUE(assignee, execution_id)
+                    )
+                    """
+                )
+                rows = self._conn.execute(
+                    "SELECT reservation_id, assignee, model, pool, execution_id,"
+                    " estimated, state, created_at, updated_at FROM reservations"
+                ).fetchall()
+                for row in rows:
+                    dec = _parse_decimal_strict(row["estimated"])
+                    est_str = _format_decimal(dec) if dec is not None else "0"
+                    self._conn.execute(
+                        "INSERT INTO reservations_v2(reservation_id, assignee, model, pool,"
+                        " execution_id, estimated, state, created_at, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?)",
+                        (
+                            row["reservation_id"], row["assignee"], row["model"], row["pool"],
+                            row["execution_id"], est_str, row["state"],
+                            row["created_at"], row["updated_at"],
+                        ),
+                    )
+                self._conn.execute("DROP TABLE reservations")
+                self._conn.execute("ALTER TABLE reservations_v2 RENAME TO reservations")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_reservations_day ON reservations(state, created_at)"
+                )
+
+            if needs_ledger:
+                self._conn.execute(
+                    """
+                    CREATE TABLE ledger_v2 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        reservation_id TEXT,
+                        assignee TEXT NOT NULL,
+                        pool TEXT NOT NULL,
+                        units TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        at REAL NOT NULL
+                    )
+                    """
+                )
+                rows = self._conn.execute(
+                    "SELECT id, reservation_id, assignee, pool, units, kind, at FROM ledger"
+                ).fetchall()
+                for row in rows:
+                    dec = _parse_decimal_strict(row["units"])
+                    units_str = _format_decimal(dec) if dec is not None else "0"
+                    self._conn.execute(
+                        "INSERT INTO ledger_v2(id, reservation_id, assignee, pool, units, kind, at)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (
+                            row["id"], row["reservation_id"], row["assignee"],
+                            row["pool"], units_str, row["kind"], row["at"],
+                        ),
+                    )
+                self._conn.execute("DROP TABLE ledger")
+                self._conn.execute("ALTER TABLE ledger_v2 RENAME TO ledger")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ledger_day ON ledger(kind, at)"
+                )
+
     @contextmanager
     def _transaction(self):
         with self._lock:
@@ -538,6 +697,22 @@ class BudgetGate:
                 raise
             else:
                 self._conn.commit()
+
+    def _deepseek_currency(self) -> str | None:
+        raw = self.config.get("deepseek_currency", "CNY")
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().upper()
+        if cleaned not in SUPPORTED_DEEPSEEK_CURRENCIES:
+            return None
+        return cleaned
+
+    def _owner_account_binding(self, assignee: str, pool: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT account_id, confirmed_by, confirmed_at FROM account_bindings"
+            " WHERE assignee = ? AND pool = ? AND confirmed_by = 'owner' AND revoked_at IS NULL",
+            (assignee, pool),
+        ).fetchone()
 
     def _resolve_pool(self, assignee: str, now: float) -> str | None:
         """Resolve pool strictly from server-owned account_bindings (never observation JSON)."""
@@ -559,17 +734,28 @@ class BudgetGate:
         if pool is None:
             result = self._result(
                 False, "CONFIG_INVALID", f"assignee {assignee!r} is not mapped to a budget pool",
-                None, 0.0, needs_approval, empty_observation,
+                None, Decimal("0"), needs_approval, empty_observation,
             )
             return result, None
 
-        cost = self._estimate(pool, estimated_cost)
-        if cost is None:
+        cost_dec = self._estimate(pool, estimated_cost)
+        if cost_dec is None:
             result = self._result(
-                False, "CONFIG_INVALID", "estimated_cost must be a non-negative number",
-                pool, 0.0, needs_approval, empty_observation,
+                False, "CONFIG_INVALID", "estimated_cost must be a finite non-negative number",
+                pool, Decimal("0"), needs_approval, empty_observation,
             )
             return result, None
+
+        target_currency = None
+        if pool == "deepseek":
+            target_currency = self._deepseek_currency()
+            if target_currency is None:
+                result = self._result(
+                    False, "CONFIG_INVALID",
+                    f"unsupported deepseek_currency {self.config.get('deepseek_currency')!r}; must be CNY or USD",
+                    pool, cost_dec, needs_approval, empty_observation,
+                )
+                return result, None
 
         group = self._read_observation(pool, now)
         observation = self._obs_summary(group)
@@ -577,7 +763,7 @@ class BudgetGate:
         if not target_enabled or not self._target_allowed(pool) or not self._assignee_allowed(assignee):
             result = self._result(
                 False, "TARGET_DISABLED", f"assignee {assignee!r} / target {pool} is disabled by server policy",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
@@ -588,39 +774,39 @@ class BudgetGate:
                 result = self._result(
                     False, "APPROVAL_REQUIRED",
                     f"assignee {assignee!r} requires a one-time owner approval",
-                    pool, cost, True, observation,
+                    pool, cost_dec, True, observation,
                 )
                 return result, None
 
         status = observation["status"]
-        if status == "invalid_ttl":
+        if status in ("invalid_ttl", "oversized", "corrupt"):
             result = self._result(
-                False, "CONFIG_INVALID", f"invalid ttl_seconds or expires_at for {pool}",
-                pool, cost, needs_approval, observation,
+                False, "CONFIG_INVALID", f"invalid quota observation ({status}) for {pool}",
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
         if status == "unknown":
             result = self._result(
                 False, "QUOTA_UNKNOWN", f"no usable quota observation for {pool}",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
         if status == "unverified":
             result = self._result(
                 False, "QUOTA_UNVERIFIED", f"quota observation source for {pool} is not verifiable",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
         if status == "exhausted" or group.get("is_available") is False:
             result = self._result(
                 False, "QUOTA_EXHAUSTED", f"quota for {pool} reports unavailable/exhausted",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
         if status != "snapshot":
             result = self._result(
                 False, "QUOTA_STALE", f"quota observation for {pool} is stale ({status})",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
@@ -628,31 +814,60 @@ class BudgetGate:
             result = self._result(
                 False, "QUOTA_UNVERIFIED",
                 f"{pool} collector account does not match agent account (NOT_CONNECTED)",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
-        target_currency = str(self.config.get("deepseek_currency", "CNY")).upper() if pool == "deepseek" else None
-        if pool == "deepseek" and group.get("currency") and group.get("currency") != target_currency:
-            result = self._result(
-                False, "QUOTA_UNKNOWN",
-                f"deepseek observation currency {group.get('currency')!r} does not match target {target_currency!r}",
-                pool, cost, needs_approval, observation,
+        if pool == "deepseek":
+            binding = group.get("account_binding")
+            api_account_id = (
+                binding.get("api_account_id", "").strip()
+                if isinstance(binding, dict) and isinstance(binding.get("api_account_id"), str)
+                else ""
             )
-            return result, None
+            if not api_account_id:
+                result = self._result(
+                    False, "QUOTA_UNVERIFIED",
+                    "deepseek observation missing account_binding.api_account_id (NOT_CONNECTED)",
+                    pool, cost_dec, needs_approval, observation,
+                )
+                return result, None
+            owner_binding = self._owner_account_binding(assignee, "deepseek")
+            if owner_binding is None:
+                result = self._result(
+                    False, "QUOTA_UNVERIFIED",
+                    "deepseek API account has no active owner-confirmed account_binding (NOT_CONNECTED)",
+                    pool, cost_dec, needs_approval, observation,
+                )
+                return result, None
+            if owner_binding["account_id"] != api_account_id:
+                result = self._result(
+                    False, "QUOTA_UNVERIFIED",
+                    "deepseek observation api_account_id does not match owner-confirmed account_binding (NOT_CONNECTED)",
+                    pool, cost_dec, needs_approval, observation,
+                )
+                return result, None
+
+            obs_currency = group.get("currency")
+            if not isinstance(obs_currency, str) or obs_currency.strip().upper() != target_currency:
+                result = self._result(
+                    False, "QUOTA_UNKNOWN",
+                    f"deepseek observation currency {obs_currency!r} does not match configured {target_currency!r}",
+                    pool, cost_dec, needs_approval, observation,
+                )
+                return result, None
 
         available = self._available(pool, group, target_currency=target_currency)
         if available is None:
             result = self._result(
                 False, "QUOTA_UNKNOWN", f"quota metric for {pool} is empty",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
-        cost_dec = _to_decimal(cost)
         if available <= Decimal("0"):
             result = self._result(
                 False, "QUOTA_EXHAUSTED", f"quota for {pool} is exhausted",
-                pool, cost, needs_approval, observation,
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
@@ -660,53 +875,68 @@ class BudgetGate:
         if pool_reserved + cost_dec > available:
             result = self._result(
                 False, "QUOTA_EXHAUSTED",
-                f"reserved ({pool_reserved}) + estimated ({cost_dec}) exceeds remaining quota {available} for {pool}",
-                pool, cost, needs_approval, observation,
+                f"reserved ({_format_decimal(pool_reserved)}) + estimated ({_format_decimal(cost_dec)})"
+                f" exceeds remaining quota {_format_decimal(available)} for {pool}",
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
-        task_cap_dec = _to_decimal(self.config["task_cap"])
+        task_cap_dec = _parse_decimal_strict(self.config["task_cap"])
+        if task_cap_dec is None:
+            result = self._result(
+                False, "CONFIG_INVALID", "task_cap must be a finite non-negative number",
+                pool, cost_dec, needs_approval, observation,
+            )
+            return result, None
         if cost_dec > task_cap_dec:
             result = self._result(
                 False, "BUDGET_TASK",
-                f"estimated cost {cost_dec} exceeds task cap {task_cap_dec}",
-                pool, cost, needs_approval, observation,
+                f"estimated cost {_format_decimal(cost_dec)} exceeds task cap {_format_decimal(task_cap_dec)}",
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
-        member_cap = _to_decimal(self.config["member_daily_cap"])
+        member_cap = _parse_decimal_strict(self.config["member_daily_cap"])
+        if member_cap is None:
+            result = self._result(
+                False, "CONFIG_INVALID", "member_daily_cap must be a finite non-negative number",
+                pool, cost_dec, needs_approval, observation,
+            )
+            return result, None
         member_used = self._member_used_decimal(assignee, now)
         if member_used + cost_dec > member_cap:
             result = self._result(
                 False, "BUDGET_MEMBER",
-                f"member {assignee!r} daily budget would exceed {member_cap}",
-                pool, cost, needs_approval, observation,
+                f"member {assignee!r} daily budget would exceed {_format_decimal(member_cap)}",
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
-        pool_cap = _to_decimal(self.config["daily_cap"][pool])
+        pool_cap = _parse_decimal_strict(self.config["daily_cap"][pool])
+        if pool_cap is None:
+            result = self._result(
+                False, "CONFIG_INVALID", f"daily_cap for {pool} must be a finite non-negative number",
+                pool, cost_dec, needs_approval, observation,
+            )
+            return result, None
         pool_used = self._pool_used_decimal(pool, now)
         if pool_used + cost_dec > pool_cap:
             result = self._result(
                 False, "BUDGET_GLOBAL",
-                f"pool {pool} daily budget would exceed {pool_cap}",
-                pool, cost, needs_approval, observation,
+                f"pool {pool} daily budget would exceed {_format_decimal(pool_cap)}",
+                pool, cost_dec, needs_approval, observation,
             )
             return result, None
 
         result = self._result(
-            True, None, "within budget", pool, cost, needs_approval, observation,
+            True, None, "within budget", pool, cost_dec, needs_approval, observation,
         )
         return result, approval_id
 
-    def _estimate(self, pool: str, estimated_cost):
+    def _estimate(self, pool: str, estimated_cost) -> Decimal | None:
         if estimated_cost is None:
-            return float(self.config["default_reserve"][pool])
-        if isinstance(estimated_cost, bool) or not isinstance(estimated_cost, (int, float)):
-            return None
-        if estimated_cost < 0:
-            return None
-        return float(estimated_cost)
+            return _parse_decimal_strict(self.config["default_reserve"][pool])
+        return _parse_decimal_strict(estimated_cost)
 
     def _target_allowed(self, pool: str) -> bool:
         targets = self.config.get("targets") or {}
@@ -743,6 +973,7 @@ class BudgetGate:
                 self.observations_path,
                 now=now_dt,
                 collector_secret=self._collector_secret,
+                collector_keys=self._collector_keys,
             )
         except (OSError, ValueError):
             data = {"groups": []}
@@ -772,19 +1003,26 @@ class BudgetGate:
             if metric.get("value") is not None
         ]
         if POOL_UNITS.get(pool) == "pct":
-            values = [_to_decimal(metric["value"]) for metric in metrics]
+            values: list[Decimal] = []
+            for metric in metrics:
+                parsed = _parse_decimal_strict(metric["value"])
+                if parsed is None:
+                    return None
+                values.append(parsed)
             return min(values) if values else None
         if pool == "deepseek":
             expected_field = "balance_usd" if (target_currency or "CNY").upper() == "USD" else "balance_cny"
             for metric in metrics:
                 if metric.get("field") == expected_field:
-                    return _to_decimal(metric["value"])
+                    return _parse_decimal_strict(metric["value"])
             return None
-        balances = [
-            _to_decimal(metric["value"])
-            for metric in metrics
-            if any(hint in str(metric.get("label", "")).lower() for hint in cls._BALANCE_LABEL_HINTS)
-        ]
+        balances: list[Decimal] = []
+        for metric in metrics:
+            if any(hint in str(metric.get("label", "")).lower() for hint in cls._BALANCE_LABEL_HINTS):
+                parsed = _parse_decimal_strict(metric["value"])
+                if parsed is None:
+                    return None
+                balances.append(parsed)
         return min(balances) if balances else None
 
     def _reserved_decimal(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> Decimal:
@@ -800,7 +1038,12 @@ class BudgetGate:
             query += " AND assignee = ?"
             params.append(assignee)
         rows = self._conn.execute(query, params).fetchall()
-        return sum((_to_decimal(row[0]) for row in rows), Decimal("0"))
+        total = Decimal("0")
+        for row in rows:
+            dec = _parse_decimal_strict(row[0])
+            if dec is not None:
+                total += dec
+        return total
 
     def _committed_decimal(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> Decimal:
         query = (
@@ -815,7 +1058,12 @@ class BudgetGate:
             query += " AND assignee = ?"
             params.append(assignee)
         rows = self._conn.execute(query, params).fetchall()
-        return sum((_to_decimal(row[0]) for row in rows), Decimal("0"))
+        total = Decimal("0")
+        for row in rows:
+            dec = _parse_decimal_strict(row[0])
+            if dec is not None:
+                total += dec
+        return total
 
     def _member_used_decimal(self, assignee: str, now: float) -> Decimal:
         return self._reserved_decimal(now=now, assignee=assignee) + self._committed_decimal(
@@ -824,44 +1072,6 @@ class BudgetGate:
 
     def _pool_used_decimal(self, pool: str, now: float) -> Decimal:
         return self._reserved_decimal(now=now, pool=pool) + self._committed_decimal(
-            now=now, pool=pool
-        )
-
-    def _reserved_units(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> float:
-        query = (
-            "SELECT COALESCE(SUM(estimated), 0) FROM reservations"
-            " WHERE state = 'reserved' AND created_at >= ?"
-        )
-        params = [_day_start(now)]
-        if pool is not None:
-            query += " AND pool = ?"
-            params.append(pool)
-        if assignee is not None:
-            query += " AND assignee = ?"
-            params.append(assignee)
-        return float(self._conn.execute(query, params).fetchone()[0] or 0.0)
-
-    def _committed_units(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> float:
-        query = (
-            "SELECT COALESCE(SUM(units), 0) FROM ledger"
-            " WHERE kind = 'commit' AND at >= ?"
-        )
-        params = [_day_start(now)]
-        if pool is not None:
-            query += " AND pool = ?"
-            params.append(pool)
-        if assignee is not None:
-            query += " AND assignee = ?"
-            params.append(assignee)
-        return float(self._conn.execute(query, params).fetchone()[0] or 0.0)
-
-    def _member_used(self, assignee: str, now: float) -> float:
-        return self._reserved_units(now=now, assignee=assignee) + self._committed_units(
-            now=now, assignee=assignee
-        )
-
-    def _pool_used(self, pool: str, now: float) -> float:
-        return self._reserved_units(now=now, pool=pool) + self._committed_units(
             now=now, pool=pool
         )
 
@@ -889,13 +1099,13 @@ class BudgetGate:
 
     @staticmethod
     def _result(allow: bool, code: str | None, reason: str, pool: str | None,
-                estimated_cost: float, needs_owner_approval: bool, observation: dict) -> dict:
+                estimated_cost: Decimal, needs_owner_approval: bool, observation: dict) -> dict:
         return {
             "allow": bool(allow),
             "code": code,
             "reason": reason,
             "pool": pool,
-            "estimated_cost": float(estimated_cost),
+            "estimated_cost": _format_decimal(estimated_cost),
             "needs_owner_approval": bool(needs_owner_approval),
             "observation": {
                 "status": observation.get("status", "unknown"),

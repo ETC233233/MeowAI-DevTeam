@@ -15,7 +15,7 @@ from starlette.routing import Route
 
 from .protocol import (
     AGENTS, ROLES, AccountBindingInput, AlertInput, ApprovalInput, Config, Decision,
-    PreflightInput, Submission, TaskInput, Verdict,
+    PreflightInput, RevokeAccountBindingInput, Submission, TaskInput, Verdict,
 )
 from .runner import GitWorkspace, MockAdapter, Runner
 from .store import Problem, Store, require_role
@@ -106,7 +106,8 @@ def integer(request, name, default, lower, upper):
 
 
 def build_app(data_dir: Path, config: Config, *, port=8765,
-              budget_config: dict | None = None, collector_secret: bytes | None = None):
+              budget_config: dict | None = None, collector_secret: bytes | None = None,
+              collector_keys: dict[str, bytes] | None = None):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -115,11 +116,14 @@ def build_app(data_dir: Path, config: Config, *, port=8765,
         with instance_lock(data_dir / ".instance.lock"):
             app.state.tokens = credentials(data_dir / "roles.local.json")
             from .budget import BudgetGate
+            effective_budget_config = dict(budget_config or {})
+            effective_budget_config.setdefault("deepseek_currency", config.deepseek_currency)
             gate = BudgetGate(
                 data_dir / "budget.sqlite3",
                 data_dir / "quota_observations.json",
-                config=budget_config,
+                config=effective_budget_config,
                 collector_secret=collector_secret,
+                collector_keys=collector_keys,
             )
             app.state.store = Store(data_dir / "meowteam.sqlite3", budget_gate=gate)
             app.state.store.reconcile_orphan_reservations()
@@ -281,6 +285,19 @@ def build_app(data_dir: Path, config: Config, *, port=8765,
             status_code=201,
         )
 
+    async def budget_account_binding_revoke(request):
+        role = actor(request)
+        require_role(role, "owner")
+        body = await payload(request, RevokeAccountBindingInput)
+        return JSONResponse(
+            await asyncio.to_thread(
+                request.app.state.store.budget.revoke_account_binding,
+                assignee=body.assignee,
+                revoked_by="owner",
+            ),
+            status_code=200,
+        )
+
     async def index(request):
         return FileResponse(STATIC / "index.html")
 
@@ -305,6 +322,7 @@ def build_app(data_dir: Path, config: Config, *, port=8765,
         Route("/api/v1/budget/approvals", budget_approval, methods=["POST"]),
         Route("/api/v1/budget/alerts", budget_alert, methods=["POST"]),
         Route("/api/v1/budget/account-bindings", budget_account_binding, methods=["POST"]),
+        Route("/api/v1/budget/account-bindings/revoke", budget_account_binding_revoke, methods=["POST"]),
     ])
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
 

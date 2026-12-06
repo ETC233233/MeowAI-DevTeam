@@ -9,15 +9,23 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+import sqlite3
 from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from meowteam.__main__ import COLLECTOR_SECRET_ENV, load_collector_secret, main as cli_main
+from meowteam.__main__ import (
+    COLLECTOR_SECRET_ENV,
+    DEEPSEEK_CURRENCY_ENV,
+    load_collector_secret,
+    load_deepseek_currency,
+    main as cli_main,
+)
 from meowteam.budget import BudgetGate
 from meowteam.protocol import AGENTS, Config, Report, Finding, TaskInput
-from meowteam.quota_center import write_signed_observations
+from meowteam.quota_center import MAX_OBSERVATIONS_BYTES, write_signed_observations
 from meowteam.server import build_app
 from meowteam.store import Problem, Store
 
@@ -60,8 +68,10 @@ def _fresh_obs(*, now: datetime | None = None, gemini_pct: float = 80.0,
         "deepseek": {
             "checked_at": iso,
             "source": "collector:deepseek_wallet",
-            "balance_cny": deepseek_cny,
-            "today_cny": 0.0,
+            "currency": "CNY",
+            "balance_cny": str(deepseek_cny),
+            "today_cny": "0",
+            "account_binding": {"api_account_id": "ds-test-acct"},
         },
         "work_codex": {
             "checked_at": iso,
@@ -318,32 +328,35 @@ class BudgetGateUnitTests(unittest.TestCase):
         self.assertEqual(len(allowed), 5)
         self.assertEqual(len(denied), 7)
         view = gate.budget_view()
-        self.assertAlmostEqual(view["pools"]["gemini"]["reserved"], 5.0)
-        self.assertAlmostEqual(view["pools"]["gemini"]["remaining"], 0.0)
+        self.assertEqual(Decimal(view["pools"]["gemini"]["reserved"]), Decimal("5"))
+        self.assertEqual(Decimal(view["pools"]["gemini"]["remaining"]), Decimal("0"))
 
     def test_idempotent_reserve_commit_and_release(self):
         _write_obs(self.obs_path, _fresh_obs(deepseek_cny=10.0))
         gate = self.make_gate()
+        gate.register_account_binding(
+            assignee="deepseek", pool="deepseek", account_id="ds-test-acct", confirmed_by="owner",
+        )
 
-        r1 = gate.reserve(assignee="deepseek", execution_id="dup-1", estimated_cost=0.5)
-        r2 = gate.reserve(assignee="deepseek", execution_id="dup-1", estimated_cost=0.5)
+        r1 = gate.reserve(assignee="deepseek", execution_id="dup-1", estimated_cost=Decimal("0.5"))
+        r2 = gate.reserve(assignee="deepseek", execution_id="dup-1", estimated_cost=Decimal("0.5"))
         self.assertTrue(r1["allow"] and r2["allow"])
         self.assertEqual(r1["reservation_id"], r2["reservation_id"])
-        self.assertAlmostEqual(gate.budget_view()["pools"]["deepseek"]["reserved"], 0.5)
+        self.assertEqual(Decimal(gate.budget_view()["pools"]["deepseek"]["reserved"]), Decimal("0.5"))
 
-        c1 = gate.commit(r1["reservation_id"], actual_cost=0.4)
-        c2 = gate.commit(r1["reservation_id"], actual_cost=0.4)
+        c1 = gate.commit(r1["reservation_id"], actual_cost=Decimal("0.4"))
+        c2 = gate.commit(r1["reservation_id"], actual_cost=Decimal("0.4"))
         self.assertTrue(c1["committed"] and c2["committed"])
-        self.assertAlmostEqual(c2["actual_cost"], 0.4)
-        self.assertAlmostEqual(gate.budget_view()["pools"]["deepseek"]["committed"], 0.4)
-        self.assertAlmostEqual(gate.budget_view()["pools"]["deepseek"]["reserved"], 0.0)
+        self.assertEqual(Decimal(c2["actual_cost"]), Decimal("0.4"))
+        self.assertEqual(Decimal(gate.budget_view()["pools"]["deepseek"]["committed"]), Decimal("0.4"))
+        self.assertEqual(Decimal(gate.budget_view()["pools"]["deepseek"]["reserved"]), Decimal("0"))
 
         # Release idempotency
-        r3 = gate.reserve(assignee="deepseek", execution_id="rel-1", estimated_cost=0.5)
+        r3 = gate.reserve(assignee="deepseek", execution_id="rel-1", estimated_cost=Decimal("0.5"))
         rel1 = gate.release(r3["reservation_id"], reason="failed")
         rel2 = gate.release(r3["reservation_id"], reason="failed")
         self.assertTrue(rel1["released"] and rel2["released"])
-        self.assertAlmostEqual(gate.budget_view()["pools"]["deepseek"]["reserved"], 0.0)
+        self.assertEqual(Decimal(gate.budget_view()["pools"]["deepseek"]["reserved"]), Decimal("0"))
 
     def test_claude_one_time_approval_and_codex_default_disabled(self):
         _write_obs(self.obs_path, _fresh_obs(claude_pct=80.0, codex_pct=80.0))
@@ -417,7 +430,7 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
 
         # Reservation must have been released cleanly; task never became running
         self.assertEqual(store.budget.list_active_reservations(), [])
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("0"))
         self.assertEqual(store.get("leader", task_id)["status"], "queued")
 
     def test_orphan_reservation_reconciliation(self):
@@ -461,20 +474,20 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
         # Task is completed (review), reservation is still reserved (not committed yet)
         self.assertEqual(store.get("leader", task_id)["status"], "review")
         self.assertEqual(len(store.budget.list_active_reservations()), 1)
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 0.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["committed"]), Decimal("0"))
 
         # Reconciliation must COMMIT (not release!) the pending reservation
         reconciled = store.reconcile_orphan_reservations()
         self.assertEqual(reconciled["committed"], [reservation_id])
         self.assertEqual(reconciled["released"], [])
         self.assertEqual(store.budget.list_active_reservations(), [])
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 1.0)
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["committed"]), Decimal("1"))
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("0"))
 
         # Repeated reconciliation is idempotent and never double-charges
         reconciled_again = store.reconcile_orphan_reservations()
         self.assertEqual(reconciled_again, {"committed": [], "released": []})
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 1.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["committed"]), Decimal("1"))
 
     def test_complete_commits_and_fail_expire_release_by_reservation_id(self):
         _write_obs(self.root / "quota_observations.json", _fresh_obs())
@@ -483,22 +496,22 @@ class StoreAndHttpBudgetGateTests(unittest.TestCase):
         # Claim -> complete => committed
         t1 = store.create("leader", _task_input("gemini-neon"))["task_id"]
         _, run1 = store.claim("gemini-neon", 90, runner="bridge")
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 1.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("1"))
         report = Report(
             kind="report",
             summary="Done",
             findings=[Finding(criterion="Verify gate behavior", result="unverified", detail="ok")],
         )
         store.complete(t1, "gemini-neon", run1, report)
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["committed"], 1.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("0"))
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["committed"]), Decimal("1"))
 
         # Claim -> expire => released
         store.create("leader", _task_input("gemini-neon"))
         store.claim("gemini-neon", 0, runner="bridge")
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 1.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("1"))
         store.expire()
-        self.assertAlmostEqual(store.budget.budget_view()["pools"]["gemini"]["reserved"], 0.0)
+        self.assertEqual(Decimal(store.budget.budget_view()["pools"]["gemini"]["reserved"]), Decimal("0"))
 
     def test_http_agent_claim_and_deepseek_reminder_only(self):
         with TestClient(
@@ -734,6 +747,300 @@ class StartupCollectorSecretTests(unittest.TestCase):
             r_ok = client.post("/api/v1/agent/claim", headers=auth("gemini-neon"))
             self.assertEqual(r_ok.status_code, 200)
             self.assertEqual(r_ok.json()["task"]["status"], "running")
+
+
+class BudgetGateF1ToF7Tests(unittest.TestCase):
+    """Comprehensive tests for PR #13 F1, F2, F5, F6, F7 fixes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.obs_path = self.root / "quota_observations.json"
+        self.db_path = self.root / "budget.sqlite3"
+
+    def _make_gate(self, config: dict | None = None, *, bind_deepseek: bool = True) -> BudgetGate:
+        gate = BudgetGate(
+            self.db_path, self.obs_path, config=config, collector_secret=TEST_COLLECTOR_SECRET,
+        )
+        self.addCleanup(gate.close)
+        if bind_deepseek:
+            gate.register_account_binding(
+                assignee="deepseek", pool="deepseek", account_id="ds-test-acct", confirmed_by="owner",
+            )
+        return gate
+
+    def test_f1_decimal_end_to_end_precision_exhaustion_large_and_ledger(self):
+        # 1. 0.1 + 0.2 == 0.3, exact exhaustion, and minimal-precision overshoot
+        _write_obs(self.obs_path, _fresh_obs(deepseek_cny="0.30"))
+        gate = self._make_gate()
+        r1 = gate.reserve(assignee="deepseek", execution_id="e1", estimated_cost=Decimal("0.1"))
+        r2 = gate.reserve(assignee="deepseek", execution_id="e2", estimated_cost="0.2")
+        self.assertTrue(r1["allow"] and r2["allow"])
+        self.assertEqual(Decimal(gate.budget_view()["pools"]["deepseek"]["reserved"]), Decimal("0.3"))
+
+        # Exceeding balance by minimal precision (0.0001) fails closed
+        r3 = gate.reserve(assignee="deepseek", execution_id="e3", estimated_cost=Decimal("0.0001"))
+        self.assertFalse(r3["allow"])
+        self.assertEqual(r3["code"], "QUOTA_EXHAUSTED")
+
+        # Commit & release ledger exactness
+        c1 = gate.commit(r1["reservation_id"], actual_cost=Decimal("0.05"))
+        self.assertTrue(c1["committed"])
+        self.assertEqual(c1["actual_cost"], "0.05")
+        rel2 = gate.release(r2["reservation_id"], reason="cancelled")
+        self.assertTrue(rel2["released"])
+        view = gate.budget_view()["pools"]["deepseek"]
+        self.assertEqual(Decimal(view["committed"]), Decimal("0.05"))
+        self.assertEqual(Decimal(view["reserved"]), Decimal("0"))
+        self.assertEqual(Decimal(view["remaining"]), Decimal("9.95"))
+
+        # 2. Large amount exceeding IEEE-754 float64 53-bit precision (123456789012345.01)
+        large_balance = "123456789012345.01"
+        _write_obs(self.obs_path, _fresh_obs(deepseek_cny=large_balance))
+        large_gate = BudgetGate(
+            self.root / "large.sqlite3",
+            self.obs_path,
+            config={
+                "daily_cap": {"deepseek": "200000000000000.00"},
+                "member_daily_cap": "200000000000000.00",
+                "task_cap": "200000000000000.00",
+            },
+            collector_secret=TEST_COLLECTOR_SECRET,
+        )
+        self.addCleanup(large_gate.close)
+        large_gate.register_account_binding(
+            assignee="deepseek", pool="deepseek", account_id="ds-test-acct", confirmed_by="owner",
+        )
+        rl1 = large_gate.reserve(assignee="deepseek", execution_id="big-1", estimated_cost=Decimal("123456789012345.00"))
+        self.assertTrue(rl1["allow"])
+        self.assertEqual(rl1["estimated_cost"], "123456789012345")
+        # Exact remaining is 0.01: 0.01 succeeds, 0.01 more fails
+        rl2 = large_gate.reserve(assignee="deepseek", execution_id="big-2", estimated_cost=Decimal("0.01"))
+        self.assertTrue(rl2["allow"])
+        rl3 = large_gate.reserve(assignee="deepseek", execution_id="big-3", estimated_cost=Decimal("0.01"))
+        self.assertFalse(rl3["allow"])
+        self.assertEqual(rl3["code"], "QUOTA_EXHAUSTED")
+        self.assertEqual(large_gate.budget_view()["pools"]["deepseek"]["reserved"], large_balance)
+
+    def test_f1_legacy_real_sqlite_schema_migration_preserves_rows(self):
+        legacy_db = self.root / "legacy_budget.sqlite3"
+        now_ts = datetime.now(timezone.utc).timestamp()
+        conn = sqlite3.connect(legacy_db)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    assignee TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    pool TEXT NOT NULL,
+                    execution_id TEXT NOT NULL,
+                    estimated REAL NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('reserved', 'committed', 'released')),
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(assignee, execution_id)
+                );
+                CREATE TABLE ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reservation_id TEXT,
+                    assignee TEXT NOT NULL,
+                    pool TEXT NOT NULL,
+                    units REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    at REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO reservations VALUES('res-old-1','deepseek','','deepseek','exec-old-1',0.05,'reserved',?,?)",
+                (now_ts, now_ts),
+            )
+            conn.execute(
+                "INSERT INTO ledger(reservation_id, assignee, pool, units, kind, at)"
+                " VALUES('res-old-0','deepseek','deepseek',0.25,'commit',?)",
+                (now_ts,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Opening BudgetGate automatically migrates REAL -> TEXT and preserves exact rows
+        gate = BudgetGate(legacy_db, self.obs_path, collector_secret=TEST_COLLECTOR_SECRET)
+        self.addCleanup(gate.close)
+        res_cols = {
+            r["name"]: r["type"].upper()
+            for r in gate._conn.execute("PRAGMA table_info(reservations)").fetchall()
+        }
+        led_cols = {
+            r["name"]: r["type"].upper()
+            for r in gate._conn.execute("PRAGMA table_info(ledger)").fetchall()
+        }
+        self.assertEqual(res_cols["estimated"], "TEXT")
+        self.assertEqual(led_cols["units"], "TEXT")
+        view = gate.budget_view()["pools"]["deepseek"]
+        self.assertEqual(Decimal(view["reserved"]), Decimal("0.05"))
+        self.assertEqual(Decimal(view["committed"]), Decimal("0.25"))
+
+    def test_f2_http_revoke_account_binding_is_owner_only_and_denies_deepseek(self):
+        _write_obs(self.root / "quota_observations.json", _fresh_obs(deepseek_cny="20.00"))
+        with TestClient(
+            build_app(self.root, Config(mode="bridge"), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+
+            # Without owner binding -> QUOTA_UNVERIFIED
+            r0 = client.post("/api/v1/budget/preflight", headers=auth("leader"), json={"assignee": "deepseek"})
+            self.assertFalse(r0.json()["allow"])
+            self.assertEqual(r0.json()["code"], "QUOTA_UNVERIFIED")
+
+            # Owner binds -> allowed
+            r_bind = client.post(
+                "/api/v1/budget/account-bindings",
+                headers=auth("owner"),
+                json={"assignee": "deepseek", "pool": "deepseek", "account_id": "ds-test-acct"},
+            )
+            self.assertEqual(r_bind.status_code, 201)
+            r1 = client.post("/api/v1/budget/preflight", headers=auth("leader"), json={"assignee": "deepseek"})
+            self.assertTrue(r1.json()["allow"])
+
+            # Non-owner cannot revoke
+            for role in ("leader", "deepseek", "gemini-neon"):
+                r_forbid = client.post(
+                    "/api/v1/budget/account-bindings/revoke",
+                    headers=auth(role),
+                    json={"assignee": "deepseek"},
+                )
+                self.assertEqual(r_forbid.status_code, 403)
+
+            # Owner revokes -> immediately denied
+            r_rev = client.post(
+                "/api/v1/budget/account-bindings/revoke",
+                headers=auth("owner"),
+                json={"assignee": "deepseek"},
+            )
+            self.assertEqual(r_rev.status_code, 200)
+            self.assertTrue(r_rev.json()["revoked"])
+            r2 = client.post("/api/v1/budget/preflight", headers=auth("leader"), json={"assignee": "deepseek"})
+            self.assertFalse(r2.json()["allow"])
+            self.assertEqual(r2.json()["code"], "QUOTA_UNVERIFIED")
+
+    def test_f5_oversized_and_large_valid_and_corrupt_observation_files(self):
+        gate = self._make_gate()
+
+        # 1. File > 65536 bytes but < 1 MiB reads cleanly (old 64 KiB cap would have broken this)
+        payload = _fresh_obs(deepseek_cny="10.00")
+        payload["gemini"]["note"] = "x" * 70_000
+        _write_obs(self.obs_path, payload)
+        self.assertGreater(self.obs_path.stat().st_size, 65_536)
+        self.assertLess(self.obs_path.stat().st_size, MAX_OBSERVATIONS_BYTES)
+        self.assertTrue(gate.preflight(assignee="deepseek")["allow"])
+
+        # 2. File > MAX_OBSERVATIONS_BYTES (1 MiB) fails closed with CONFIG_INVALID without wiping
+        oversized_bytes = b"{" + (b" " * (MAX_OBSERVATIONS_BYTES + 128)) + b"}"
+        self.obs_path.write_bytes(oversized_bytes)
+        r_big = gate.preflight(assignee="deepseek")
+        self.assertFalse(r_big["allow"])
+        self.assertEqual(r_big["code"], "CONFIG_INVALID")
+        self.assertEqual(r_big["observation"]["status"], "oversized")
+        self.assertEqual(self.obs_path.stat().st_size, len(oversized_bytes))
+
+        # 3. Corrupt JSON fails closed with CONFIG_INVALID and preserves original bytes
+        corrupt_bytes = b'{"deepseek": {"broken": '
+        self.obs_path.write_bytes(corrupt_bytes)
+        r_corrupt = gate.preflight(assignee="deepseek")
+        self.assertFalse(r_corrupt["allow"])
+        self.assertEqual(r_corrupt["code"], "CONFIG_INVALID")
+        self.assertEqual(r_corrupt["observation"]["status"], "corrupt")
+        self.assertEqual(self.obs_path.read_bytes(), corrupt_bytes)
+
+    def test_f6_deepseek_currency_config_and_env_validation(self):
+        self.assertEqual(load_deepseek_currency({}), (None, "default"))
+        self.assertEqual(load_deepseek_currency({DEEPSEEK_CURRENCY_ENV: "usd"}), ("USD", "configured"))
+        self.assertEqual(load_deepseek_currency({DEEPSEEK_CURRENCY_ENV: "CNY"}), ("CNY", "configured"))
+        for bad in ("", "EUR", "JPY", "   "):
+            self.assertEqual(load_deepseek_currency({DEEPSEEK_CURRENCY_ENV: bad}), (None, "invalid"))
+
+        # Invalid currency in BudgetGate config -> CONFIG_INVALID
+        _write_obs(self.obs_path, _fresh_obs(deepseek_cny="10.00"))
+        gate_bad = self._make_gate(config={"deepseek_currency": "EUR"})
+        r_bad = gate_bad.preflight(assignee="deepseek")
+        self.assertFalse(r_bad["allow"])
+        self.assertEqual(r_bad["code"], "CONFIG_INVALID")
+
+        # Invalid env at CLI startup -> SystemExit(2) / non-zero exit (fail closed)
+        cfg_path = self.root / "bridge.json"
+        cfg_path.write_text(json.dumps({"mode": "bridge"}), encoding="utf-8")
+        with patch.dict(os.environ, {DEEPSEEK_CURRENCY_ENV: "EUR"}, clear=False):
+            with self.assertRaises(SystemExit):
+                cli_main(["--config", str(cfg_path), "--data-dir", str(self.root)])
+
+        # Config(deepseek_currency="USD") wired into build_app -> BudgetGate
+        with TestClient(
+            build_app(self.root, Config(mode="bridge", deepseek_currency="USD"), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+            view = client.get("/api/v1/budget", headers=auth("leader")).json()
+            self.assertEqual(view["pools"]["deepseek"]["unit"], "usd")
+
+    def test_f7_invalid_numbers_never_raise_unhandled_exceptions(self):
+        _write_obs(self.obs_path, _fresh_obs(deepseek_cny="10.00"))
+        gate = self._make_gate()
+
+        bad_inputs = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            -1,
+            -0.01,
+            True,
+            False,
+            "not-a-number",
+            "",
+            "NaN",
+            "Infinity",
+        )
+        for bad in bad_inputs:
+            r_pre = gate.preflight(assignee="deepseek", estimated_cost=bad)
+            self.assertFalse(r_pre["allow"], f"preflight must reject {bad!r}")
+            self.assertEqual(r_pre["code"], "CONFIG_INVALID", f"preflight code for {bad!r}")
+
+            r_res = gate.reserve(assignee="deepseek", execution_id=f"bad-{type(bad).__name__}-{bad}", estimated_cost=bad)
+            self.assertFalse(r_res["allow"], f"reserve must reject {bad!r}")
+            self.assertEqual(r_res["code"], "CONFIG_INVALID")
+
+        # Invalid actual_cost on commit -> CONFIG_INVALID
+        ok_res = gate.reserve(assignee="deepseek", execution_id="ok-commit-bad", estimated_cost=Decimal("0.05"))
+        self.assertTrue(ok_res["allow"])
+        for bad in (float("nan"), float("inf"), Decimal("NaN"), -1, True, "abc"):
+            c_bad = gate.commit(ok_res["reservation_id"], actual_cost=bad)
+            self.assertFalse(c_bad["committed"])
+            self.assertEqual(c_bad["code"], "CONFIG_INVALID")
+
+        # HTTP POST /api/v1/budget/preflight with string NaN/Infinity/negative returns 200 CONFIG_INVALID (never 500)
+        with TestClient(
+            build_app(self.root, Config(mode="bridge"), collector_secret=TEST_COLLECTOR_SECRET),
+            base_url="http://127.0.0.1:8765",
+        ) as client:
+            tokens = json.loads((self.root / "roles.local.json").read_text(encoding="utf-8"))
+            auth = lambda r: {"Authorization": "Bearer " + tokens[r]}
+            for bad_json in ("NaN", "Infinity", "-1", "abc"):
+                resp = client.post(
+                    "/api/v1/budget/preflight",
+                    headers=auth("leader"),
+                    json={"assignee": "deepseek", "estimated_cost": bad_json},
+                )
+                self.assertEqual(resp.status_code, 200, f"HTTP preflight must not 500 on {bad_json!r}")
+                self.assertFalse(resp.json()["allow"])
+                self.assertEqual(resp.json()["code"], "CONFIG_INVALID")
 
 
 if __name__ == "__main__":

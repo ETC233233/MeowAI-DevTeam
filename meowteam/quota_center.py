@@ -1,20 +1,22 @@
-"""Read-only quota observations with strict collector allowlist and window/TTL validation.
+"""Read-only quota observations with cross-process locking, HMAC key rotation, and strict validation.
 
-Adapted from the unversioned P0 reference asset (E:/MeowAI-DevTeam/meowteam/quota_center.py)
-and hardened for Issue #11 + PR #12 review (B1, B3):
-- Collector source allowlist: only registered collector source IDs in
-  TRUSTED_COLLECTOR_SOURCES[pool] are accepted; arbitrary/manual/fixture sources
-  are marked `unverified` and fail closed.
-- Required windows: percentage pools require ALL declared windows (e.g. both
-  `five_hour_pct` and `weekly_pct`) to be present and valid; missing any required
-  window fails closed (`status="unknown"`).
-- Strict TTL / expires_at: if `ttl_seconds` or `expires_at` is explicitly provided
-  but invalid (0, negative, string, bool, > MAX_AGE_SECONDS, malformed ISO, or
-  non-positive window), fail closed (`status="invalid_ttl"`) with zero fallback.
-- Account sharing is NEVER read or trusted from observation JSON.
+Hardened for Issue #11 / PR #13 (F1-F7):
+- F3 (Cross-process safety): `update_signed_pool_observation` acquires a cross-process
+  OS file lock (`msvcrt` on Windows, `fcntl.flock` on POSIX) around read-modify-replace,
+  uses `fsync` + atomic `os.replace` with transient Windows retry, and raises
+  `CorruptObservationFileError` on corrupt/unreadable JSON instead of wiping other pools.
+- F4 (Key rotation): supports `key_id` inside signed observations and multi-key
+  `collector_keys: dict[str, bytes]` verification alongside single `collector_secret`.
+- F5 (Bounded capacity): raises read cap from 64 KiB to `MAX_OBSERVATIONS_BYTES` (1 MiB)
+  with compact JSON writes; oversized files fail closed (`status="oversized"`) without
+  clearing or truncating data.
+- F2 (Account trust root): observation JSON NEVER self-certifies `CONNECTED`; only
+  reports raw `account_binding.api_account_id` for BudgetGate to verify against Owner's
+  `account_bindings` table.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -24,6 +26,7 @@ import math
 import os
 from pathlib import Path
 from tempfile import mkstemp
+import time
 
 GROUPS = (
     ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
@@ -41,9 +44,8 @@ GROUPS = (
 )
 
 MAX_AGE_SECONDS = 900
+MAX_OBSERVATIONS_BYTES = 1_048_576  # 1 MiB bounded read limit (F5)
 
-# Controlled collector source registry (allowlist per pool).
-# Manual, fixture, self-reported, or arbitrary strings are rejected as unverified.
 TRUSTED_COLLECTOR_SOURCES = {
     "gemini": frozenset({"collector:antigravity_usage"}),
     "antigravity_claude_gpt": frozenset({"collector:antigravity_usage"}),
@@ -52,7 +54,6 @@ TRUSTED_COLLECTOR_SOURCES = {
     "dot": frozenset(),
 }
 
-# Required metric fields per pool (all must be present and valid for status="snapshot").
 REQUIRED_FIELDS = {
     "gemini": ("five_hour_pct", "weekly_pct"),
     "antigravity_claude_gpt": ("five_hour_pct", "weekly_pct"),
@@ -60,6 +61,10 @@ REQUIRED_FIELDS = {
     "work_codex": ("five_hour_pct", "weekly_pct"),
     "dot": (),
 }
+
+
+class CorruptObservationFileError(ValueError):
+    """Raised when an existing observations file is unreadable, corrupt, or oversized."""
 
 
 def _trusted_source(pool: str, raw) -> str | None:
@@ -92,7 +97,6 @@ def _parse_decimal_metric(value, unit: str) -> Decimal | None:
             return None
         dec = Decimal(str(value))
         return dec if Decimal("0") <= dec <= Decimal("100") else None
-    # Monetary units: prefer exact string or int; allow finite float only for legacy numeric fixtures.
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -105,69 +109,182 @@ def _parse_decimal_metric(value, unit: str) -> Decimal | None:
         dec = Decimal(str(value))
     else:
         return None
-    if not dec.is_finite() or not (Decimal("0") <= dec <= Decimal("1000000000")):
+    if not dec.is_finite() or not (Decimal("0") <= dec <= Decimal("1000000000000000")):
         return None
     return dec
 
 
-def sign_observation(pool: str, row: dict, secret: bytes) -> str:
+def sign_observation(pool: str, row: dict, secret: bytes, *, key_id: str | None = None) -> str:
     """Compute canonical HMAC-SHA256 signature for one pool observation row."""
     if not isinstance(secret, (bytes, bytearray)) or not secret:
         raise ValueError("collector secret must be non-empty bytes")
     payload = {"pool": pool, **{k: v for k, v in row.items() if k != "signature"}}
+    if key_id is not None:
+        payload["key_id"] = key_id
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     return hmac.new(bytes(secret), canonical, hashlib.sha256).hexdigest()
 
 
+@contextmanager
+def _observation_lock(target: Path, *, timeout: float = 10.0):
+    """Cross-process exclusive lock for quota_observations.json (Windows + POSIX)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.parent / f".{target.name}.lock"
+    with lock_path.open("a+b") as lock_file:
+        # Ensure at least 1 byte exists for Windows byte-range locking.
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out acquiring observation lock {lock_path}")
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_OBSERVATIONS_BYTES:
+        raise CorruptObservationFileError(
+            f"serialized observations ({len(encoded)} bytes) exceed limit {MAX_OBSERVATIONS_BYTES}"
+        )
     fd, tmp_name = mkstemp(prefix=".quota-obs-", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-        tmp_path.replace(target)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                tmp_path.replace(target)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(0.05)
+        if last_err is not None:
+            raise last_err
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def write_signed_observations(path: Path, observations: dict, secret: bytes) -> None:
-    """Trusted collector write helper: signs every pool row and writes atomically."""
+def write_signed_observations(
+    path: Path,
+    observations: dict,
+    secret: bytes,
+    *,
+    key_id: str | None = None,
+) -> None:
+    """Trusted collector write helper: signs every pool row and writes atomically under lock."""
+    target = Path(path)
     signed = {}
     for pool, row in observations.items():
         if isinstance(row, dict):
-            signed[pool] = {**row, "signature": sign_observation(pool, row, secret)}
+            row_to_sign = {**row, "key_id": key_id} if key_id is not None else dict(row)
+            signed[pool] = {**row_to_sign, "signature": sign_observation(pool, row_to_sign, secret)}
         else:
             signed[pool] = row
-    _atomic_write_json(path, signed)
+    with _observation_lock(target):
+        _atomic_write_json(target, signed)
 
 
-def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> None:
-    """Atomically sign and update a single pool entry without clobbering other pools."""
+def update_signed_pool_observation(
+    path: Path,
+    pool: str,
+    row: dict,
+    secret: bytes,
+    *,
+    key_id: str | None = None,
+) -> None:
+    """Atomically sign and update a single pool entry under cross-process lock.
+
+    Never wipes or overwrites existing pools if the file is unreadable, corrupt, or oversized.
+    """
     target = Path(path)
-    existing: dict = {}
-    try:
+    with _observation_lock(target):
+        existing: dict = {}
         if target.exists():
-            loaded = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
+            try:
+                with target.open("rb") as fd:
+                    raw = fd.read(MAX_OBSERVATIONS_BYTES + 1)
+            except OSError as exc:
+                raise CorruptObservationFileError(f"failed reading observations file: {exc}") from exc
+            if len(raw) > MAX_OBSERVATIONS_BYTES:
+                raise CorruptObservationFileError(
+                    f"existing observations file exceeds {MAX_OBSERVATIONS_BYTES} bytes"
+                )
+            if raw.strip():
+                try:
+                    loaded = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise CorruptObservationFileError(f"corrupt observations JSON: {exc}") from exc
+                if not isinstance(loaded, dict):
+                    raise CorruptObservationFileError("observations JSON root must be an object")
                 existing = loaded
-    except (OSError, ValueError):
-        existing = {}
-    existing[pool] = {**row, "signature": sign_observation(pool, row, secret)}
-    _atomic_write_json(target, existing)
+        row_to_sign = {**row, "key_id": key_id} if key_id is not None else dict(row)
+        existing[pool] = {**row_to_sign, "signature": sign_observation(pool, row_to_sign, secret)}
+        _atomic_write_json(target, existing)
 
 
-def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
-    if not secret:
-        return False
+def _verify_signature(
+    pool: str,
+    row: dict,
+    *,
+    collector_secret: bytes | None = None,
+    collector_keys: dict[str, bytes] | None = None,
+) -> bool:
     sig = row.get("signature")
     if not isinstance(sig, str) or len(sig) != 64:
         return False
+    row_key_id = row.get("key_id")
+    candidate_secret: bytes | None = None
+    if isinstance(row_key_id, str) and row_key_id.strip():
+        if collector_keys and row_key_id in collector_keys:
+            candidate_secret = collector_keys[row_key_id]
+        elif collector_secret and not collector_keys:
+            candidate_secret = collector_secret
+    else:
+        candidate_secret = collector_secret
+        if candidate_secret is None and collector_keys and len(collector_keys) == 1:
+            candidate_secret = next(iter(collector_keys.values()))
+
+    if not candidate_secret:
+        return False
     try:
-        expected = sign_observation(pool, row, secret)
+        expected = sign_observation(pool, row, candidate_secret)
     except (TypeError, ValueError):
         return False
     return hmac.compare_digest(expected, sig)
@@ -178,29 +295,53 @@ def read_quota_center(
     *,
     now: datetime | None = None,
     collector_secret: bytes | None = None,
+    collector_keys: dict[str, bytes] | None = None,
 ) -> dict:
-    """Read and validate quota observations from disk (strictly fail-closed).
-
-    An observation is only trusted (`status="snapshot"`) when BOTH:
-    1. `source` is in `TRUSTED_COLLECTOR_SOURCES[pool]`, AND
-    2. `signature` verifies against `collector_secret` (HMAC-SHA256).
-    Unsigned raw JSON—even with a registered collector source string—is rejected as `unverified`.
-    """
+    """Read and validate quota observations from disk (strictly fail-closed)."""
     now = datetime.now(timezone.utc) if now is None else now
-    try:
-        with Path(path).open("rb") as fd:
-            data = json.loads(fd.read(65536))
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
+    oversized = False
+    corrupt = False
+    data: dict = {}
+    target = Path(path)
+    if target.exists():
+        try:
+            with target.open("rb") as fd:
+                raw = fd.read(MAX_OBSERVATIONS_BYTES + 1)
+            if len(raw) > MAX_OBSERVATIONS_BYTES:
+                oversized = True
+            else:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    data = parsed
+                else:
+                    corrupt = True
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            corrupt = True
 
     groups = []
     for key, title, provider, plan, models, default_source_hint, fields in GROUPS:
+        if oversized:
+            groups.append({
+                "id": key, "title": title, "provider": provider, "plan": plan, "models": models,
+                "source": None, "source_hint": default_source_hint, "checked_at": None,
+                "expires_at": None, "ttl_seconds": float(MAX_AGE_SECONDS), "status": "oversized",
+                "currency": "CNY" if key == "deepseek" else None, "is_available": None,
+                "account_binding": None, "metrics": [],
+            })
+            continue
+        if corrupt:
+            groups.append({
+                "id": key, "title": title, "provider": provider, "plan": plan, "models": models,
+                "source": None, "source_hint": default_source_hint, "checked_at": None,
+                "expires_at": None, "ttl_seconds": float(MAX_AGE_SECONDS), "status": "corrupt",
+                "currency": "CNY" if key == "deepseek" else None, "is_available": None,
+                "account_binding": None, "metrics": [],
+            })
+            continue
+
         row = data.get(key)
         row = row if isinstance(row, dict) else {}
 
-        # Strict TTL validation: explicit but invalid ttl_seconds MUST reject (no fallback).
         ttl_invalid = False
         if "ttl_seconds" in row:
             ttl_raw = row.get("ttl_seconds")
@@ -216,7 +357,6 @@ def read_quota_center(
         else:
             ttl_seconds = float(MAX_AGE_SECONDS)
 
-        # Strict expires_at validation: explicit but malformed expires_at MUST reject.
         expires_invalid = False
         expires_dt = None
         if "expires_at" in row:
@@ -236,7 +376,9 @@ def read_quota_center(
             expires_invalid = True
 
         trusted_src = _trusted_source(key, row.get("source"))
-        sig_valid = _verify_signature(key, row, collector_secret)
+        sig_valid = _verify_signature(
+            key, row, collector_secret=collector_secret, collector_keys=collector_keys,
+        )
 
         metrics = []
         valid_fields: dict[str, Decimal] = {}
@@ -261,24 +403,23 @@ def read_quota_center(
 
         has_all_required = bool(required) and all(f in valid_fields for f in required)
 
-        # Optional DeepSeek official API fields: is_available and account_binding
         is_available = row.get("is_available")
         if not isinstance(is_available, bool):
             is_available = None
 
+        # Raw account metadata only — NEVER self-certifies CONNECTED (BudgetGate verifies via Owner DB)
         binding_raw = row.get("account_binding")
         if isinstance(binding_raw, dict):
-            matched = binding_raw.get("matched") is True and binding_raw.get("connection_status") == "CONNECTED"
-            connection_status = "CONNECTED" if matched else "NOT_CONNECTED"
+            api_acct = binding_raw.get("api_account_id")
+            api_acct = api_acct.strip() if isinstance(api_acct, str) and api_acct.strip() else None
+            agent_acct = binding_raw.get("agent_account_id")
+            agent_acct = agent_acct.strip() if isinstance(agent_acct, str) and agent_acct.strip() else None
             account_binding = {
-                "api_account_id": binding_raw.get("api_account_id"),
-                "agent_account_id": binding_raw.get("agent_account_id"),
-                "matched": matched,
-                "connection_status": connection_status,
+                "api_account_id": api_acct,
+                "agent_account_id": agent_acct,
             }
         else:
             account_binding = None
-            connection_status = None
 
         if ttl_invalid or expires_invalid:
             status = "invalid_ttl"
@@ -309,7 +450,6 @@ def read_quota_center(
             "currency": currency,
             "is_available": is_available,
             "account_binding": account_binding,
-            "connection_status": connection_status,
             "metrics": metrics,
         })
     return {"groups": groups}

@@ -10,7 +10,23 @@ from .protocol import Config
 from .server import build_app
 
 COLLECTOR_SECRET_ENV = "MEOWTEAM_COLLECTOR_SECRET"
+DEEPSEEK_CURRENCY_ENV = "MEOWTEAM_DEEPSEEK_CURRENCY"
 MIN_COLLECTOR_SECRET_LEN = 16
+SUPPORTED_DEEPSEEK_CURRENCIES = ("CNY", "USD")
+
+
+def load_deepseek_currency(env: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """Read and validate optional MEOWTEAM_DEEPSEEK_CURRENCY (CNY or USD)."""
+    source = os.environ if env is None else env
+    raw = source.get(DEEPSEEK_CURRENCY_ENV)
+    if raw is None:
+        return None, "default"
+    if not isinstance(raw, str):
+        return None, "invalid"
+    cleaned = raw.strip().upper()
+    if cleaned not in SUPPORTED_DEEPSEEK_CURRENCIES:
+        return None, "invalid"
+    return cleaned, "configured"
 
 
 def load_collector_secret(env: dict[str, str] | None = None) -> tuple[bytes | None, str]:
@@ -41,6 +57,13 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--data-dir", type=Path, default=Path(".meowteam"))
     arguments = parser.parse_args(argv)
     config = Config.model_validate_json(arguments.config.read_bytes()) if arguments.config else Config()
+    currency_override, currency_state = load_deepseek_currency()
+    if currency_state == "invalid":
+        raise SystemExit(
+            f"Invalid {DEEPSEEK_CURRENCY_ENV}: must be one of {', '.join(SUPPORTED_DEEPSEEK_CURRENCIES)}"
+        )
+    if currency_override is not None:
+        config = config.model_copy(update={"deepseek_currency": currency_override})
     local = arguments.data_dir.resolve()
     collector_secret, secret_state = load_collector_secret()
     print(f"MeowAI DevTeam ({config.mode})  http://127.0.0.1:{arguments.port}/")

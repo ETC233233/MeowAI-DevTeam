@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -72,6 +73,7 @@ class Config(StrictModel):
     mode: Literal["mock", "bridge"] = "mock"
     agent_timeout_seconds: int = Field(default=20, ge=2, le=180)
     bridge_lease_seconds: int = Field(default=90, ge=30, le=600)
+    deepseek_currency: Literal["CNY", "USD"] = "CNY"
 
 
 class ApprovalInput(StrictModel):
@@ -89,7 +91,7 @@ class AlertInput(StrictModel):
 
 class PreflightInput(StrictModel):
     assignee: Literal["codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude", "gpt"]
-    estimated_cost: float | None = Field(default=None, ge=0)
+    estimated_cost: Decimal | str | int | float | None = None
     require_approval: bool = False
     target_enabled: bool = True
 
@@ -99,3 +101,7 @@ class AccountBindingInput(StrictModel):
     pool: Literal["gemini", "antigravity_claude_gpt", "deepseek", "work_codex", "dot"]
     account_id: ShortText
     note: ShortText = "Owner confirmed shared account"
+
+
+class RevokeAccountBindingInput(StrictModel):
+    assignee: Literal["codex", "deepseek", "gemini-neon", "gemini-hydrogen", "claude", "gpt"]

@@ -39,7 +39,14 @@ class McpGatewayTest(unittest.TestCase):
         now_iso = datetime.now(timezone.utc).isoformat()
         write_signed_observations(root / "quota_observations.json", {
             "work_codex": {"checked_at": now_iso, "source": "collector:openai_usage", "five_hour_pct": 80, "weekly_pct": 80},
-            "deepseek": {"checked_at": now_iso, "source": "collector:deepseek_wallet", "balance_cny": 50.0, "today_cny": 0.0},
+            "deepseek": {
+                "checked_at": now_iso,
+                "source": "collector:deepseek_wallet",
+                "currency": "CNY",
+                "balance_cny": "50.0",
+                "today_cny": "0.0",
+                "account_binding": {"api_account_id": "ds-test-acct"},
+            },
             "gemini": {"checked_at": now_iso, "source": "collector:antigravity_usage", "five_hour_pct": 80, "weekly_pct": 80},
         }, TEST_COLLECTOR_SECRET)
         self.tokens_path = root / "roles.local.json"

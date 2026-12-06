@@ -24,6 +24,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -33,7 +34,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .__main__ import load_collector_secret
-from .quota_center import MAX_AGE_SECONDS, update_signed_pool_observation
+from .quota_center import (
+    CorruptObservationFileError,
+    MAX_AGE_SECONDS,
+    update_signed_pool_observation,
+)
+
+_LOG = logging.getLogger(__name__)
 
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
@@ -171,6 +178,7 @@ class DeepSeekBalanceCollector:
         api_url: str = DEEPSEEK_BALANCE_URL,
         api_account_id: str | None = None,
         agent_account_id: str | None = None,
+        key_id: str | None = None,
         clock: Callable[[], datetime] | None = None,
         fetcher: Callable[..., dict] | None = None,
     ):
@@ -196,28 +204,44 @@ class DeepSeekBalanceCollector:
         self.api_url = api_url
         self.api_account_id = api_account_id.strip() if isinstance(api_account_id, str) and api_account_id.strip() else None
         self.agent_account_id = agent_account_id.strip() if isinstance(agent_account_id, str) and agent_account_id.strip() else None
+        self.key_id = key_id.strip() if isinstance(key_id, str) and key_id.strip() else None
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._fetcher = fetcher or fetch_deepseek_balance_http
 
     def _account_binding(self) -> dict:
-        matched = (
-            self.api_account_id is not None
-            and self.agent_account_id is not None
-            and self.api_account_id == self.agent_account_id
-        )
+        """Report raw account IDs only; collector NEVER self-certifies CONNECTED.
+
+        Authoritative account verification is enforced solely by BudgetGate against
+        Owner-confirmed `account_bindings` in budget.sqlite3.
+        """
         return {
             "api_account_id": self.api_account_id,
             "agent_account_id": self.agent_account_id,
-            "matched": matched,
-            "connection_status": "CONNECTED" if matched else "NOT_CONNECTED",
+            "connection_status": "UNVERIFIED_BY_OWNER",
         }
+
+    def _persist_row(self, row: dict) -> tuple[bool, str | None]:
+        try:
+            update_signed_pool_observation(
+                self.observations_path,
+                "deepseek",
+                row,
+                self._collector_secret,
+                key_id=self.key_id,
+            )
+            return True, None
+        except (OSError, TimeoutError, CorruptObservationFileError) as exc:
+            _LOG.warning("DeepSeek collector failed to persist observation: %s", exc)
+            return False, f"{type(exc).__name__}: {exc}"
 
     def fetch_once(self) -> dict:
         """Fetch official balance once and atomically persist a signed observation.
 
-        Fail-closed guarantee: on ANY network/timeout/HTTP/parse error, immediately
-        writes a signed error observation (`is_available=False`, no spendable balance)
-        so a stale prior balance cannot be treated as live.
+        Fail-closed guarantees:
+        - On fetch/parse error: writes a signed fail-closed error observation
+          (`is_available=False`) so prior balances are invalidated immediately.
+        - On local write failure: NEVER reports ok=True or claims prior observation
+          was overwritten; returns persisted=False with explicit stale_warning.
         """
         now_dt = self._clock()
         if now_dt.tzinfo is None:
@@ -247,12 +271,13 @@ class DeepSeekBalanceCollector:
                 "is_available": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-            update_signed_pool_observation(
-                self.observations_path, "deepseek", error_row, self._collector_secret,
-            )
+            persisted, persist_err = self._persist_row(error_row)
             return {
                 "ok": False,
+                "persisted": persisted,
                 "error": error_row["error"],
+                "persist_error": persist_err,
+                "stale_warning": None if persisted else "failed to overwrite prior observation; prior entry expires at its own expires_at",
                 "connection_status": binding["connection_status"],
                 "checked_at": base_row["checked_at"],
                 "expires_at": base_row["expires_at"],
@@ -271,11 +296,12 @@ class DeepSeekBalanceCollector:
         if parsed["target_total"] is None:
             row["error"] = f"missing target currency {self.target_currency}"
 
-        update_signed_pool_observation(
-            self.observations_path, "deepseek", row, self._collector_secret,
-        )
+        persisted, persist_err = self._persist_row(row)
         return {
-            "ok": parsed["is_available"] and parsed["target_total"] is not None and binding["matched"],
+            "ok": persisted and parsed["is_available"] and parsed["target_total"] is not None,
+            "persisted": persisted,
+            "persist_error": persist_err,
+            "stale_warning": None if persisted else "failed to persist observation; prior entry remains until its expires_at",
             "is_available": parsed["is_available"],
             "target_currency": self.target_currency,
             "target_total": format(parsed["target_total"], "f") if parsed["target_total"] is not None else None,
@@ -285,19 +311,26 @@ class DeepSeekBalanceCollector:
         }
 
     def run_cycles(self, max_cycles: int, *, sleep_fn: Callable[[float], None] = time.sleep) -> list[dict]:
-        """Run a fixed number of periodic refresh cycles (used for scheduling & testing)."""
+        """Run a fixed number of periodic refresh cycles; never dies on recoverable cycle errors."""
         results = []
         for idx in range(max_cycles):
-            results.append(self.fetch_once())
+            try:
+                results.append(self.fetch_once())
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("DeepSeek collector cycle %d failed: %s", idx, exc)
+                results.append({"ok": False, "persisted": False, "error": f"{type(exc).__name__}: {exc}"})
             if idx + 1 < max_cycles:
                 sleep_fn(self.refresh_interval_seconds)
         return results
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
-        """Periodically refresh balance until stop_event is set."""
+        """Periodically refresh balance until stop_event is set; resilient to transient write errors."""
         stop = stop_event or threading.Event()
         while not stop.is_set():
-            self.fetch_once()
+            try:
+                self.fetch_once()
+            except Exception as exc:  # noqa: BLE001
+                _LOG.warning("DeepSeek collector loop iteration failed: %s", exc)
             stop.wait(self.refresh_interval_seconds)
 
 
