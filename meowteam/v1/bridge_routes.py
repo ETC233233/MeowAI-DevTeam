@@ -34,6 +34,7 @@ class BridgeDispatchInput(StrictModel):
     session_id: str = Field(min_length=1, max_length=64)
     session_token: str = Field(min_length=16, max_length=256)
     report_url: str = Field(default="http://127.0.0.1:8766/api/v1/bridge/report", max_length=500)
+    session_token_file: str = Field(default="", max_length=500)
 
 
 class BridgeCancelInput(StrictModel):
@@ -61,6 +62,7 @@ def build_bridge_v1_routes(
     get_adapter: Callable[[Request], NeonBridgeAdapter],
     require_control_actor: Callable[[Request], str],
     require_bridge_mode: Callable[[], None],
+    get_orchestrator: Callable[[Request], Any] | None = None,
 ) -> list[Route]:
     async def bind_session(request: Request):
         require_bridge_mode()
@@ -99,6 +101,7 @@ def build_bridge_v1_routes(
             session_id=body.session_id,
             session_token=body.session_token,
             report_url=body.report_url,
+            session_token_file=body.session_token_file,
         )
         code = 201 if res["status"] == "ACCEPTED" else 200
         return JSONResponse(res, status_code=code)
@@ -160,6 +163,17 @@ def build_bridge_v1_routes(
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
         )
+        orchestrator = get_orchestrator(request) if get_orchestrator is not None else None
+        if orchestrator is not None:
+            ver = await asyncio.to_thread(
+                orchestrator.auto_verify_on_submitted,
+                task_id=body.task_id,
+                attempt_id=body.attempt_id,
+                report_result=res,
+                event_type=body.event_type,
+            )
+            if ver is not None:
+                res["verification"] = ver
         return JSONResponse(res, status_code=200)
 
     return [

@@ -107,7 +107,18 @@ def integer(request, name, default, lower, upper):
     return value
 
 
-def build_app(data_dir: Path, config: Config, *, port=8765, archive=False, v1_engine=None, agentapi_client=None):
+def build_app(
+    data_dir: Path,
+    config: Config,
+    *,
+    port=8765,
+    archive=False,
+    v1_engine=None,
+    agentapi_client=None,
+    repo_paths=None,
+    worktrees_root=None,
+    evidence_root=None,
+):
     data_dir = data_dir.resolve()
 
     @asynccontextmanager
@@ -117,6 +128,7 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False, v1_en
             app.state.tokens = credentials(data_dir / "roles.local.json")
             from .v1.engine import V1ControlEngine
             from .v1.neon_bridge import NeonBridgeAdapter
+            from .v1.orchestrator import V1Orchestrator
 
             app.state.store = Store(data_dir / "meowteam.sqlite3")
             app.state.runner = Runner(app.state.store, GitWorkspace(data_dir), config, MockAdapter())
@@ -128,6 +140,16 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False, v1_en
             app.state.v1_engine = effective_v1_engine
             app.state.neon_bridge = (
                 NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client)
+                if effective_v1_engine is not None
+                else None
+            )
+            app.state.v1_orchestrator = (
+                V1Orchestrator(
+                    effective_v1_engine,
+                    worktrees_root=worktrees_root or (data_dir / "v1-worktrees"),
+                    evidence_root=evidence_root or (data_dir / "v1-evidence"),
+                    repo_paths=repo_paths,
+                )
                 if effective_v1_engine is not None
                 else None
             )
@@ -248,10 +270,14 @@ def build_app(data_dir: Path, config: Config, *, port=8765, archive=False, v1_en
             raise Problem(503, "8766 V1 Neon 桥适配器未初始化")
         return adapter
 
+    def get_v1_orchestrator(request: Request):
+        return getattr(request.app.state, "v1_orchestrator", None)
+
     bridge_v1_routes = build_bridge_v1_routes(
         get_adapter=get_neon_adapter,
         require_control_actor=actor,
         require_bridge_mode=require_bridge_mode,
+        get_orchestrator=get_v1_orchestrator,
     )
 
     app = Starlette(

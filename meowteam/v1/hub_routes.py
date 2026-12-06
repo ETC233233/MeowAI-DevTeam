@@ -1,6 +1,7 @@
 """Starlette route bindings exposing V1ControlEngine on the existing 8770 hub."""
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import Any, Callable
 
@@ -35,6 +36,8 @@ class V1DispatchInput(StrictModel):
     lease_seconds: float = Field(default=300.0, gt=0, le=86400)
     override_id: str | None = Field(default=None, max_length=64)
     session_id: str | None = Field(default=None, max_length=64)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    session_token: str | None = Field(default=None, max_length=256)
 
 
 class V1ClientReportInput(StrictModel):
@@ -80,6 +83,7 @@ def build_v1_engine_routes(
     owner_only: Callable[[str, Any], None],
     idem_regex,
     owner_token: str | None = None,
+    orchestrator=None,
 ) -> list[Route]:
     def require_owner(bearer: str, sess: Any) -> None:
         owner_only(bearer, sess)
@@ -169,8 +173,56 @@ def build_v1_engine_routes(
             override_id=body.override_id,
             session_id=body.session_id,
         )
-        status_code = 201 if result["outcome"] == "ACCEPTED" else 200
-        return JSONResponse(result, status_code=status_code)
+        if result["outcome"] == "ALREADY_ACCEPTED":
+            return JSONResponse(result, status_code=200)
+
+        if orchestrator is not None:
+            task = engine.get_task(body.task_id)
+            attempt = result["attempt"]
+            prepared_wt_path: str | None = None
+            try:
+                wt_info = await asyncio.to_thread(
+                    orchestrator.prepare_worktree_for_attempt,
+                    task=task,
+                    attempt=attempt,
+                )
+                if wt_info is not None:
+                    attempt = wt_info["attempt"]
+                    prepared_wt_path = wt_info["worktree_path"]
+                    result["attempt"] = attempt
+                    result["worktree"] = {
+                        "worktree_path": wt_info["worktree_path"],
+                        "base_sha": wt_info["base_sha"],
+                        "detached": wt_info["detached"],
+                        "clean": wt_info["clean"],
+                    }
+
+                bridge_info = await orchestrator.forward_dispatch_to_bridge(
+                    task=task,
+                    attempt=attempt,
+                    conversation_id=body.conversation_id,
+                    session_id=body.session_id,
+                    session_token=body.session_token,
+                )
+                if bridge_info is not None:
+                    result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                    result["bridge_dispatch"] = bridge_info
+            except Exception as exc:
+                if prepared_wt_path:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                engine.fail_attempt(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"dispatch wiring failed: {exc}",
+                    source="orchestrator",
+                )
+                raise
+
+        return JSONResponse(result, status_code=201)
 
     async def client_report_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
@@ -189,6 +241,16 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             source="bridge_client",
         )
+        if orchestrator is not None:
+            ver = await asyncio.to_thread(
+                orchestrator.auto_verify_on_submitted,
+                task_id=body.task_id,
+                attempt_id=body.attempt_id,
+                report_result=res,
+                event_type=body.event_type,
+            )
+            if ver is not None:
+                res["verification"] = ver
         return JSONResponse(res, status_code=200)
 
     async def pool_state_endpoint(r: Request):

@@ -92,12 +92,17 @@ class RealAgentApiClient:
         title: str = "MeowAI Neon Task",
         as_user: bool = False,
     ) -> dict[str, Any]:
+        binary = self._resolve_bin()
+        safe_content = content
+        # Windows .bat/.cmd shims truncate argv strings at embedded newlines via cmd.exe (%*).
+        if binary.lower().endswith((".bat", ".cmd")):
+            safe_content = " | ".join(line.strip() for line in content.splitlines() if line.strip())
         args = ["send-message"]
         if as_user:
             args.append("--as-user")
         elif title:
             args.append(f"--title={title}")
-        args.extend([conversation_id, content])
+        args.extend([conversation_id, safe_content])
         proc = self._run(*args)
         return {"ok": True, "stdout": (proc.stdout or "").strip()}
 
@@ -117,7 +122,9 @@ def build_neon_dispatch_prompt(
     base_sha: str,
     session_id: str,
     report_url: str,
+    session_token_file: str = "",
 ) -> str:
+    tok_part = f"session_token_file={session_token_file}\n" if session_token_file else ""
     return (
         f"[MeowAI V1 Real Dispatch]\n"
         f"task_id={task_id}\n"
@@ -127,9 +134,12 @@ def build_neon_dispatch_prompt(
         f"workspace={workspace_ref}\n"
         f"base_sha={base_sha}\n"
         f"report_url={report_url}\n"
+        f"{tok_part}"
         f"objective={objective}\n"
-        f"Instructions: Work strictly inside the assigned worktree, commit your change, "
-        f"and POST your structured report (with stable report_id and commit_sha) to report_url."
+        f"Instructions: Work strictly inside workspace, run offline tests, git commit your change, "
+        f"read X-Session-Token from session_token_file (never print it), and POST JSON "
+        f"{{task_id, attempt_id, dispatch_id, report_id, session_id, event_type:'SUBMITTED', commit_sha}} "
+        f"with headers Origin: http://127.0.0.1:8766 and X-Session-Token to report_url."
     )
 
 
@@ -255,6 +265,7 @@ class NeonBridgeAdapter:
         session_id: str,
         session_token: str,
         report_url: str = "http://127.0.0.1:8766/api/v1/bridge/report",
+        session_token_file: str = "",
     ) -> dict[str, Any]:
         canonical_model = self._require_neon_model(model)
         session = self.verify_session_token(session_id, session_token)
@@ -301,6 +312,7 @@ class NeonBridgeAdapter:
             base_sha=base_sha,
             session_id=session_id,
             report_url=report_url,
+            session_token_file=session_token_file,
         )
         self.agentapi.send_message(
             session["external_session_ref"],
