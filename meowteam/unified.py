@@ -265,6 +265,7 @@ def build_hub(
     v1_db_path: Path | None = None,
     owner_token: str | None = None,
     cockpit_brain_dir: Path | None = None,
+    cockpit_codex_dir: Path | None = None,
     cockpit_agy_driver=None,
 ):
     by_id = {m.id: m for m in mounts}
@@ -293,7 +294,7 @@ def build_hub(
             collector_secret=effective_collector_secret,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
-    from .v1.cockpit import AntigravityTranscriptReader, CockpitService
+    from .v1.cockpit import AntigravityTranscriptReader, CockpitService, CodexTranscriptReader
     from .v1.cockpit_routes import build_cockpit_routes
     from .v1.engine import EngineError as V1EngineError, V1ControlEngine
     from .v1.hub_routes import build_v1_engine_routes
@@ -304,6 +305,7 @@ def build_hub(
     cockpit = CockpitService(
         v1_engine,
         transcript_reader=AntigravityTranscriptReader(cockpit_brain_dir) if cockpit_brain_dir is not None else None,
+        codex_reader=CodexTranscriptReader(cockpit_codex_dir) if cockpit_codex_dir is not None else None,
         agy_driver=cockpit_agy_driver,
     )
 

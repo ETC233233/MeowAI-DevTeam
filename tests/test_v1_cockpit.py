@@ -20,7 +20,7 @@ from starlette.testclient import TestClient
 from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
-from meowteam.v1.cockpit import AntigravityTranscriptReader
+from meowteam.v1.cockpit import AntigravityTranscriptReader, CodexTranscriptReader
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = "p2-cockpit-owner-secret-" + "a" * 24
@@ -49,6 +49,24 @@ class CockpitClosureTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.brain = self.root / "agy-brain"
         self.brain.mkdir()
+        self.codex_dir = self.root / "codex-sessions"
+        (self.codex_dir / "2026" / "12" / "06").mkdir(parents=True)
+        self._seed_codex_rollout(
+            "codex-thread-0001",
+            model="gpt-6.2-sol",
+            user_text="请核对 Codex 只读适配，并忽略 Bearer secret-codex-99999999",
+            reply_text="已完成核对，只读适配器仅展示可见消息与工具调用。",
+            public_summary="Checking Codex read-only adapter boundaries.",
+            encrypted_cot="ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK",
+        )
+        self._seed_codex_rollout(
+            "codex-thread-9999",
+            model="gpt-6.2-sol",
+            user_text="PRIVATE_UNSELECTED_CODEX_CONTENT",
+            reply_text="NEVER_AUTO_SCAN_THIS_CODEX_SESSION",
+            public_summary="UNSELECTED_SUMMARY",
+            encrypted_cot="UNSELECTED_ENCRYPTED_COT",
+        )
         self._seed_transcript(
             "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
             model="gemini-4-neon-high",
@@ -96,6 +114,7 @@ class CockpitClosureTests(unittest.TestCase):
             require_default_leader=False,
             owner_token=OWNER_TOKEN,
             cockpit_brain_dir=self.brain,
+            cockpit_codex_dir=self.codex_dir,
             cockpit_agy_driver=self.agy_driver,
         )
         self.hub = TestClient(self.hub_app, base_url=ORIGIN)
@@ -139,6 +158,88 @@ class CockpitClosureTests(unittest.TestCase):
             ),
         ]
         (log_dir / "transcript.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _seed_codex_rollout(
+        self,
+        thread_id: str,
+        *,
+        model: str,
+        user_text: str,
+        reply_text: str,
+        public_summary: str,
+        encrypted_cot: str,
+    ) -> None:
+        day_dir = self.codex_dir / "2026" / "12" / "06"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:00Z",
+                    "type": "turn_context",
+                    "payload": {"model": model},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": user_text}],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": public_summary}],
+                        "encrypted_content": encrypted_cot,
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "status": "completed",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:04Z",
+                    "type": "token_usage_record",
+                    "payload": {"thread_token_usage": {"input_tokens": 2400, "output_tokens": 480}},
+                },
+                ensure_ascii=False,
+            ),
+            json.dumps(
+                {
+                    "timestamp": "2026-12-06T18:10:05Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": reply_text}],
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        ]
+        (day_dir / f"rollout-2026-12-06T18-10-00-{thread_id}.jsonl").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
 
     def _login(self, code: str) -> dict[str, str]:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -555,6 +656,79 @@ class CockpitClosureTests(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(sel_row)
         self.assertEqual(sel_row["show_progress_summary"], 0)
+
+    def test_codex_readonly_adapter_selected_only_and_zero_encrypted_cot(self) -> None:
+        sess = self._login("p2-codex-otp-0001")
+
+        # 1. Overview MUST NOT auto-scan Codex rollout files
+        ov0 = self.hub.get("/api/v1/cockpit/overview", headers=sess)
+        self.assertEqual(ov0.status_code, 200)
+        self.assertNotIn("PRIVATE_UNSELECTED_CODEX_CONTENT", ov0.text)
+        self.assertNotIn("ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK", ov0.text)
+
+        # 2. Path traversal rejected and unselected Codex session is never mirrored
+        creader = CodexTranscriptReader(self.codex_dir)
+        self.assertEqual(creader.read_visible_messages("../outside"), [])
+        unselected_res = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=codex-thread-9999",
+            headers=sess,
+        )
+        self.assertEqual(unselected_res.status_code, 200)
+        self.assertEqual(unselected_res.json()["messages"], [])
+        self.assertNotIn("PRIVATE_UNSELECTED_CODEX_CONTENT", unselected_res.text)
+
+        # 3. Owner selects ONE Codex session -> overview & messages mirror visible events, usage, source & last_updated
+        sel = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "gpt-6.2-sol", "conversation_id": "codex-thread-0001"},
+            headers=sess,
+        )
+        self.assertEqual(sel.status_code, 201, sel.text)
+
+        ov1 = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
+        sol = next(m for m in ov1["models"] if m["model_id"] == "gpt-6.2-sol")
+        self.assertEqual(sol["observed_model"], "gpt-6.2-sol")
+        self.assertEqual(sol["input_tokens"], 2400)
+        self.assertEqual(sol["output_tokens"], 480)
+        self.assertEqual(sol["channel_label"], "Codex 选定日志镜像")
+
+        # Default: show_progress_summary OFF -> public summary hidden, encrypted_content NEVER present
+        m_off = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=codex-thread-0001",
+            headers=sess,
+        )
+        self.assertEqual(m_off.status_code, 200)
+        body_off = m_off.json()
+        self.assertEqual(body_off["event_source"], "Codex 本地会话日志（只读）")
+        self.assertTrue(body_off["last_updated"])
+        self.assertFalse(body_off["show_progress_summary"])
+        self.assertNotIn("ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK", m_off.text)
+        self.assertNotIn("encrypted_content", m_off.text)
+        self.assertNotIn("secret-codex-99999999", m_off.text)
+        self.assertIn("[REDACTED]", m_off.text)
+        self.assertEqual(len(body_off["messages"]), 2)
+        self.assertEqual(body_off["messages"][1]["tool_calls"][0]["name"], "exec_command")
+        self.assertEqual(body_off["messages"][1]["progress_summary"], "")
+        self.assertEqual(body_off["messages"][1]["summary_source"], "")
+
+        # Opt-in ON -> explicit public summary_text shown with source label; encrypted_content STILL NEVER leaked
+        tog = self.hub.post(
+            "/api/v1/cockpit/sessions/codex-thread-0001/progress-summary",
+            json={"model_id": "gpt-6.2-sol", "enabled": True},
+            headers=sess,
+        )
+        self.assertEqual(tog.status_code, 200)
+        m_on = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=codex-thread-0001",
+            headers=sess,
+        )
+        self.assertEqual(m_on.status_code, 200)
+        body_on = m_on.json()
+        self.assertTrue(body_on["show_progress_summary"])
+        self.assertIn("Checking Codex read-only adapter boundaries.", body_on["messages"][1]["progress_summary"])
+        self.assertEqual(body_on["messages"][1]["summary_source"], "Codex 公开摘要")
+        self.assertNotIn("ENCRYPTED_INTERNAL_COT_MUST_NEVER_LEAK", m_on.text)
+        self.assertNotIn("encrypted_content", m_on.text)
 
 
 if __name__ == "__main__":

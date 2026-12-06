@@ -1427,6 +1427,8 @@ function renderCockpitRoster() {
       btn.addEventListener("click", () => {
         cockpitActiveModelId = m.model_id;
         cockpitActiveConvId = m.active_conversation_id || "";
+        cockpitLastEventSource = "";
+        cockpitLastUpdated = "";
         if (byId("cockpit-select-form")) byId("cockpit-select-form").hidden = true;
         renderCockpitRoster();
         renderCockpitHeader();
@@ -1438,6 +1440,9 @@ function renderCockpitRoster() {
   }
   box.replaceChildren(...sections);
 }
+
+let cockpitLastEventSource = "";
+let cockpitLastUpdated = "";
 
 function renderCockpitHeader() {
   const m = getActiveCockpitModel();
@@ -1454,6 +1459,9 @@ function renderCockpitHeader() {
   const metaParts = [];
   if (m.observed_model) metaParts.push(`实测模型：${m.observed_model}`);
   if (m.input_tokens || m.output_tokens) metaParts.push(`Token：入 ${m.input_tokens} / 出 ${m.output_tokens}`);
+  metaParts.push(`事件来源：${cockpitLastEventSource || m.channel_label}`);
+  const effectiveUpdated = cockpitLastUpdated || m.updated_at;
+  metaParts.push(`最后更新：${effectiveUpdated ? new Date(effectiveUpdated).toLocaleTimeString() : "等待客户端写盘"}`);
   metaParts.push(`额度池：${HUMAN_POOL_STATUS[m.pool_availability]?.[0] || m.pool_availability}`);
   if (byId("cockpit-active-meta")) byId("cockpit-active-meta").textContent = metaParts.join(" · ");
 
@@ -1461,11 +1469,12 @@ function renderCockpitHeader() {
   const bindBtn = byId("cockpit-bind-session-toggle");
   const newBtn = byId("cockpit-new-session-btn");
   const isAgy = m.client_app === "antigravity";
+  const supportsLocalSelect = isAgy || m.client_app === "chatgpt";
   const isPaused = Boolean(m.read_only || m.profile_status === "PAUSED");
   if (convSel) {
     const modelSessions = cockpitSelectedSessions.filter(s => s.model_id === m.model_id);
-    convSel.hidden = !isAgy || !modelSessions.length;
-    if (isAgy && modelSessions.length) {
+    convSel.hidden = !supportsLocalSelect || !modelSessions.length;
+    if (supportsLocalSelect && modelSessions.length) {
       const opts = modelSessions.map(c => {
         const label = `${c.title || c.conversation_id.slice(0, 8)} (${c.observed_model || c.conversation_id.slice(0, 6)})`;
         const opt = el("option", label);
@@ -1476,7 +1485,7 @@ function renderCockpitHeader() {
       convSel.replaceChildren(...opts);
     }
   }
-  if (bindBtn) bindBtn.hidden = !isAgy;
+  if (bindBtn) bindBtn.hidden = !supportsLocalSelect;
   if (newBtn) {
     newBtn.hidden = !isAgy;
     newBtn.disabled = isPaused;
@@ -1529,6 +1538,9 @@ async function loadCockpitMessages() {
       progToggle.checked = Boolean(data.show_progress_summary);
       progToggle.disabled = !cockpitActiveConvId;
     }
+    cockpitLastEventSource = data.event_source || "";
+    cockpitLastUpdated = data.last_updated || "";
+    renderCockpitHeader();
     renderCockpitFeed(data.messages || []);
   } catch (err) {
     cockpitNotice(`加载会话消息失败：${err.message}`, "err");
@@ -1561,7 +1573,7 @@ function renderCockpitFeed(messages) {
 
     if (msg.progress_summary) {
       const ps = el("div", "", "chat-progress-summary");
-      ps.append(el("strong", "进展摘要"), el("span", msg.progress_summary));
+      ps.append(el("strong", msg.summary_source || "进展摘要"), el("span", msg.progress_summary));
       wrap.append(ps);
     }
 

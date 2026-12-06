@@ -68,6 +68,249 @@ def default_antigravity_brain_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "brain"
 
 
+def default_codex_sessions_dir() -> Path:
+    env = os.environ.get("MEOW_CODEX_SESSIONS_DIR", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".codex" / "sessions"
+
+
+class CodexTranscriptReader:
+    """Strictly read-only reader for ONE Owner-selected Codex `rollout-*.jsonl` session file.
+
+    - NEVER auto-scans sessions into overview; only resolves an explicitly selected session ID / stem.
+    - NEVER reads `encrypted_content` or raw internal CoT; only reads visible messages, tool calls,
+      token usage, and (when opted-in) Codex's explicit public `summary_text` entries.
+    """
+
+    source_label = "Codex 本地会话日志（只读）"
+
+    def __init__(self, sessions_dir: Path | str | None = None, *, active_window_seconds: float = 45.0) -> None:
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
+        self.active_window_seconds = float(active_window_seconds)
+
+    def _safe_rollout_path(self, session_ref: str) -> Path | None:
+        ref = (session_ref or "").strip()
+        if not _SAFE_ID.fullmatch(ref) or ref in (".", ".."):
+            return None
+        if not self.sessions_dir.is_dir():
+            return None
+        root = self.sessions_dir.resolve()
+        # Match either exact stem or filename ending with -<thread_id>.jsonl inside sessions_dir
+        matches: list[Path] = []
+        try:
+            for p in root.rglob("*.jsonl"):
+                if not p.is_file():
+                    continue
+                resolved = p.resolve()
+                if root not in resolved.parents:
+                    continue
+                if resolved.stem == ref or resolved.stem.endswith(f"-{ref}"):
+                    matches.append(resolved)
+        except OSError:
+            return None
+        if not matches:
+            return None
+        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return matches[0]
+
+    def exists(self, session_ref: str) -> bool:
+        return self._safe_rollout_path(session_ref) is not None
+
+    def summarize_conversation(self, session_ref: str, *, now: float | None = None) -> dict[str, Any] | None:
+        path = self._safe_rollout_path(session_ref)
+        if path is None:
+            return None
+        cur_now = float(now if now is not None else time.time())
+        try:
+            mtime = path.stat().st_mtime
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return None
+
+        observed_model: str | None = None
+        last_status = "IDLE"
+        title = ""
+        last_preview = ""
+        last_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        total_in = 0
+        total_out = 0
+        turn_count = 0
+
+        for raw_line in lines[-260:]:
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("timestamp"):
+                last_at = str(rec["timestamp"])
+            rtype = rec.get("type")
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            ptype = payload.get("type")
+
+            if rtype == "turn_context" and payload.get("model"):
+                observed_model = str(payload["model"])
+            elif rtype == "token_usage_record":
+                usage = payload.get("thread_token_usage") or payload.get("usage") or {}
+                if isinstance(usage, dict):
+                    total_in = max(total_in, int(usage.get("input_tokens") or 0))
+                    total_out = max(total_out, int(usage.get("output_tokens") or 0))
+            elif rtype == "event_msg" and ptype == "task_started":
+                if (cur_now - mtime) <= self.active_window_seconds:
+                    last_status = "ACTIVE"
+            elif rtype == "event_msg" and ptype == "task_complete":
+                last_status = "IDLE"
+            elif rtype == "response_item" and ptype == "message":
+                role = str(payload.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                txt = self._extract_message_text(payload.get("content"))
+                if txt:
+                    turn_count += 1
+                    if role == "user" and not title:
+                        title = txt.splitlines()[0][:56]
+                    last_preview = txt.splitlines()[0][:80]
+
+        if last_status == "IDLE" and (cur_now - mtime) <= self.active_window_seconds:
+            last_status = "ACTIVE"
+        return {
+            "conversation_id": session_ref,
+            "title": title or f"Codex 会话 {session_ref[:8]}",
+            "observed_model": observed_model,
+            "live_status": last_status,
+            "last_preview": last_preview,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "turn_count": turn_count,
+            "source_label": self.source_label,
+            "updated_at": last_at,
+            "mtime": mtime,
+        }
+
+    @staticmethod
+    def _extract_message_text(content: Any) -> str:
+        if isinstance(content, str):
+            return _redact(content.strip(), 4000)
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                itype = str(item.get("type") or "")
+                if itype in ("input_text", "output_text", "text", ""):
+                    parts.append(str(item["text"]))
+        joined = "\n".join(p.strip() for p in parts if p and p.strip())
+        # Filter internal harness/environment injection blocks cleanly
+        if joined.lstrip().startswith(("<environment_context>", "<INSTRUCTIONS>", "# AGENTS.md")):
+            return ""
+        return _redact(joined, 8000)
+
+    def read_visible_messages(
+        self,
+        session_ref: str,
+        *,
+        limit: int = 60,
+        include_progress_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read ONLY visible messages, tool call events, usage, and optional public summary_text (NEVER encrypted_content)."""
+        path = self._safe_rollout_path(session_ref)
+        if path is None:
+            return []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return []
+
+        items: list[dict[str, Any]] = []
+        pending_tools: list[dict[str, Any]] = []
+        pending_public_summary = ""
+        current_model = "Codex"
+
+        for idx, raw_line in enumerate(lines[-320:]):
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ts = str(rec.get("timestamp") or "")
+            rtype = rec.get("type")
+            payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            ptype = payload.get("type")
+
+            if rtype == "turn_context" and payload.get("model"):
+                current_model = str(payload["model"])
+            elif rtype == "response_item" and ptype == "reasoning":
+                # STRICT BOUNDARY: NEVER read `encrypted_content`; ONLY read explicit public `summary_text` if opted-in
+                if include_progress_summary and isinstance(payload.get("summary"), list):
+                    pub_texts = [
+                        str(s.get("text") or "").strip()
+                        for s in payload["summary"]
+                        if isinstance(s, dict) and s.get("type") == "summary_text" and s.get("text")
+                    ]
+                    if pub_texts:
+                        pending_public_summary = _redact(" ".join(pub_texts), 320)
+            elif rtype == "response_item" and ptype in ("function_call", "custom_tool_call"):
+                tname = str(payload.get("name") or "tool")
+                tstat = str(payload.get("status") or "")
+                pending_tools.append({"name": tname, "summary": tstat})
+            elif rtype == "response_item" and ptype == "message":
+                role = str(payload.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                txt = self._extract_message_text(payload.get("content"))
+                if not txt and not pending_tools:
+                    continue
+                items.append(
+                    {
+                        "message_id": f"codex-{session_ref[:8]}-{idx}",
+                        "conversation_id": session_ref,
+                        "role": role,
+                        "sender": "你" if role == "user" else current_model,
+                        "content": txt,
+                        "progress_summary": pending_public_summary if (role == "assistant" and include_progress_summary) else "",
+                        "summary_source": "Codex 公开摘要" if (role == "assistant" and pending_public_summary and include_progress_summary) else "",
+                        "tool_calls": pending_tools if role == "assistant" else [],
+                        "model": None if role == "user" else current_model,
+                        "source_label": self.source_label,
+                        "delivery_status": "MIRRORED",
+                        "created_at": ts,
+                    }
+                )
+                if role == "assistant":
+                    pending_tools = []
+                    pending_public_summary = ""
+
+        if pending_tools:
+            items.append(
+                {
+                    "message_id": f"codex-{session_ref[:8]}-tools",
+                    "conversation_id": session_ref,
+                    "role": "tool",
+                    "sender": current_model,
+                    "content": "",
+                    "progress_summary": pending_public_summary if include_progress_summary else "",
+                    "summary_source": "Codex 公开摘要" if (pending_public_summary and include_progress_summary) else "",
+                    "tool_calls": pending_tools,
+                    "model": current_model,
+                    "source_label": self.source_label,
+                    "delivery_status": "MIRRORED",
+                    "created_at": "",
+                }
+            )
+        return items[-max(1, min(limit, 120)) :]
+
+
 class AntigravityTranscriptReader:
     """Strictly read-only reader for Owner-selected Antigravity `transcript.jsonl` logs.
 
@@ -317,11 +560,13 @@ class CockpitService:
         engine: V1ControlEngine,
         *,
         transcript_reader: AntigravityTranscriptReader | None = None,
+        codex_reader: CodexTranscriptReader | None = None,
         agy_driver: CockpitAgentApiProtocol | None = None,
         clock=None,
     ) -> None:
         self.engine = engine
         self.reader = transcript_reader or AntigravityTranscriptReader()
+        self.codex_reader = codex_reader or CodexTranscriptReader()
         self.agy: CockpitAgentApiProtocol = agy_driver or LiveAntigravityDriver()
         self._clock = clock or time.time
 
@@ -374,9 +619,15 @@ class CockpitService:
             raise EngineError(422, "INVALID_REQUEST", "conversation_id 格式无效")
         prof = self._require_profile(model_id)
         client_app = prof.get("client_app") or "mcp"
-        if client_app == "antigravity" and not self.reader.exists(cid):
-            raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定会话日志：{cid}")
-        summary = self.reader.summarize_conversation(cid, now=self._clock()) if client_app == "antigravity" else None
+        summary = None
+        if client_app == "antigravity":
+            if not self.reader.exists(cid):
+                raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 Antigravity 会话日志：{cid}")
+            summary = self.reader.summarize_conversation(cid, now=self._clock())
+        elif client_app == "chatgpt":
+            if not self.codex_reader.exists(cid):
+                raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 Codex 会话日志：{cid}")
+            summary = self.codex_reader.summarize_conversation(cid, now=self._clock())
         resolved_title = title.strip() or (summary["title"] if summary else f"选定会话 {cid[:8]}")
         now_iso = _utc_now_iso()
         flag = 1 if show_progress_summary else 0
@@ -570,11 +821,19 @@ class CockpitService:
                 "SELECT COALESCE(MAX(updated_at), '') AS u, COUNT(*) AS c FROM cockpit_presence"
             ).fetchone()
             sel_rows = self.engine._conn.execute(
-                "SELECT conversation_id FROM cockpit_selected_sessions ORDER BY created_at DESC LIMIT 8"
+                "SELECT conversation_id, client_app FROM cockpit_selected_sessions ORDER BY created_at DESC LIMIT 8"
             ).fetchall()
         top_mtime = 0.0
         for r in sel_rows:
-            s = self.reader.summarize_conversation(str(r["conversation_id"]), now=self._clock())
+            cid = str(r["conversation_id"])
+            app = str(r["client_app"])
+            s = (
+                self.reader.summarize_conversation(cid, now=self._clock())
+                if app == "antigravity"
+                else self.codex_reader.summarize_conversation(cid, now=self._clock())
+                if app == "chatgpt"
+                else None
+            )
             if s:
                 top_mtime = max(top_mtime, round(float(s["mtime"]), 1))
         return f"{msg_row['s']}:{msg_row['c']}:{msg_row['a']}:{pres_row['u']}:{pres_row['c']}:{len(sel_rows)}:{top_mtime}"
@@ -594,6 +853,11 @@ class CockpitService:
             entry = dict(sel)
             if sel["client_app"] == "antigravity":
                 summ = self.reader.summarize_conversation(sel["conversation_id"], now=now)
+                if summ:
+                    entry.update(summ)
+                    entry["title"] = sel["title"] or summ["title"]
+            elif sel["client_app"] == "chatgpt":
+                summ = self.codex_reader.summarize_conversation(sel["conversation_id"], now=now)
                 if summ:
                     entry.update(summ)
                     entry["title"] = sel["title"] or summ["title"]
@@ -639,10 +903,14 @@ class CockpitService:
                 live_status = str(sel_info.get("live_status") or "IDLE")
                 activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定会话")
                 channel_label = "Antigravity 选定镜像"
+            elif client_app == "chatgpt" and sel_info and not mcp_online:
+                live_status = str(sel_info.get("live_status") or "IDLE")
+                activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定 Codex 会话")
+                channel_label = "Codex 选定日志镜像"
             elif mcp_online and pres:
                 live_status = str(pres.get("live_status") or "IDLE")
                 activity = str(pres.get("activity") or "MCP 插件已在线")
-                channel_label = "MCP 插件在线"
+                channel_label = "Codex MCP + 日志" if (client_app == "chatgpt" and sel_info) else "MCP 插件在线"
             elif client_app == "antigravity":
                 live_status = "STANDBY"
                 activity = "未选定镜像会话（可按 ID 绑定或直接新建）"
@@ -693,6 +961,8 @@ class CockpitService:
         client_app = prof.get("client_app") or ""
         resolved_conv = conversation_id.strip()
         mirrored: list[dict[str, Any]] = []
+        event_source = "MCP 通道"
+        last_updated = ""
         if client_app == "antigravity":
             selected = self.list_selected_sessions(model_id=model_id)
             if resolved_conv:
@@ -700,6 +970,15 @@ class CockpitService:
                     raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {resolved_conv} 未被 Owner 选定镜像")
             elif selected:
                 resolved_conv = selected[0]["conversation_id"]
+        elif client_app == "chatgpt":
+            selected = self.list_selected_sessions(model_id=model_id)
+            if not resolved_conv:
+                if selected:
+                    resolved_conv = selected[0]["conversation_id"]
+                else:
+                    bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
+                    if bindings:
+                        resolved_conv = bindings[0]["session_id"]
         elif not resolved_conv:
             bindings = [b for b in self.list_mcp_bindings() if b["model_id"] == model_id and b["status"] == "ACTIVE"]
             if bindings:
@@ -707,11 +986,26 @@ class CockpitService:
 
         show_summary = self._session_shows_progress_summary(resolved_conv)
         if client_app == "antigravity" and resolved_conv:
+            event_source = "Antigravity 本地会话日志（只读）"
+            summ = self.reader.summarize_conversation(resolved_conv, now=self._clock())
+            if summ:
+                last_updated = str(summ.get("updated_at") or "")
             mirrored = self.reader.read_visible_messages(
                 resolved_conv,
                 limit=limit,
                 include_progress_summary=show_summary,
             )
+        elif client_app == "chatgpt" and resolved_conv and self._is_session_selected(resolved_conv, model_id):
+            if self.codex_reader.exists(resolved_conv):
+                event_source = self.codex_reader.source_label
+                summ = self.codex_reader.summarize_conversation(resolved_conv, now=self._clock())
+                if summ:
+                    last_updated = str(summ.get("updated_at") or "")
+                mirrored = self.codex_reader.read_visible_messages(
+                    resolved_conv,
+                    limit=limit,
+                    include_progress_summary=show_summary,
+                )
 
         with self.engine._lock:
             if resolved_conv:
@@ -760,11 +1054,15 @@ class CockpitService:
         else:
             combined = db_msgs
 
+        if not last_updated and combined:
+            last_updated = str(combined[-1].get("created_at") or "")
         return {
             "model_id": model_id,
             "client_app": client_app,
             "read_only": prof.get("status") == "PAUSED",
             "show_progress_summary": show_summary,
+            "event_source": event_source,
+            "last_updated": last_updated,
             "conversation_id": resolved_conv,
             "messages": combined[-limit:],
         }
