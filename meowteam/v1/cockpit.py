@@ -606,6 +606,21 @@ class CockpitService:
             if b["status"] == "ACTIVE" and b["model_id"] not in active_binding_by_model:
                 active_binding_by_model[b["model_id"]] = b
 
+        with self.engine._lock:
+            lease_rows = self.engine._conn.execute(
+                """
+                SELECT model_id, COUNT(*) AS cnt, MAX(lease_expires_at) AS max_exp
+                FROM cockpit_messages
+                WHERE delivery_status='LEASED' AND lease_expires_at IS NOT NULL AND lease_expires_at > ?
+                GROUP BY model_id
+                """,
+                (now,),
+            ).fetchall()
+        active_leases_by_model = {
+            str(r["model_id"]): (int(r["cnt"]), float(r["max_exp"]))
+            for r in lease_rows
+        }
+
         models_out: list[dict[str, Any]] = []
         for prof in profiles:
             mid = prof["model_id"]
@@ -642,6 +657,7 @@ class CockpitService:
                 or (pres.get("active_conversation_id") if mcp_online and pres else "")
                 or (bound["session_id"] if bound else "")
             )
+            lease_cnt, lease_exp = active_leases_by_model.get(mid, (0, None))
             models_out.append(
                 {
                     "model_id": mid,
@@ -655,6 +671,8 @@ class CockpitService:
                     "channel_label": channel_label,
                     "mcp_online": mcp_online,
                     "bound_session_id": bound["session_id"] if bound else "",
+                    "active_lease_count": lease_cnt,
+                    "active_lease_expires_at": lease_exp,
                     "activity": activity,
                     "active_conversation_id": active_conv,
                     "observed_model": (sel_info.get("observed_model") if sel_info else None) or (pres.get("observed_model") if pres else None),

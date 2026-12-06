@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -172,7 +172,6 @@ CREATE TABLE IF NOT EXISTS cockpit_selected_sessions (
     client_app TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     selected_by TEXT NOT NULL DEFAULT 'owner',
-    show_progress_summary INTEGER NOT NULL DEFAULT 0 CHECK (show_progress_summary IN (0, 1)),
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cockpit_selected_model
@@ -200,7 +199,6 @@ CREATE TABLE IF NOT EXISTS cockpit_messages (
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
     sender TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL DEFAULT '',
-    progress_summary TEXT NOT NULL DEFAULT '',
     tool_calls_json TEXT NOT NULL DEFAULT '[]',
     delivery_status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (
         delivery_status IN ('QUEUED', 'LEASED', 'SENT', 'DELIVERED', 'MIRRORED', 'FAILED')
@@ -218,9 +216,17 @@ CREATE INDEX IF NOT EXISTS idx_cockpit_messages_inbox
     ON cockpit_messages(model_id, session_id, role, delivery_status, seq);
 """
 
+_MIGRATION_V3_SQL = """
+ALTER TABLE cockpit_selected_sessions
+    ADD COLUMN show_progress_summary INTEGER NOT NULL DEFAULT 0 CHECK (show_progress_summary IN (0, 1));
+ALTER TABLE cockpit_messages
+    ADD COLUMN progress_summary TEXT NOT NULL DEFAULT '';
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
+    (3, "p2_progress_summary_columns", _MIGRATION_V3_SQL),
 )
 
 

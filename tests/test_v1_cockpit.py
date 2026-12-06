@@ -449,14 +449,19 @@ class CockpitClosureTests(unittest.TestCase):
         ov = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
         sol = next(m for m in ov["models"] if m["model_id"] == "gpt-6.2-sol")
         self.assertEqual(sol["live_status"], "WAITING_APPROVAL")
+        self.assertEqual(sol["active_lease_count"], 1)
+        self.assertIsNotNone(sol["active_lease_expires_at"])
 
-        # Lease still valid for ack after approval
+        # Lease still valid for ack after approval; once acked active_lease_count drops to 0
         ack = self.hub.post(
             "/api/v1/cockpit/mcp/ack",
             json={"message_id": msg_id, "lease_id": lease_id},
             headers=self._mcp_headers(tok),
         )
         self.assertEqual(ack.status_code, 200)
+        ov_after_ack = self.hub.get("/api/v1/cockpit/overview", headers=sess).json()
+        sol_after = next(m for m in ov_after_ack["models"] if m["model_id"] == "gpt-6.2-sol")
+        self.assertEqual(sol_after["active_lease_count"], 0)
 
         # Model pushes explicit visible progress_summary (per-session opt-in controls visibility)
         self.hub.post(
@@ -492,6 +497,64 @@ class CockpitClosureTests(unittest.TestCase):
             },
         )
         self.assertNotIn("mcp(meowai-antigravity/*)", perms)
+
+    def test_v2_to_v3_migration_preserves_existing_rows_and_adds_progress_columns(self) -> None:
+        import sqlite3
+        from meowteam.v1.engine import V1ControlEngine
+        from meowteam.v1.migrations import CURRENT_SCHEMA_VERSION, MIGRATIONS
+
+        db_path = self.root / "legacy_v2.sqlite3"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+            )
+            for ver, name, sql in MIGRATIONS:
+                if ver <= 2:
+                    conn.executescript(sql)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, '2026-12-06T00:00:00Z')",
+                        (ver, name),
+                    )
+            conn.execute(
+                """
+                INSERT INTO cockpit_selected_sessions(conversation_id, model_id, client_app, title, selected_by, created_at)
+                VALUES ('sess-v2-old', 'gpt-6.2-sol', 'chatgpt', 'old v2 session', 'owner', '2026-12-06T00:00:00Z')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO cockpit_messages(
+                    message_id, model_id, session_id, conversation_id, role, sender, content,
+                    tool_calls_json, delivery_status, created_at
+                ) VALUES (
+                    'msg-v2-old-1', 'gpt-6.2-sol', 'sess-v2-old', 'sess-v2-old', 'user', '你',
+                    'legacy v2 message preserved', '[]', 'DELIVERED', '2026-12-06T00:00:01Z'
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Upgrading existing v2 DB through V1ControlEngine applies v3 cleanly and keeps all rows intact
+        eng = V1ControlEngine(db_path)
+        self.addCleanup(eng.close)
+        self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
+        self.assertEqual(CURRENT_SCHEMA_VERSION, 3)
+
+        msg_row = eng._conn.execute(
+            "SELECT message_id, content, progress_summary FROM cockpit_messages WHERE message_id='msg-v2-old-1'"
+        ).fetchone()
+        self.assertIsNotNone(msg_row)
+        self.assertEqual(msg_row["content"], "legacy v2 message preserved")
+        self.assertEqual(msg_row["progress_summary"], "")
+
+        sel_row = eng._conn.execute(
+            "SELECT conversation_id, show_progress_summary FROM cockpit_selected_sessions WHERE conversation_id='sess-v2-old'"
+        ).fetchone()
+        self.assertIsNotNone(sel_row)
+        self.assertEqual(sel_row["show_progress_summary"], 0)
 
 
 if __name__ == "__main__":

@@ -1348,7 +1348,7 @@ const COCKPIT_STATUS_META = {
   ACTIVE: ["实时在线", "st-ok", "dot-ok"],
   IDLE: ["在线待命", "st-ok", "dot-accent"],
   STANDBY: ["直连就绪", "st-wait", "dot-accent"],
-  WAITING_APPROVAL: ["等待授权", "st-warn", "dot-warn"],
+  WAITING_APPROVAL: ["等待客户端授权", "st-warn", "dot-warn"],
   WAITING_USER: ["等你回复", "st-warn", "dot-warn"],
   PAUSED: ["本周暂停", "st-bad", "dot-bad"],
   OFFLINE: ["待接入 MCP", "", "dot-idle"],
@@ -1490,7 +1490,10 @@ function renderCockpitHeader() {
       guardText.textContent = `${m.display_name} 本周处于 PAUSED 状态：服务端禁止新建、发送或唤醒；选定的历史会话仅可只读查看。`;
     } else if (m.live_status === "WAITING_APPROVAL") {
       guard.hidden = false;
-      guardText.textContent = `${m.display_name} 正在客户端等待你批准 MCP 工具权限；原派单与租约已保留，批准后自动继续。`;
+      const leaseCnt = Number(m.active_lease_count || 0);
+      guardText.textContent = leaseCnt > 0
+        ? `${m.display_name} 等待客户端授权（后端已证实仍有 ${leaseCnt} 条有效在途租约未过期）。`
+        : `${m.display_name} 等待客户端授权。`;
     } else if (m.live_status === "OFFLINE" && !isAgy) {
       guard.hidden = false;
       guardText.textContent = m.bound_session_id
