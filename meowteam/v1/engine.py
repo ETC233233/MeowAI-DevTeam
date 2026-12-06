@@ -735,6 +735,82 @@ class V1ControlEngine:
         self._audit_rejection(code=cd, detail=dt, source=source, attempt_id=attempt_id, session_id=session_id, dispatch_id=dispatch_id)
         raise EngineError(st, cd, dt)
 
+    def set_attempt_workspace(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        workspace_path: str,
+        base_sha: str = "",
+        source: str = "worktree_manager",
+    ) -> dict[str, Any]:
+        """Persist the isolated detached Worktree path onto an active attempt and emit audit event."""
+        clean_path = _clean_text(workspace_path, "workspace_path", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+            conn.execute(
+                "UPDATE attempts SET workspace_path=?, updated_at=? WHERE attempt_id=?",
+                (clean_path, now_iso, attempt_id),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.worktree_prepared",
+                source=source,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                payload_summary={"workspace_path": clean_path, "base_sha": base_sha},
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return self._attempt_dict(updated)
+
+    def fail_attempt(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        reason: str,
+        source: str = "orchestrator",
+    ) -> dict[str, Any]:
+        """Fail an in-flight attempt (e.g. worktree or bridge dispatch error) and release its slot cleanly."""
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+            if att["status"] in ("FAILED", "CANCELLED", "VERIFIED"):
+                return self._attempt_dict(att)
+            conn.execute(
+                "UPDATE attempts SET status='FAILED', failure_reason=?, updated_at=? WHERE attempt_id=?",
+                (clean_reason, now_iso, attempt_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                (now_iso, att["task_id"], attempt_id),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.failed",
+                source=source,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=dispatch_id,
+                payload_summary={"reason": clean_reason},
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return self._attempt_dict(updated)
+
     def record_infra_heartbeat(
         self,
         *,
