@@ -24,6 +24,9 @@ if (!$a.AreAccessRulesProtected -or $a.GetOwner([Security.Principal.SecurityIden
 """
 
 
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
 def protect_directory(path: Path) -> None:
     if not path.is_absolute() or '..' in path.parts:
         raise ValueError("Expected an absolute private directory")
@@ -32,7 +35,7 @@ def protect_directory(path: Path) -> None:
             info = ancestor.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if not stat.S_ISDIR(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & _REPARSE_POINT):
             raise ValueError("Unsafe directory component")
     if os.name == "nt":
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -52,7 +55,7 @@ def verify_role_file(path: Path) -> None:
         raise PermissionError("Expected a local absolute bridge configuration")
     for entry in (*reversed(path.parents), path):
         info = entry.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
             raise PermissionError("Unsafe bridge configuration path")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise PermissionError("Expected a regular bridge role file")

@@ -8,7 +8,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from meowteam.mcp_gateway import Platform, register_agent
+try:
+    from meowteam.mcp_gateway import Platform, register_agent
+    MCP_AVAILABLE = True
+except ImportError:
+    Platform = None
+    register_agent = None
+    MCP_AVAILABLE = False
 from meowteam.protocol import Config, TaskInput, Verdict
 from meowteam.server import build_app
 from meowteam.store import Store
@@ -39,6 +45,7 @@ class ExactClaimTests(unittest.IsolatedAsyncioTestCase):
             "agent/claim", headers={"Authorization": f"Bearer test-{role}"}, **options,
         )
 
+    @unittest.skipUnless(MCP_AVAILABLE, "mcp package not installed")
     async def test_exact_mcp_tool_then_legacy_mcp_tool(self):
         first = self.create()
         second = self.create()
