@@ -228,6 +228,26 @@ class S102NeonBridgeTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("LIVE_BRIDGE_UNAVAILABLE", proc.stdout)
 
+    def test_real_agentapi_send_message_never_combines_title_and_as_user(self) -> None:
+        from unittest.mock import patch
+        from meowteam.v1.neon_bridge import RealAgentApiClient
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+        client = RealAgentApiClient(binary="agentapi.bat")
+        with patch("subprocess.run", side_effect=fake_run):
+            client.send_message("conv-1", "hello", title="Ignored When As User", as_user=True)
+            client.send_message("conv-1", "hello", title="System Title", as_user=False)
+
+        self.assertIn("--as-user", captured[0])
+        self.assertFalse(any(a.startswith("--title=") for a in captured[0]))
+        self.assertNotIn("--as-user", captured[1])
+        self.assertIn("--title=System Title", captured[1])
+
 
 if __name__ == "__main__":
     unittest.main()
