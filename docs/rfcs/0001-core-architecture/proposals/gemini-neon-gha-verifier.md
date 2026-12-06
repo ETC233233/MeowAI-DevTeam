@@ -1,121 +1,75 @@
-# RFC 0001 第二阶段接口对齐 — GitHub Actions 独立验证器工作流设计（对齐 `gha-verifier/v1`）
+# RFC 0001 第二阶段 — GitHub Actions 独立验证器工作流设计（单 Job / 零密钥，严格对齐 `gha-verifier/v1`）
 
 | 项 | 值 |
 | --- | --- |
-| 对齐基线 | **PR #9**（DeepSeek `gha-verifier/v1` 契约 @ `da28414`）与 **PR #10**（Gemini Neon 原提案 @ `c223193`）；基于 RFC v0.2 @ `6c1651a5` |
-| 契约版本 | `schema_version`: **`gha-verifier/v1`** / `envelope`: **`gha-verifier-envelope/v1`** |
+| 对齐基线 | **PR #9 最终契约** `contracts/gha-verifier-v1/` 与 `proposals/gha-verifier-alignment.md` @ `e2d5916`（`schema_version`: **`gha-verifier/v1`**） |
 | 提案作者 | `declared_model`: Gemini 4 Neon / `github_actor`: `ETC233233` / `runtime`: Antigravity IDE Agent / `session_reference`: `f8cb84b2-57f8-4450-9186-62f892dbf443` |
-| 范围约束 | 仅解决 PR #9 与 PR #10 冲突并收敛为可执行设计；不扩展架构、不新增模块、不修改生产代码、不修改 RFC 正文、不自行合并 PR、不关闭任何 Blocker |
+| 核心变更 | 彻底重写为**单 Job (`verify`)、零 Secrets、无 `attest` Job、无 `envelope.json` 生成**；签名与 `envelope.json` 封装完全收回本地控制面 Verifier 服务 |
+| 范围约束 | 仅限设计文档；未修改生产代码、未修改 RFC 正文、未修改 PR #9 文件、未自行合并、未关闭任何 Blocker |
 
 ---
 
-## 1. 双方一致的接口契约（以 PR #9 `gha-verifier/v1` 为统一基线）
+## 1. 严格对齐的唯一接口契约（`gha-verifier/v1` @ `e2d5916`）
 
-本轮以 DeepSeek 在 PR #9 定义的 `docs/rfcs/0001-core-architecture/contracts/gha-verifier-v1/` 为**唯一 Schema 基线**，消除 PR #9 与 PR #10 的全部命名与结构冲突：
-
-| 对齐项 | 统一最终规范（`gha-verifier/v1`） | 冲突收敛说明 |
-| --- | --- | --- |
-| **Workflow 文件路径** | **`.github/workflows/meow-verify.yml`**（仅存在于受信任分支，如 `refs/heads/trusted` 或 `refs/heads/main`） | 废弃 PR #10 原名 `independent-verifier.yml`，对齐 `result.schema.json` `const` |
-| **`workflow_dispatch` 输入（共 4 个）** | `correlation_id`、`candidate_sha`、`trusted_test_sha`、`request_json`（单行 UTF-8 JSON，严格匹配 `request.schema.json`） | 废弃 PR #10 原 10 个平铺输入；所有业务字段装入 `request_json`，3 个短输入用于 `run-name` 与快速校验，并在 `verify` 脚本内强校验短输入与 `request_json` 同名字段完全一致 |
-| **`run-name`** | **`meow-verify-${{ inputs.correlation_id }}`** | 废弃 PR #10 原 `verify:<vid>:g<gen>`；`correlation_id` 一次性且已唯一绑定 `(candidate_id, verification_generation)`，控制面按 `display_title` 精确匹配 |
-| **Job 名称与隔离分工** | **`verify`**（无 secrets、`permissions: { contents: read }`）→ **`attest`**（`environment: meow-verifier`、`permissions: {}`、不检出/不执行候选代码） | 废弃 PR #10 原 `execute-candidate` / `attest-and-archive` |
-| **Artifact 名称与布局** | • 中间产物（`verify` → `attest`）：`meow-verify-raw`（含 `result.json`、`logs/<command_id>.log`）<br>• **最终契约产物（`attest` 产出，供控制面下载）**：固定名 **`meow-verify-result`**，内含 `result.json`、`envelope.json`、`logs/<command_id>.log` | 废弃 PR #10 原动态名 `verify-evidence-<vid>`；固定 Artifact 名使控制面拉取契约稳定 |
-| **`Result` 与 `Envelope` 分离** | 两文件严格分离：<br>• `result.json`（`schema_version: "gha-verifier/v1"`，严格匹配 `result.schema.json`，所有摘要均为 64 位纯小写 hex，不带 `sha256:` 前缀）<br>• `envelope.json`（`schema_version: "gha-verifier-envelope/v1"`，严格匹配 `envelope.schema.json`，对 `canon(result.json)` 签名） | 废弃 PR #10 单文件合并方案，完全遵循 PR #9 两套 Schema |
-| **日志路径与大小** | 路径固定 **`logs/<command_id>.log`**；单文件上限 **`5 MiB`**（超出尾部截断并记录在 `summary.notes`）；`log_digest` 为最终脱敏截断后字节流的 `sha256`（64 位小写 hex） | 废弃 PR #10 原 `512 KiB` 上限，对齐 PR #9 §3.3；同时保留控制面解压总包上限 `20 MiB` 防 Zip Bomb |
-| **退出码与失败签发** | 任一命令 `exit_code != 0` → `verify` job 退出非零（`exit 1`），`summary.result = "failed"`；`attest` job 配置 `if: ${{ !cancelled() }}` 且在 `meow-verify-raw` 存在时仍完成签名与上传 `meow-verify-result`，确保控制面获得带签名的失败证据 | 对齐 PR #9 §3.3 退出码约束，并补齐失败场景下仍可签发 `failed` 证据的链路 |
-
-### 1.1 需同步修正的 3 处契约/文档缺陷（供 PR #9 与 RFC v0.3 合并修复）
-
-> 本轮不直接修改 PR #9 分支文件，以下 3 处缺陷在双方对齐文档中显式锁定：
-
-1. **修正 `workflow_dispatch` 的 `run.head_sha` 与 `candidate_sha` 混淆（PR #9 §6.2 C4、C6 与 A4）**：
-   * **事实**：当控制面通过 `workflow_dispatch` 在受信任分支（如 `ref: "refs/heads/trusted"`）触发 `.github/workflows/meow-verify.yml` 时，GitHub API 返回的 `run.head_sha` 与 `run.head_commit.tree_id` 永远是**受信任工作流分支（`trusted_ref`）的 HEAD 提交及其 Tree**，**绝不是** `request.candidate_sha` 或 `candidate.tree_sha`。若按 PR #9 原文 C4（`run.head_sha == request.candidate_sha`）与 C6（`result.candidate.tree_sha == run.head_commit.tree_id`）实现，**所有合法验证都将 100% 误判失败**！
-   * **统一修正**：
-     * **C4（修正后）**：校验 `run.head_sha == request.trusted_test_sha`（或 `request.trusted_workflow_sha`，即实际 dispatch 的受信任分支 SHA）且 `result.workflow.sha == run.head_sha`，同时校验 `result.candidate.sha == request.candidate_sha`；
-     * **C6（修正后）**：控制面**独立调用 GitHub Git Commit API**（`GET /repos/{owner}/{repo}/git/commits/{request.candidate_sha}`）获取权威 `commit.tree.sha`，校验 `result.candidate.tree_sha == api_commit.tree.sha`（不读取 `run.head_commit.tree_id`）。
-2. **修正 PR #9 `contracts/gha-verifier-v1/README.md` 第 30 行 canonical JSON 示例语法错误**：
-   * 原文 `separators=(",", ":") ensure_ascii=False` 缺少逗号，会直接触发 `SyntaxError`。
-   * 正确参考实现（与 fixture 摘要验证完全一致）：
-     ```python
-     def canon(obj) -> bytes:
-         return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-     ```
-3. **修正 PR #9 `result.example.json` 中 `result.json.artifacts[]` 的哈希自指矛盾**：
-   * `result.example.json:80-90` 把 `result.json` 自身和尚未生成的 `envelope.json` 列进了 `result.json.artifacts[]` 并填了 `sha256`——这在数学上无法实现（`result.json` 的 SHA-256 不可能包含自身的 SHA-256，且 `envelope.json` 是在 `attest` job 基于 `result.json` 签发后才生成的）。
-   * **统一修正**：`result.json.artifacts[]` 仅记录先于 `result.json` 生成的附加文件（如 `logs/<command_id>.log`）；`result.json` 自身的摘要由 `envelope.json.payload_sha256` 承载，`envelope.json` 的完整校验由控制面下载后独立计算。
+| 契约项 | 唯一规范值 |
+| --- | --- |
+| Workflow 文件路径 | **`.github/workflows/meow-verify.yml`**（仅存在于受信任 ref，如 `refs/heads/trusted`） |
+| Dispatch `ref` | 受信任 ref，其 commit SHA 记为 `trusted_sha`（即 `run.head_sha` 与 `${{ github.sha }}`；**不是**候选 SHA，也**不是**工作流文件摘要） |
+| `workflow_dispatch` 输入（4 个） | `correlation_id`、`candidate_sha`、`trusted_test_sha`、`request_json`（单行 UTF-8 JSON，严格匹配 `request.schema.json`） |
+| `run-name` | **`meow-verify-${{ inputs.correlation_id }}`**（控制面按 API `display_title` 精确匹配 `run.id`） |
+| `concurrency` | 按 `candidate_sha` 分组（`group: meow-verify-${{ inputs.candidate_sha }}`，`cancel-in-progress: false`） |
+| Job 结构 | **单 Job `verify`**；无 `attest` Job、无 `environment`、**零 Secrets** |
+| 权限 | 顶层与 `verify` Job 均为 `permissions: { contents: read }`；不申请 `actions: write`、`id-token`、`packages` |
+| Artifact | 固定名称 **`meow-verify-result`**（保留 30 天），内部仅含：`result.json`、`logs/<command_id>.log`、`SHA256SUMS`（**不含 `envelope.json`**） |
+| `result.json` 规范 | 严格遵守 `result.schema.json`（`schema_version: "gha-verifier/v1"`，全部摘要为**裸 64 位小写 hex**，不带 `sha256:` 前缀；不新增 `github_provenance`、`isolation_level`、`gate_eligible`、`protected_path_changes`、`candidate_self_runs` 等自造字段） |
+| 签名与 `envelope.json` | **GHA 侧完全不接触签名密钥、不生成 `envelope.json`**；由本地控制面 Verifier 服务拉取 `meow-verify-result`、执行 C1–C13 交叉校验后，在父进程对 `canon(result_obj)` 签名生成 `envelope.json`（阶段一 `hmac-sha256`，阶段二 Owner 批准 `cryptography` 后升级 `ed25519`） |
+| 日志与大小限制 | 路径 `logs/<command_id>.log`，先脱敏（屏蔽 `Bearer`/`ghp_`/`github_pat_`/`sk-`/`AIza` 等模式）再算 `log_digest`；单文件 `≤ 5 MiB`，整包 `≤ 20 MiB`，超限截断并在 `summary.notes` 标记 |
+| 退出码一致性（C13） | 全部命令 `exit_code == 0` 且网络隔离生效 → `summary.result = "passed"`，Job 退出 `0`；任一命令非零 → `summary.result = "failed"`，Job 退出非零（`1`）；基础设施或网络隔离失败 → `summary.result = "inconclusive"` 并在 `summary.notes` 说明原因，Job 退出非零（`1`），**绝不输出 `passed`** |
 
 ---
 
-## 2. 签名算法最终技术建议、密钥隔离与验证方式
+## 2. 单 Job 执行流：凭据清理、测试叠加与隔离边界
 
-### 2.1 最终技术建议：MVP 锁定 `HMAC-SHA256`，Schema 预留 `Ed25519` 升级位
+`verify` Job 运行在 `ubuntu-latest`（GitHub-hosted 一次性 VM），严格划分为 **受控准备阶段（`runner` 用户）** 与 **降权执行阶段（`sandbox` 用户）**，两阶段物理隔离：
 
-| 阶段 | 推荐算法 | 理由 |
-| --- | --- | --- |
-| **当前阶段（P2 MVP，零额外依赖）** | **`hmac-sha256`**（Python 标准库 `hmac` + `hashlib`） | 1. 无需等待 Owner 批准第三方 `cryptography` 依赖，立刻可跑通 L1/L2 闭环；<br>2. 与 PR #9 `envelope.schema.json` 及已验证的 fixture 摘要 100% 兼容；<br>3. 配合 `key_id` 字段与密钥表，支持零停机轮换与吊销。 |
-| **正式加固阶段（Owner 批准锁定版 `cryptography` 后）** | **`ed25519`**（非对称签名） | 消除对称密钥“控制面与 GitHub Environment 双端持有同一密钥”的暴露面：GitHub `attest` job 仅持私钥，本地控制面仅持公钥验签，即使本地验签侧被攻破也无法伪造签名。 |
+### 2.1 Step 1：受控准备与凭据清理（`runner` 用户，零候选代码执行）
 
-* **Schema 建议**：保持 `gha-verifier-envelope/v1` 主版本不变，将 `envelope.schema.json` 中 `alg` 设为 `enum: ["hmac-sha256", "ed25519"]`、`signature_hex` 设为 `pattern: "^(?:[0-9a-f]{64}|[0-9a-f]{128})$"`，实现向后兼容平滑升级。
+1. **受控检出**：`actions/checkout@v4` 检出受信任 ref 至 `trusted-base/`，设置 `persist-credentials: false`、`submodules: false`、`lfs: false`、`fetch-depth: 1`。
+2. **输入强校验**：`trusted-base/verifier/prepare_tree.py` 通过 `env:` 读取 4 个输入（禁止 `${{ inputs.* }}` 直接插值进 shell）：
+   * 严格按 `request.schema.json` 校验 `request_json`，计算 `request_digest = sha256(canon(request_obj)).hexdigest()`（裸 64 hex）；
+   * 强校验短输入 `correlation_id`、`candidate_sha`、`trusted_test_sha` 与 `request_json` 内同名字段完全一致，校验 `repository.full_name` 与 `repository.id` 匹配当前仓库；
+   * 校验受信任基线的 `command_registry.json` 规范化 `sha256 == request.registry_hash`，校验 `request.command_ids` 与 `command_set_id` 展开结果及顺序完全一致。
+3. **单命令一次性 Fetch 与凭据零残留**：
+   * 在临时裸仓/工作仓内通过单条命令 `git -c http.https://github.com/.extraheader="AUTHORIZATION: basic <base64(x-access-token:github.token)>" -c core.hooksPath=/dev/null -c core.symlinks=false fetch --no-tags origin <base_sha> <candidate_sha> <trusted_test_sha>` 拉取同仓库对象；
+   * 凭据**不写入 `.git/config`、不落 `.git-credentials`、不常驻全局 `env`**；拉取完毕后强制执行断言：`git config --local --list` 中不含任何 `http.` 或 `credential.` 配置项；
+   * 校验 `candidate_sha` 合法（祖先关系检查）并计算 `candidate.tree_sha = git rev-parse <candidate_sha>^{tree}`。
+4. **构建叠加测试树（按 `request.test_overlay`）**：
+   * 将 `candidate_sha` 树导出至 `/tmp/meow-work`（直接删除 `/tmp/meow-work/.git`，不留 Git 元数据给候选进程）；
+   * 校验 `test_overlay.source_path` 与 `test_overlay.target_path` 为合法相对路径（无 `..` 逃逸、非绝对路径）；
+   * 用 `trusted_test_sha` 中 `test_overlay.source_path` 的受控文件强制覆盖 `/tmp/meow-work/<target_path>`，通过独立临时 Git 索引 `git write-tree` 计算并记录 `test_tree.sha = actual_test_tree_sha`、`test_tree.source = "trusted_overlay"`；
+   * 受保护路径的完整性判定交由控制面通过 GitHub Compare API 独立完成，工作流不读取候选侧 spec，也不在工作流内做门禁判分。
 
-### 2.2 密钥隔离边界
+### 2.2 Step 2：降权离线执行与产物打包（`sandbox` 用户，零凭据）
 
-1. **GitHub 侧**：密钥（`VERIFIER_SIGNING_KEY`）与对应 `VERIFIER_KEY_ID` 仅存放在受保护 GitHub Environment **`meow-verifier`** 中，且配置 **Deployment branches and tags** 策略**仅允许受信任分支（`trusted` / `main`）**访问该 Environment。
-2. **Job 级隔离**：
-   * `verify` job **不绑定 `environment`**、不引用任何 `secrets`、不挂载签名密钥；
-   * `attest` job 绑定 `environment: meow-verifier`，**不执行 `actions/checkout`、不读取/不导入/不执行任何候选仓库代码**，仅用内联/标准库 Python 对下载的 `result.json` 字节做解析、校验与签名。
-3. **控制面侧**：本地 Verifier 服务维护密钥表 `(key_id, alg, secret_or_public_key_ref, status, not_before, revoked_at)`；密钥文件与 Agent 工作区/MCP 进程物理隔离，严禁进入任何 Agent 环境变量或对话日志。轮换期间旧 `key_id` 保留验签窗口直至在途 run 结束。
-
-### 2.3 控制面端到端验证流程（确定性步骤）
-
-1. 控制面以 `GH_TOKEN` / GitHub App Token 拉取 `meow-verify-result` Artifact ZIP（流式校验总解压体积 `≤ 20 MiB`、禁止路径穿越 `..`）。
-2. 提取 `result.json`、`envelope.json` 与 `logs/<command_id>.log`。
-3. 反序列化 `result_obj = json.loads(raw_result)`，按 `result.schema.json` 校验并通过 `canon(result_obj)` 重算规范化字节 `payload_bytes`。
-4. 校验 `hashlib.sha256(payload_bytes).hexdigest() == envelope["payload_sha256"]`（不匹配 → `EVIDENCE_DIGEST_MISMATCH`）。
-5. 按 `envelope["key_id"]` 查询控制面密钥表，确认存在且未吊销（`revoked_at IS NULL`）且 `alg` 匹配。
-6. 执行恒定时间验签：
-   * `hmac-sha256`：`hmac.compare_digest(hmac.new(key, payload_bytes, "sha256").hexdigest(), envelope["signature_hex"])`；
-   * `ed25519`：使用注册公钥验证 `bytes.fromhex(envelope["signature_hex"])` 对应 `payload_bytes`。
-7. 逐项校验日志字节 `sha256` 与 `result.commands[i].log_digest` 一致，并完成修正后的 C1–C12 交叉校验后，由控制面计算最终 `gate_eligible`（不直接轻信 `result.gate_eligible_candidate`）。
-
----
-
-## 3. 私有仓库凭据清理、网络隔离与 Runner 权限核查
-
-### 3.1 Runner 最小权限矩阵
-
-| 作用域 | `permissions` | Secrets 访问 | 代码执行权限 |
-| --- | --- | --- | --- |
-| Workflow 顶层 | `{}`（默认零权限） | 无 | 无 |
-| `verify` job | `contents: read`（仅用于 Step 1 受控 Git 拉取） | **零 secrets** | 仅允许降权 `sandbox` 用户执行注册表 `command_id` |
-| `attest` job | `{}`（下载/上传同 run Artifact 无需仓库写权限） | 仅 `environment: meow-verifier` 的 `VERIFIER_SIGNING_KEY` | **零候选代码执行、零 `actions/checkout`** |
-
-### 3.2 私有仓库凭据清理时序（解决 `persist-credentials: false` 与二次 Fetch 矛盾）
-
-在私有仓库 `ETC233233/MeowAI-DevTeam` 中，`verify` job 必须先完成对受信任分支、基线与候选提交的只读拉取，**然后再彻底清除所有 Git 凭据**，最后才能降权执行不可信候选代码：
-
-1. **Step 1（受控 `runner` 用户，仅 Git 拉取与树构建，不执行任何候选代码）**：
-   * `actions/checkout@v4` 检出受信任分支（`ref: ${{ github.ref }}`、`persist-credentials: false`、`submodules: false`、`lfs: false`）至 `/home/runner/trusted-base`（`chmod 700`）；
-   * 在同一受控步骤中，使用仅限本步骤 `env` 传入的短期 `GITHUB_TOKEN`，通过一次性 `-c http.https://github.com/.extraheader=...`（不写入 `.git/config`）完成 `git fetch --no-tags origin <base_sha> <candidate_sha> <trusted_test_sha>`；
-   * 禁用 hooks/symlinks/filter（`core.hooksPath=/dev/null`、`core.symlinks=false`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`）；
-   * 校验 `candidate_sha` 与 `base_sha` 祖先关系及非空树变更，构建目标工作树：将 `candidate_sha` 检出至 `/tmp/meow-work`，把 `trusted_test_sha` 的 `test_overlay.source_path` 覆盖至 `test_overlay.target_path`（同时禁止覆盖源/目标路径含 `..` 逃逸），计算 `candidate.tree_sha` 与 `actual_test_tree_sha`（`test_tree.source = "trusted_overlay"`）；
-   * **Step 1 结束时，该步骤内的临时 `GITHUB_TOKEN` 环境变量自动销毁，且核查 `.git/config`、`~/.git-credentials` 与 `/tmp/meow-work/.git` 均不含任何凭据**（直接删除 `/tmp/meow-work/.git` 后再交给 `sandbox` 执行，彻底断绝 Git 元数据残留）。
-2. **Step 2（降权 `sandbox` 用户，离线执行测试）**：
-   * `runner` 创建无特权用户 `sandbox`（`sudo useradd -M -s /usr/sbin/nologin sandbox`）与仅 `runner` 可写的输出目录 `/home/runner/meow-out`（`chmod 700`）；
-   * 将 `/tmp/meow-work` 设为只读（`chmod -R a-w /tmp/meow-work`），另建独立可写临时目录 `/tmp/sandbox-tmp` 归属 `sandbox`（`TMPDIR=/tmp/sandbox-tmp`、`HOME=/tmp/sandbox-tmp`）；
-   * `runner` 按 `request.command_ids` 顺序从受信任 `command_registry` 查找固定 `argv`，以 `sandbox` 用户 + `timeout` 执行，将脱敏截断后的日志与 `result.json` 写入 `/home/runner/meow-out`——**候选代码物理上无权读写 `/home/runner/meow-out` 或 `/home/runner/trusted-base`**。
-
-### 3.3 网络隔离策略
-
-* Step 2 优先通过 `sudo unshare -n -- sudo -u sandbox env -i PATH=... TMPDIR=/tmp/sandbox-tmp HOME=/tmp/sandbox-tmp <argv...>` 在独立 Linux Network Namespace（无外网路由）中执行候选测试（无需 Docker）；
-* 启动前执行一次探针（`sudo unshare -n true`）：
-  * 成功 → 启用断网命名空间，并在 `summary.notes` 记录 `network_isolation=unshare_net`；
-  * 失败（若 `ubuntu-latest` 内核策略限制）→ 明确在 `summary.notes` 记录 `network_isolation=unavailable`，**不假称已断网**，由控制面策略决定是否允许 `gate_eligible`（列入 §5 未解决问题清单）。
+1. **权限与目录隔离**：
+   * 创建无特权用户 `sandbox`（`sudo useradd -M -s /usr/sbin/nologin sandbox`）；
+   * `/home/runner/meow-out` 与 `/home/runner/meow-meta` 归属 `runner` 且 `chmod 700`（`sandbox` 物理不可读写，防止恶意候选代码覆写 `result.json`）；
+   * `/tmp/meow-work` 设为只读（`chmod -R a-w /tmp/meow-work`），仅向 `sandbox` 提供独立可写 `/tmp/sandbox-tmp`（`TMPDIR` / `HOME`）。
+2. **网络隔离门禁（`unshare -n`）**：
+   * 执行前探针检查 `sudo unshare -n true`：
+     * 若失败 → **立即中止候选命令执行**，输出 `summary.result = "inconclusive"`、`summary.notes = ["network_isolation_unavailable: unshare -n failed"]`、`gate_eligible_candidate = false`，写完 `result.json` 与 `SHA256SUMS` 后以退出码 `1` 结束（绝不输出 `passed`）；
+     * 若成功 → 每条命令按 `request.command_ids` 顺序通过 `sudo unshare -n -- sudo -u sandbox env -i PATH=... TMPDIR=/tmp/sandbox-tmp HOME=/tmp/sandbox-tmp timeout --kill-after=10s <timeout> <argv...>` 执行。
+3. **产物生成（严格匹配 `result.schema.json`）**：
+   * 逐条命令脱敏并截断日志（`≤ 5 MiB`）写入 `/home/runner/meow-out/logs/<command_id>.log`，计算裸 64 hex `log_digest` 与 `argv_digest`，解析 `test_counts {passed, failed, skipped, errors}`；
+   * 生成 canonical 单行 UTF-8 `result.json`（严格只包含 `result.schema.json` 定义的字段；`artifacts[]` 仅列先于 `result.json` 生成的 `logs/<command_id>.log`）；
+   * 生成 `SHA256SUMS`（覆盖 `result.json` 与全部 `logs/<command_id>.log`）；
+   * 无论 `verify` 结果是 `passed`、`failed` 还是 `inconclusive`，只要未取消（`if: ${{ !cancelled() }}`），Step 3 均上传固定名称 Artifact **`meow-verify-result`**；Step 2 按 C13 语义返回对应退出码（`passed` 返回 `0`，`failed`/`inconclusive` 返回 `1`）。
 
 ---
 
-## 4. 可照此实现的 GitHub Actions 工作流蓝图（`.github/workflows/meow-verify.yml`）
+## 3. 可照此实现的单 Job 工作流蓝图（`.github/workflows/meow-verify.yml`）
 
-> 本蓝图严格对齐 `gha-verifier/v1` Schema（4 输入、固定 `run-name`、`verify`/`attest` 双 Job、固定产物名 `meow-verify-result`），供 P2 实施，本轮不写入生产 `.github/workflows/` 目录。
+> 本蓝图严格遵循 `gha-verifier/v1`（单 Job `verify`、零 Secrets、无 `attest`、无 `envelope.json`、固定 Artifact `meow-verify-result`），供 P2 实施，本轮不写入生产 `.github/workflows/`。
 
 ```yaml
 name: meow-verify
@@ -141,7 +95,12 @@ on:
         required: true
         type: string
 
-permissions: {}
+permissions:
+  contents: read
+
+concurrency:
+  group: "meow-verify-${{ inputs.candidate_sha }}"
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -150,7 +109,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout trusted verifier baseline (no persisted creds)
+      - name: Checkout trusted verifier baseline (no persisted credentials)
         uses: actions/checkout@v4
         with:
           path: trusted-base
@@ -167,7 +126,7 @@ jobs:
       - name: Install fixed dev dependencies from trusted baseline
         run: python -m pip install --no-cache-dir -r trusted-base/requirements-dev.txt
 
-      - name: Step 1 — Validate request & fetch/prepare isolated tree (trusted runner)
+      - name: Step 1 — Validate request, fetch by SHA, overlay trusted tests & scrub credentials
         env:
           INPUT_CORRELATION_ID: ${{ inputs.correlation_id }}
           INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
@@ -176,20 +135,23 @@ jobs:
           FETCH_TOKEN: ${{ github.token }}
           GHA_REPO: ${{ github.repository }}
           GHA_REPO_ID: ${{ github.repository_id }}
-          GHA_WORKFLOW_REF: ${{ github.workflow_ref }}
-          GHA_WORKFLOW_SHA: ${{ github.sha }}
+          GHA_DISPATCH_REF: ${{ github.ref }}
+          GHA_DISPATCH_SHA: ${{ github.sha }}
         run: |
+          mkdir -p /home/runner/meow-meta
+          chmod 700 /home/runner/meow-meta
           python -B trusted-base/verifier/prepare_tree.py \
             --trusted-dir "$GITHUB_WORKSPACE/trusted-base" \
             --work-dir /tmp/meow-work \
             --meta-out /home/runner/meow-meta/prepared.json
-        # 注：FETCH_TOKEN 仅作用于本 step；prepare_tree.py 完成 fetch 后删除 /tmp/meow-work/.git，不落盘凭据
+        # 注：FETCH_TOKEN 仅存在于本 step；prepare_tree.py 单命令 git -c http.extraheader 拉取后
+        # 断言 git config --local 无 http/credential 项，并删除 /tmp/meow-work/.git。
 
-      - name: Step 2 — Execute registered commands as unprivileged sandbox user (no token)
+      - name: Step 2 — Run registered commands in unprivileged offline sandbox & write result.json
         env:
           GHA_RUN_ID: ${{ github.run_id }}
           GHA_RUN_ATTEMPT: ${{ github.run_attempt }}
-          GHA_WORKFLOW_ID: ${{ github.workflow }}
+          GHA_WORKFLOW_NAME: ${{ github.workflow }}
           GHA_RUNNER_OS: ${{ runner.os }}
           GHA_RUNNER_NAME: ${{ runner.name }}
           GHA_IMAGE_OS: ${{ env.ImageOS }}
@@ -206,92 +168,38 @@ jobs:
             --work-dir /tmp/meow-work \
             --out-dir /home/runner/meow-out \
             --sandbox-user sandbox
-        # 注：任一命令 exit_code != 0 时，run_commands.py 写完 result.json 后以非零码退出
+        # 注：run_commands.py 无论 passed/failed/inconclusive 均先落盘 canonical result.json、
+        # logs/<command_id>.log 与 SHA256SUMS，再按 C13 返回退出码（passed=0，其余=1）。
 
-      - name: Upload raw verification output for attest job
+      - name: Step 3 — Upload fixed artifact meow-verify-result
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: meow-verify-raw
-          path: /home/runner/meow-out
-          if-no-files-found: error
-          retention-days: 1
-
-  attest:
-    runs-on: ubuntu-latest
-    needs: [verify]
-    if: ${{ !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'failure') }}
-    timeout-minutes: 5
-    environment: meow-verifier
-    permissions: {}
-    steps:
-      - name: Download raw output (data only, no candidate checkout)
-        uses: actions/download-artifact@v4
-        with:
-          name: meow-verify-raw
-          path: /home/runner/meow-final
-
-      - name: Canonicalize result.json and sign envelope.json
-        env:
-          VERIFIER_SIGNING_KEY: ${{ secrets.VERIFIER_SIGNING_KEY }}
-          VERIFIER_KEY_ID: ${{ vars.VERIFIER_KEY_ID }}
-        run: |
-          python3 - <<'PY'
-          import hashlib, hmac, json, os, sys, time
-          from pathlib import Path
-
-          root = Path("/home/runner/meow-final")
-          result_path = root / "result.json"
-          if not result_path.is_file():
-              sys.exit("missing result.json")
-          obj = json.loads(result_path.read_text(encoding="utf-8"))
-          canon_bytes = json.dumps(
-              obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-          ).encode("utf-8")
-          # 覆盖写回规范化字节，保证下载端字节与摘要严格一致
-          result_path.write_bytes(canon_bytes)
-          payload_sha256 = hashlib.sha256(canon_bytes).hexdigest()
-
-          key = os.environ["VERIFIER_SIGNING_KEY"].encode("utf-8")
-          key_id = os.environ.get("VERIFIER_KEY_ID", "").strip()
-          if not key or not key_id:
-              sys.exit("missing signing key or key_id")
-
-          sig_hex = hmac.new(key, canon_bytes, hashlib.sha256).hexdigest()
-          envelope = {
-              "schema_version": "gha-verifier-envelope/v1",
-              "payload_sha256": payload_sha256,
-              "alg": "hmac-sha256",
-              "key_id": key_id,
-              "signature_hex": sig_hex,
-              "signed_at": int(time.time() * 1000),
-          }
-          (root / "envelope.json").write_bytes(
-              json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-          )
-          PY
-
-      - name: Upload final signed artifact
-        uses: actions/upload-artifact@v4
-        with:
           name: meow-verify-result
-          path: /home/runner/meow-final
+          path: /home/runner/meow-out
           if-no-files-found: error
           retention-days: 30
 ```
 
-> **关于 `run.workflow_id` 与 `runner_group` 的补充核查**：GitHub Actions 上下文中 `${{ github.workflow }}` 是工作流名称而非数字 `workflow_id`，`${{ runner.group }}` 亦非公开标准表达式（部分 runner 环境为空）。建议：控制面从 GitHub REST API `GET /actions/runs/{run_id}` 获取权威 `workflow_id` 与 `runner_group_name`，工作流内 `result.run.workflow_id` 与 `result.environment.runner_group` 允许在无法从上下文取得数字 ID 时填 `"unknown"` 或由 DeepSeek 在 `result.schema.json` 中改为可选（列入 §5 未解决问题清单）。
+---
+
+## 4. 控制面 Pull-First 回传与签名衔接（简要边界）
+
+* 本地控制面（`127.0.0.1`）发起 `workflow_dispatch`（`ref: trusted`）→ 轮询 `GET /actions/workflows/meow-verify.yml/runs?event=workflow_dispatch` 按 `display_title == meow-verify-<correlation_id>` 绑定 `ci_runs` → 完成后下载 `meow-verify-result`（解压校验总包 `≤ 20 MiB` 与 `SHA256SUMS`）→ 独立执行 C1–C13 交叉校验（含 C4 `run.head_sha == trusted_sha`、C5 自算工作流文件 sha256、C6 Git Commits API 核对 `candidate.tree_sha`、C13 退出码一致性）→ 校验通过后由控制面 Verifier 服务父进程对 `canon(result_obj)` 签名生成 `envelope.json` 并落库。
 
 ---
 
-## 5. 未解决问题清单（供 DeepSeek 复核与 GPT v0.3 裁决）
+## 5. 剩余未解决问题清单（已删除所有已解决项）
 
-| ID | 问题 | 影响范围 | 建议处理方式 |
-| --- | --- | --- | --- |
-| **OQ-01** | PR #9 `result.schema.json` 要求 `run.workflow_id` 与 `environment.runner_group` 为非空必填，但 GitHub Actions job 内建上下文不直接暴露数字 `workflow_id` 与 `runner_group` | `result.json` 产出与 Schema 校验 | 建议 DeepSeek 将两字段改为可选，由控制面直接从 GitHub API `run`/`jobs` 响应落入 `ci_runs`/`ci_jobs` |
-| **OQ-02** | PR #9 `result.example.json` 中 `artifacts[]` 自指 `result.json` 与尚未生成的 `envelope.json` | Schema 示例与实现自洽 | 约定 `result.json.artifacts[]` 仅列 `logs/<command_id>.log` 等先于 `result.json` 生成的文件，同步修正 `result.example.json` |
-| **OQ-03** | PR #9 §6.2 C4/C6 将 `run.head_sha`/`run.head_commit.tree_id` 误当成 `candidate_sha`/`candidate.tree_sha` | 控制面交叉校验必败 | 按本提案 §1.1 修正 C4（核对 `trusted_test_sha`）与 C6（调用 Git Commit API 核对 `candidate.tree_sha`） |
-| **OQ-04** | `base_sha` 预期失败检查（基线区分度检查，`expect_base == "fail"`）当前未纳入 `gha-verifier/v1` `request.schema.json` | 防“永远通过的空测试”（RFC v0.2 §8） | 确认是在 v1 中新增可选 `base_check` 字段，还是由控制面先对 `base_sha` 发起一次独立的 `gha-verifier/v1` 验证请求（后者零 Schema 改动） |
-| **OQ-05** | `ubuntu-latest` 上 `sudo unshare -n` 断网隔离与私有仓库 Actions 配额/Environment Secret 自动化权限尚未实测 | 实际 L2 隔离强度与成本 | 在 L1 scratch 仓库冒烟实测；若 `unshare -n` 受限，决定是否允许带 `network_isolation=unavailable` 标记通过低风险门禁 |
-| **OQ-06** | `attest` job 若在 `verify` 失败后仍运行，整个 GitHub Actions workflow 的 `run.conclusion` 仍为 `failure`（因为 `verify` job 失败） | PR #9 §5.1 状态映射 | 确认控制面逻辑：即使 `run.conclusion == "failure"`，仍应拉取 `meow-verify-result`（若存在）以获取带签名的 `failed` 证据与失败命令日志，而非跳过 Artifact 下载 |
-| **OQ-07** | PR #9 `contracts/gha-verifier-v1/README.md:30` `canon()` 示例代码缺少逗号 | 契约文档准确性 | 在 PR #9 或 GPT v0.3 整合时补上逗号 |
+> 已解决并移除的旧项：`run.head_sha` 与 `candidate_sha` 混淆（C4/C6 已修正）、`attest` Job 失败链路与 Environment Secret 审批阻塞（已随取消 `attest` 与零密钥架构彻底消除）、`README.md:30` `canon()` 缺逗号语法错误（PR #9 `e2d5916` 已修复）、`envelope.schema.json` `alg` 扩展（PR #9 `e2d5916` 已支持 `hmac-sha256` / `ed25519`）。
+
+以下仅列**当前仍未解决**的 6 项问题：
+
+| ID | 对应 DeepSeek ID | 剩余问题 | 影响 | 归属 |
+| --- | --- | --- | --- | --- |
+| **R-01** | `U1` | `sudo unshare -n` 在 `ubuntu-latest` 上是否可用尚未实测 | 不可用时按契约只能输出 `inconclusive`，无法满足离线门禁 | Neon（scratch 仓库实测） |
+| **R-02** | `U2` | 私有仓库 GitHub Actions 免费额度与计费策略未确认 | 决定闭环能否长期运行在私有仓库 | Owner |
+| **R-03** | `U3 / U4 / U5` | 3 项 GitHub 平台边界尚未在私有 scratch 仓库实测：`request_json` 长度上限、`run-name` 在 `display_title` 的可见性、`github.token`（`contents: read`）能否按裸 SHA fetch 同仓库候选提交 | 决定是否需改走临时候选分支 ref 或 `repository_dispatch` | Neon（scratch 仓库实测） |
+| **R-04** | `U10` | `result.schema.json` 将 `run.workflow_id` 与 `environment.runner_group` 设为非空必填，但 GitHub Actions job 内建上下文不直接暴露数字 `workflow_id`（`${{ github.workflow }}` 是名称）与 `runner_group` | 工作流按 Schema 产出时两字段无法直接从内建上下文取得真实值 | DeepSeek（建议改为可选，由控制面从 API 落库）或 Neon 按约定转字符串 |
+| **R-05** | — | `contracts/gha-verifier-v1/fixtures/result.example.json:80-90` 仍将 `result.json` 与 `envelope.json` 列入 `result.json.artifacts[]`（在 `envelope.json` 已移出 Artifact 且 `result.json` 不可自指自身 SHA-256 的前提下存在矛盾） | Fixture 与实际单 Job 产出不一致 | DeepSeek（同步更新 `result.example.json` 仅列 `logs/`） |
+| **R-06** | `U6 / U7 / U8 / U9` | 控制面本机 HMAC 密钥保管方案（`U6`）、阶段二 `cryptography`/Ed25519 审批（`U7`）、`base_sha` 复现区分度检查延后至 v2 或二次独立请求（`U8`）、Compare API 分页上限对受保护路径检查的影响（`U9`） | 控制面安全加固与 v2 演进 | DeepSeek / Owner / GPT v0.3 |
