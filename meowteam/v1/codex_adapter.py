@@ -1,0 +1,557 @@
+"""Thin local Codex CLI (`codex.exe exec`) adapter over the shared V1 handoff contract.
+
+Strict separation guarantees:
+1. `codex_cli_exec` (local `codex.exe exec` / `exec resume` subprocess) is strictly
+   separated from `chatgpt_desktop_session` (current ChatGPT/Codex desktop session).
+   Requesting active wake, new session, or model/effort selection on
+   `chatgpt_desktop_session` is ALWAYS rejected with `403 CAPABILITY_UNSUPPORTED` —
+   NEVER silently redirected to `codex_cli_exec`!
+2. Reuses `meowteam/codex_wake.py`'s safety model (read-only sandbox, `--ask-for-approval never`,
+   token passed ONLY via environment variable, persistent SQLite at-most-once launch guard).
+3. Reads real executed `(model, effort)` strictly from persisted `rollout-*-<thread_id>.jsonl`
+   `turn_context` records (ZERO `encrypted_content` read or returned; unverifiable -> `UNKNOWN`).
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from typing import Any
+
+from .. import codex_wake
+from .client_capabilities import validate_client_entrypoint
+from .cockpit import default_codex_sessions_dir
+from .engine import EngineError, V1ControlEngine
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def find_bundled_codex_exe() -> Path | None:
+    """Locate local bundled `codex.exe` without hardcoding a specific user profile path."""
+    found = shutil.which("codex") or shutil.which("codex.exe")
+    if found and Path(found).is_file():
+        return Path(found).resolve()
+    win_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+    if win_apps.is_dir():
+        try:
+            candidates = sorted(
+                win_apps.glob("OpenAI.Codex_*/app/resources/codex.exe"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for c in candidates:
+                if c.is_file():
+                    return c.resolve()
+        except OSError:
+            pass
+    return None
+
+
+def extract_codex_param_evidence(
+    *,
+    sessions_dir: Path | str | None = None,
+    thread_id: str,
+) -> dict[str, Any]:
+    """Extract ONLY `turn_context.model` and `turn_context.effort` from `rollout-*.jsonl` (ZERO encrypted_content)."""
+    tid = (thread_id or "").strip()
+    empty = {
+        "evidence_found": False,
+        "thread_id": tid,
+        "observed_provider": "openai_plus",
+        "observed_model": "UNKNOWN",
+        "observed_effort": "UNKNOWN",
+        "evidence_ref": "",
+    }
+    if not tid or not _SAFE_ID.fullmatch(tid) or tid in (".", ".."):
+        return empty
+    root = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
+    if not root.is_dir():
+        return empty
+    resolved_root = root.resolve()
+    matches: list[Path] = []
+    try:
+        for p in resolved_root.rglob(f"*{tid}.jsonl"):
+            rp = p.resolve()
+            if resolved_root in rp.parents and rp.is_file():
+                matches.append(rp)
+    except OSError:
+        return empty
+    if not matches:
+        return empty
+    target = max(matches, key=lambda p: p.stat().st_mtime)
+
+    last_model = ""
+    last_effort = ""
+    turn_idx = 0
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return empty
+    for idx, ln in enumerate(lines):
+        if '"turn_context"' not in ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "turn_context":
+            continue
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        mod = str(payload.get("model") or "").strip()
+        eff = str(payload.get("effort") or payload.get("reasoning_effort") or "").strip().lower()
+        if mod:
+            last_model = mod
+            last_effort = eff
+            turn_idx = idx + 1
+
+    if not last_model:
+        return empty
+    return {
+        "evidence_found": True,
+        "thread_id": tid,
+        "observed_provider": "openai_plus",
+        "observed_model": last_model,
+        "observed_effort": last_effort or "UNKNOWN",
+        "evidence_ref": f"codex-rollout://{tid}#line={turn_idx}",
+    }
+
+
+def build_codex_handoff_prompt(handoff: dict[str, Any]) -> str:
+    """Render a minimal, public-only recovery prompt from a V1 handoff packet."""
+    pkt = handoff.get("packet") or {}
+    lines = [
+        f"MeowAI Codex CLI 新会话交接恢复：handoff_id={handoff.get('handoff_id')} task_id={pkt.get('task_id')}",
+        f"任务目标：{pkt.get('objective')}",
+        f"仓库/基准 SHA：{pkt.get('repo_ref')} @ {pkt.get('base_sha')}",
+        f"工作区：{pkt.get('workspace_path')} | 候选提交：{pkt.get('candidate_commit_sha') or '无'}",
+        f"交接原因：{pkt.get('trigger_reason')}（{pkt.get('trigger_detail') or '安全检查点交接'}）",
+        "已验证公开进度：" + ("；".join(pkt.get("verified_progress") or []) or "无"),
+        "证据引用：" + ("，".join(pkt.get("evidence_refs") or []) or "无"),
+        "待办事项：" + ("；".join(pkt.get("todos") or []) or "无"),
+        "硬性约束：" + ("；".join(pkt.get("constraints") or []) or "无"),
+        f"下一步：{pkt.get('next_step')}",
+        "要求：先确认仓库 HEAD/SHA 与交接包一致后再继续，按要求提交真实回报。",
+    ]
+    return "\n".join(lines)
+
+
+class CodexWakeStore:
+    """Persistent SQLite at-most-once launch ledger for local Codex CLI executions."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS codex_launches (
+                        launch_key TEXT PRIMARY KEY,
+                        task_id TEXT NOT NULL,
+                        attempt_id TEXT NOT NULL,
+                        dispatch_id TEXT NOT NULL,
+                        entrypoint TEXT NOT NULL,
+                        requested_model TEXT NOT NULL,
+                        requested_effort TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        thread_id TEXT NOT NULL DEFAULT '',
+                        exit_code INTEGER,
+                        detail TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def reserve(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        entrypoint: str,
+        requested_model: str,
+        requested_effort: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        key = f"{task_id}:{attempt_id}"
+        now_iso = _utc_now_iso()
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO codex_launches(
+                        launch_key, task_id, attempt_id, dispatch_id, entrypoint,
+                        requested_model, requested_effort, state, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'launching', ?, ?)
+                    ON CONFLICT(launch_key) DO NOTHING
+                    """,
+                    (key, task_id, attempt_id, dispatch_id, entrypoint, requested_model, requested_effort, now_iso, now_iso),
+                )
+                row = conn.execute("SELECT * FROM codex_launches WHERE launch_key=?", (key,)).fetchone()
+        return cur.rowcount == 1, dict(row)
+
+    def update(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        state: str,
+        thread_id: str = "",
+        exit_code: int | None = None,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        key = f"{task_id}:{attempt_id}"
+        now_iso = _utc_now_iso()
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE codex_launches
+                    SET state=?,
+                        thread_id=CASE WHEN ? <> '' THEN ? ELSE thread_id END,
+                        exit_code=COALESCE(?, exit_code),
+                        detail=?,
+                        updated_at=?
+                    WHERE launch_key=?
+                    """,
+                    (state, thread_id, thread_id, exit_code, detail[:500], now_iso, key),
+                )
+                row = conn.execute("SELECT * FROM codex_launches WHERE launch_key=?", (key,)).fetchone()
+        return dict(row)
+
+    def list_incomplete(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM codex_launches WHERE state IN ('launching', 'interrupted', 'uncertain') ORDER BY created_at ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def build_codex_exec_command(
+    *,
+    codex_exe: Path | str,
+    model_id: str,
+    effort: str,
+    prompt: str,
+    workspace_path: str = "",
+    resume_thread_id: str = "",
+    bridge_port: int | None = None,
+    bridge_role: str = "codex",
+    sandbox_mode: str = "read-only",
+) -> list[str]:
+    """Construct a safe non-interactive `codex.exe exec` command with explicit model & effort."""
+    cmd: list[str] = [
+        str(codex_exe),
+        "--ask-for-approval",
+        "never",
+        "-m",
+        model_id.strip().lower(),
+        "-c",
+        f'model_reasoning_effort="{effort.strip().lower()}"',
+    ]
+    if bridge_port is not None:
+        gateway_args = [
+            "-B",
+            "-E",
+            str(_PROJECT_ROOT / "Mcp-MeowAI.py"),
+            "--role",
+            bridge_role,
+            "--port",
+            str(int(bridge_port)),
+        ]
+        server = "mcp_servers.meowai_codex"
+        cmd.extend(
+            [
+                "-c",
+                "features.shell_tool=false",
+                "-c",
+                f"{server}.command={json.dumps(sys.executable)}",
+                "-c",
+                f"{server}.args={json.dumps(gateway_args)}",
+                "-c",
+                f'{server}.env_vars=["{codex_wake.TOKEN_NAME}"]',
+                "-c",
+                f'{server}.enabled_tools=["claim_task","submit_report"]',
+                "-c",
+                f"{server}.required=true",
+            ]
+        )
+
+    if resume_thread_id.strip():
+        cmd.extend(["exec", "resume", "--json", "--skip-git-repo-check", resume_thread_id.strip(), prompt])
+    else:
+        cmd.extend(["exec", "--sandbox", sandbox_mode, "--json", "--skip-git-repo-check"])
+        if workspace_path.strip():
+            cmd.extend(["-C", workspace_path.strip()])
+        cmd.extend(["--", prompt])
+    return cmd
+
+
+class CodexCliAdapter:
+    """Thin adapter for local Codex CLI (`codex_cli_exec`), strictly separate from `chatgpt_desktop_session`."""
+
+    def __init__(
+        self,
+        *,
+        engine: V1ControlEngine,
+        state_store: CodexWakeStore,
+        codex_exe: Path | str | None = None,
+        sessions_dir: Path | str | None = None,
+        runner=None,
+    ) -> None:
+        self.engine = engine
+        self.store = state_store
+        self.codex_exe = Path(codex_exe) if codex_exe is not None else find_bundled_codex_exe()
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
+        self._runner = runner or subprocess.run
+
+    def check_quota_gate(
+        self,
+        *,
+        attempt_id: str | None = None,
+        allow_v1_override_id: str | None = None,
+    ) -> dict[str, Any]:
+        pool = self.engine.get_pool_state("work_codex")
+        eff = pool.get("effective_availability", "UNKNOWN")
+        if eff in ("COOLDOWN", "EXHAUSTED"):
+            return {"allowed": False, "code": f"QUOTA_{eff}", "reason": f"work_codex pool is {eff}", "v1_pool": pool}
+        if eff == "UNKNOWN" and not allow_v1_override_id:
+            code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"
+            return {"allowed": False, "code": code, "reason": f"work_codex pool is {code}; override or valid quota required", "v1_pool": pool}
+        max_slots = int(pool.get("max_slots") or 0)
+        in_use = int(pool.get("in_use_slots") or 0)
+        already_counted = False
+        if attempt_id:
+            try:
+                att = self.engine.get_attempt(attempt_id)
+                already_counted = att.get("pool_id") == "work_codex" and att.get("status") in (
+                    "QUEUED",
+                    "DISPATCHING",
+                    "RUNNING",
+                    "RECONCILING",
+                    "SUBMITTED",
+                )
+            except EngineError:
+                already_counted = False
+        other_slots = max(0, in_use - (1 if already_counted else 0))
+        if max_slots <= 0 or other_slots >= max_slots:
+            return {"allowed": False, "code": "SLOT_OCCUPIED", "reason": f"work_codex slots full ({in_use}/{max_slots})", "v1_pool": pool}
+        return {"allowed": True, "code": "OK", "reason": "work_codex gate passed", "v1_pool": pool}
+
+    def trigger_attempt(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        prompt: str,
+        workspace_path: str = "",
+        entrypoint: str = "codex_cli_exec",
+        model_id: str = "gpt-6.2-sol",
+        effort: str = "medium",
+        resume_thread_id: str = "",
+        bridge_port: int | None = None,
+        bridge_token: str = "",
+        override_id: str | None = None,
+        timeout_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
+        req_caps: list[str] = ["active_wake", "select_model", "select_effort"]
+        req_caps.append("resume_session" if resume_thread_id.strip() else "new_session")
+        try:
+            validate_client_entrypoint(
+                entrypoint,
+                required_capabilities=tuple(req_caps),
+                model_id=model_id,
+                effort=effort,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = msg.split(":", 1)[0]
+            raise EngineError(403 if code == "CAPABILITY_UNSUPPORTED" else 422, code, msg) from exc
+
+        gate = self.check_quota_gate(attempt_id=attempt_id, allow_v1_override_id=override_id)
+        if not gate["allowed"]:
+            return {
+                "outcome": "GATE_BLOCKED",
+                "dispatched": False,
+                "entrypoint": entrypoint,
+                "gate": gate,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+            }
+
+        reserved, existing = self.store.reserve(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            entrypoint=entrypoint,
+            requested_model=model_id,
+            requested_effort=effort,
+        )
+        if not reserved:
+            return {
+                "outcome": "SUPPRESSED_DUPLICATE",
+                "dispatched": False,
+                "entrypoint": entrypoint,
+                "existing_launch": existing,
+            }
+
+        if self.codex_exe is None:
+            self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed", detail="codex.exe not found")
+            raise EngineError(503, "CLIENT_UNAVAILABLE", "本机未找到打包的 codex.exe 可执行文件")
+
+        cmd = build_codex_exec_command(
+            codex_exe=self.codex_exe,
+            model_id=model_id,
+            effort=effort,
+            prompt=prompt,
+            workspace_path=workspace_path,
+            resume_thread_id=resume_thread_id,
+            bridge_port=bridge_port,
+        )
+        env = {
+            k: os.environ[k]
+            for k in (
+                "SystemRoot",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "HOME",
+                "PATH",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "ProgramData",
+            )
+            if k in os.environ
+        }
+        if bridge_token:
+            env[codex_wake.TOKEN_NAME] = bridge_token
+
+        try:
+            proc = self._runner(
+                cmd,
+                cwd=workspace_path or str(_PROJECT_ROOT),
+                env=env,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain", detail=str(exc))
+            return {"outcome": "UNCERTAIN", "dispatched": True, "entrypoint": entrypoint, "launch": rec}
+
+        observed_thread_id = resume_thread_id.strip()
+        final_agent_message = ""
+        for ln in (proc.stdout or "").splitlines():
+            ln = ln.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "thread.started" and ev.get("thread_id"):
+                observed_thread_id = str(ev["thread_id"]).strip()
+            elif ev.get("type") == "item.completed":
+                item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+                if item.get("type") == "agent_message" and item.get("text"):
+                    final_agent_message = str(item["text"]).strip()
+
+        final_state = "completed" if proc.returncode == 0 else "uncertain"
+        rec = self.store.update(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            state=final_state,
+            thread_id=observed_thread_id,
+            exit_code=proc.returncode,
+            detail=(proc.stderr or "").strip()[:300],
+        )
+
+        ev = extract_codex_param_evidence(sessions_dir=self.sessions_dir, thread_id=observed_thread_id)
+        param_res = self.engine.record_attempt_param_evidence(
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            observed_model=ev["observed_model"] if ev["evidence_found"] else None,
+            observed_effort=ev["observed_effort"] if ev["evidence_found"] else None,
+            observed_provider=ev["observed_provider"],
+            evidence_ref=ev["evidence_ref"],
+            source="codex_cli_adapter",
+        )
+        return {
+            "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
+            "dispatched": True,
+            "entrypoint": entrypoint,
+            "thread_id": observed_thread_id,
+            "exit_code": proc.returncode,
+            "final_message": final_agent_message[:500],
+            "launch": rec,
+            "param_evidence": ev,
+            "param_verification": param_res["param_verification"],
+        }
+
+    def reconcile_after_restart(self) -> list[dict[str, Any]]:
+        """Reconcile interrupted local Codex CLI launches against V1ControlEngine (never auto-relaunch!)."""
+        out: list[dict[str, Any]] = []
+        for rec in self.store.list_incomplete():
+            tid = rec["task_id"]
+            aid = rec["attempt_id"]
+            try:
+                att = self.engine.get_attempt(aid)
+            except EngineError:
+                updated = self.store.update(task_id=tid, attempt_id=aid, state="orphaned", detail="attempt missing in V1 DB")
+                out.append({"launch": updated, "action": "marked_orphaned", "relaunched": False})
+                continue
+            if att["status"] in ("SUBMITTED", "VERIFIED", "FAILED", "CANCELLED"):
+                updated = self.store.update(
+                    task_id=tid,
+                    attempt_id=aid,
+                    state=f"reconciled_{att['status'].lower()}",
+                    detail=f"platform attempt already {att['status']}; duplicate launch suppressed",
+                )
+                out.append({"launch": updated, "attempt_status": att["status"], "action": "reconciled_from_platform", "relaunched": False})
+            else:
+                with self.engine._tx() as conn:
+                    conn.execute(
+                        "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=? AND status IN ('QUEUED', 'DISPATCHING', 'RUNNING')",
+                        (_utc_now_iso(), aid),
+                    )
+                updated = self.store.update(
+                    task_id=tid,
+                    attempt_id=aid,
+                    state="reconciling_held",
+                    detail="moved to RECONCILING on restart; single-writer lease preserved, relaunch suppressed",
+                )
+                out.append({"launch": updated, "attempt_status": "RECONCILING", "action": "held_reconciling", "relaunched": False})
+        return out
