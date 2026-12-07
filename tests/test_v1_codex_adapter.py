@@ -141,9 +141,17 @@ class CodexAdapterFixtureTests(unittest.TestCase):
     def test_codex_cli_trigger_param_audit_dedup_and_handoff_effort_switch(self) -> None:
         self._enable_codex_pool_in_fixture()
         run_cmds: list[list[str]] = []
+        creds_during_spawn: list[int] = []
 
         def fake_runner(cmd, **kwargs):
             run_cmds.append(list(cmd))
+            # Verify NO runner stop credential has been issued yet or passed into child codex.exe cmd/env!
+            with self.engine._lock:
+                cred_count = self.engine._conn.execute("SELECT COUNT(*) FROM runner_stop_credentials").fetchone()[0]
+            creds_during_spawn.append(int(cred_count))
+            self.assertNotIn("meow_adapter_", " ".join(str(x) for x in cmd))
+            self.assertNotIn("meow_adapter_", json.dumps(kwargs.get("env") or {}))
+            self.assertNotIn("X-Meow-Adapter-Token", json.dumps(kwargs.get("env") or {}))
             m_idx = cmd.index("-m") + 1
             model_arg = cmd[m_idx]
             eff_arg = next(
@@ -197,6 +205,11 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(r1["param_evidence"]["observed_model"], "gpt-6.2-sol")
         self.assertEqual(r1["param_evidence"]["observed_effort"], "medium")
         self.assertNotIn("ENCRYPTED_NEVER_EXTRACTED", json.dumps(r1))
+        # Runner stop credential is NOT issued before child exit and NEVER enters child cmd/env or return payload
+        self.assertEqual(creds_during_spawn[0], 0)
+        self.assertNotIn("meow_adapter_", json.dumps(r1))
+        self.assertEqual(r1["stop_confirmation"]["verified_by"], "codex_cli_adapter")
+        self.assertTrue(r1["stop_confirmation"]["credential_id"].startswith("rsc-"))
 
         # 2. Duplicate trigger suppressed
         dup = adapter.trigger_attempt(
