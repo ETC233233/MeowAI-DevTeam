@@ -663,11 +663,26 @@ class CockpitClosureTests(unittest.TestCase):
         finally:
             conn.close()
 
-        # Upgrading existing v2 DB through V1ControlEngine applies v3 & v4 cleanly and keeps all rows intact
+        # Upgrading existing v2 DB through V1ControlEngine applies v3, v4 & v5 cleanly and keeps all rows intact
         eng = V1ControlEngine(db_path)
         self.addCleanup(eng.close)
         self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
-        self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
+        self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
+
+        msg_cols = {
+            row["name"]
+            for row in eng._conn.execute("PRAGMA table_info(cockpit_messages)").fetchall()
+        }
+        for col in (
+            "source_client_app",
+            "source_model_id",
+            "source_conversation_id",
+            "source_verified",
+            "reply_to_message_id",
+            "target_model_id",
+            "target_conversation_id",
+        ):
+            self.assertIn(col, msg_cols)
 
         cur_table = eng._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='cockpit_reader_cursors'"
@@ -1135,6 +1150,251 @@ class CockpitClosureTests(unittest.TestCase):
         js_text = self.hub.get("/workbench.js").text
         self.assertIn("decompression_missing", js_text)
         self.assertIn("缺少解压支持", js_text)
+
+    def test_p0_reply_to_source_neon_to_gpt_and_back_zero_manual_id_copy(self) -> None:
+        sess = self._login("p2-reply-src-0001")
+        neon_conv = "aaaa1111-bbbb-cccc-dddd-eeeeeeee0001"
+
+        # 1. Issue scoped MCP bindings for GPT and DeepSeek
+        b_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "sess-chatgpt-p0"},
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(b_gpt.status_code, 201, b_gpt.text)
+        tok_gpt = b_gpt.json()["mcp_token"]
+
+        b_ds = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "deepseek_harness", "model_id": "deepseek-v4.1-flash-1017", "session_id": "sess-ds-p0"},
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(b_ds.status_code, 201, b_ds.text)
+        tok_ds = b_ds.json()["mcp_token"]
+
+        # 2. Spoofed / non-existent source session MUST be rejected (422 SOURCE_SESSION_UNVERIFIED)
+        spoof = self.hub.post(
+            "/api/v1/cockpit/send",
+            json={
+                "model_id": "gpt-6.2-sol",
+                "session_id": "sess-chatgpt-p0",
+                "content": "伪造来源复核请求",
+                "source_model_id": "gemini-neon",
+                "source_conversation_id": "ffff0000-0000-0000-0000-000000000000",
+            },
+            headers=sess,
+        )
+        self.assertEqual(spoof.status_code, 422)
+        self.assertEqual(spoof.json()["code"], "SOURCE_SESSION_UNVERIFIED")
+
+        # 3. Neon sends review request to GPT inbox (Neon session exists locally, not yet selected/bound)
+        sent = self.hub.post(
+            "/api/v1/cockpit/send",
+            json={
+                "model_id": "gpt-6.2-sol",
+                "session_id": "sess-chatgpt-p0",
+                "content": "请复核 PR #26 的晚写盘回归测试",
+                "source_model_id": "gemini-neon",
+                "source_conversation_id": neon_conv,
+            },
+            headers=sess,
+        )
+        self.assertEqual(sent.status_code, 201, sent.text)
+        sent_body = sent.json()
+        req_mid = sent_body["message_id"]
+        self.assertEqual(sent_body["delivery_status"], "QUEUED")
+        self.assertIn("已写入本地", sent_body["delivery_label"])
+        self.assertTrue(sent_body["source_verified"])
+        self.assertEqual(sent_body["reply_target"]["model_id"], "gemini-neon")
+        self.assertEqual(sent_body["reply_target"]["conversation_id"], neon_conv)
+        self.assertFalse(sent_body["reply_target"]["bound"])
+        self.assertTrue(sent_body["reply_target"]["can_bind_local"])
+
+        # 4. GPT polls inbox via MCP -> sees LEASED + verified reply_target, then acks -> DELIVERED
+        polled = self.hub.post(
+            "/api/v1/cockpit/mcp/poll",
+            json={"lease_seconds": 60},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(polled.status_code, 200)
+        msg_item = polled.json()["messages"][0]
+        self.assertEqual(msg_item["message_id"], req_mid)
+        self.assertEqual(msg_item["delivery_status"], "LEASED")
+        self.assertIn("已发往目标会话", msg_item["delivery_label"])
+        self.assertTrue(msg_item["reply_target"]["verified"])
+        self.assertEqual(msg_item["reply_target"]["conversation_id"], neon_conv)
+        self.assertFalse(msg_item["reply_target"]["bound"])
+
+        acked = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": req_mid, "lease_id": msg_item["lease_id"]},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(acked.status_code, 200)
+        self.assertEqual(acked.json()["delivery_status"], "DELIVERED")
+        self.assertEqual(acked.json()["delivery_label"], "对方已确认")
+
+        # 5. Cross-scope MCP credential (DeepSeek) CANNOT reply to GPT's inbox message
+        cross = self.hub.post(
+            "/api/v1/cockpit/mcp/reply-to-source",
+            json={"reply_to_message_id": req_mid, "content": "越权回复"},
+            headers=self._mcp_headers(tok_ds),
+        )
+        self.assertEqual(cross.status_code, 403)
+        self.assertEqual(cross.json()["code"], "CREDENTIAL_SCOPE_MISMATCH")
+
+        # 6. Replying BEFORE target Neon session is bound -> 409 TARGET_SESSION_NOT_BOUND with suggested_bind
+        unbound_reply = self.hub.post(
+            "/api/v1/cockpit/mcp/reply-to-source",
+            json={"reply_to_message_id": req_mid, "content": "复核通过，可以推进"},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(unbound_reply.status_code, 409, unbound_reply.text)
+        unbound_body = unbound_reply.json()
+        self.assertEqual(unbound_body["code"], "TARGET_SESSION_NOT_BOUND")
+        self.assertEqual(unbound_body["suggested_bind"]["model_id"], "gemini-neon")
+        self.assertEqual(unbound_body["suggested_bind"]["conversation_id"], neon_conv)
+        self.assertTrue(unbound_body["suggested_bind"]["can_bind_local"])
+        self.assertEqual(len(self.agy_driver.sent), 0)
+
+        # 7. Owner binds via suggested_bind (zero manual ID hunting) -> GPT replies directly back to exact Neon session!
+        bind_res = self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={
+                "model_id": unbound_body["suggested_bind"]["model_id"],
+                "conversation_id": unbound_body["suggested_bind"]["conversation_id"],
+            },
+            headers=sess,
+        )
+        self.assertEqual(bind_res.status_code, 201, bind_res.text)
+
+        ok_reply = self.hub.post(
+            "/api/v1/cockpit/mcp/reply-to-source",
+            json={"reply_to_message_id": req_mid, "content": "复核通过，已确认 3 条回归测试覆盖到位。"},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(ok_reply.status_code, 201, ok_reply.text)
+        reply_body = ok_reply.json()
+        self.assertEqual(reply_body["recipient"]["model_id"], "gemini-neon")
+        self.assertEqual(reply_body["recipient"]["conversation_id"], neon_conv)
+        # Honest delivery status: Antigravity agentapi has NO recipient ack -> SENT (never DELIVERED!)
+        self.assertEqual(reply_body["delivery_status"], "SENT")
+        self.assertIn("已发往目标会话", reply_body["delivery_label"])
+        self.assertNotIn("对方已确认", reply_body["delivery_label"])
+        self.assertEqual(len(self.agy_driver.sent), 1)
+        self.assertEqual(self.agy_driver.sent[0]["conversation_id"], neon_conv)
+        self.assertIn("复核通过", self.agy_driver.sent[0]["content"])
+
+        # Target message in Neon's thread carries verified reply_target pointing back to GPT for round-trip!
+        neon_reply_mid = reply_body["target_message"]["message_id"]
+        self.assertTrue(reply_body["target_message"]["reply_target"]["verified"])
+        self.assertEqual(reply_body["target_message"]["reply_target"]["model_id"], "gpt-6.2-sol")
+        self.assertEqual(reply_body["target_message"]["reply_target"]["conversation_id"], "sess-chatgpt-p0")
+        self.assertTrue(reply_body["target_message"]["reply_target"]["bound"])
+
+        # 8. Owner UI can reply back from Neon's thread directly to GPT's inbox (QUEUED until GPT polls & acks)
+        ui_roundtrip = self.hub.post(
+            "/api/v1/cockpit/reply-to-source",
+            json={"reply_to_message_id": neon_reply_mid, "content": "收到，准备进入下一步。"},
+            headers=sess,
+        )
+        self.assertEqual(ui_roundtrip.status_code, 201, ui_roundtrip.text)
+        rt_body = ui_roundtrip.json()
+        self.assertEqual(rt_body["recipient"]["model_id"], "gpt-6.2-sol")
+        self.assertEqual(rt_body["recipient"]["conversation_id"], "sess-chatgpt-p0")
+        self.assertEqual(rt_body["delivery_status"], "QUEUED")
+        self.assertIn("已写入本地", rt_body["delivery_label"])
+
+        # 9. Hard PAUSED enforcement still blocks reply-to-source targeting PAUSED Claude
+        claude_conv = "aaaa1111-bbbb-cccc-dddd-eeeeeeee0002"
+        self.hub.post(
+            "/api/v1/cockpit/sessions/select",
+            json={"model_id": "claude-sonnet-5.5", "conversation_id": claude_conv},
+            headers=sess,
+        )
+        from_claude = self.hub.post(
+            "/api/v1/cockpit/send",
+            json={
+                "model_id": "gpt-6.2-sol",
+                "session_id": "sess-chatgpt-p0",
+                "content": "来自历史 Claude 会话的引用",
+                "source_model_id": "claude-sonnet-5.5",
+                "source_conversation_id": claude_conv,
+            },
+            headers=sess,
+        )
+        self.assertEqual(from_claude.status_code, 201, from_claude.text)
+        paused_reply = self.hub.post(
+            "/api/v1/cockpit/mcp/reply-to-source",
+            json={"reply_to_message_id": from_claude.json()["message_id"], "content": "尝试回复暂停的 Claude"},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(paused_reply.status_code, 403)
+        self.assertEqual(paused_reply.json()["code"], "MODEL_PAUSED")
+        self.assertEqual(len(self.agy_driver.sent), 1)
+
+    def test_p0_honest_delivery_status_and_p1_unlock_screen_states(self) -> None:
+        # 1. P1: Direct access to /api/hub/session without cookie -> NO_BROWSER_SESSION
+        no_sess = self.hub.get("/api/hub/session")
+        self.assertEqual(no_sess.status_code, 401)
+        self.assertEqual(no_sess.json()["code"], "NO_BROWSER_SESSION")
+        self.assertFalse(no_sess.json()["authenticated"])
+
+        # 2. P1: Expired or already-used bootstrap link -> BOOTSTRAP_EXPIRED_OR_USED
+        expired_code = "p1-expired-otp-0001"
+        digest = hashlib.sha256(expired_code.encode("utf-8")).hexdigest()
+        (self.boot / f"{digest}.json").write_text(
+            json.dumps({"role": "leader", "expires_at": time.time() - 10}),
+            encoding="utf-8",
+        )
+        exp_res = self.hub.post("/api/hub/session/exchange", json={"code": expired_code}, headers={"Origin": ORIGIN})
+        self.assertEqual(exp_res.status_code, 401)
+        self.assertEqual(exp_res.json()["code"], "BOOTSTRAP_EXPIRED_OR_USED")
+
+        missing_res = self.hub.post(
+            "/api/hub/session/exchange",
+            json={"code": "p1-missing-otp-9999"},
+            headers={"Origin": ORIGIN},
+        )
+        self.assertEqual(missing_res.status_code, 401)
+        self.assertEqual(missing_res.json()["code"], "BOOTSTRAP_EXPIRED_OR_USED")
+
+        # 3. Stale browser session cookie -> SESSION_EXPIRED
+        stale_res = self.hub.get("/api/hub/session", headers={"Cookie": "meow_hub_session=stale-cookie-value"})
+        self.assertEqual(stale_res.status_code, 401)
+        self.assertEqual(stale_res.json()["code"], "SESSION_EXPIRED")
+
+        # 4. P0: mcp_push_message to own local session uses MIRRORED (never over-claims DELIVERED)
+        sess = self._login("p2-honest-otp-0001")
+        b_gpt = self.hub.post(
+            "/api/v1/cockpit/mcp/bindings",
+            json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "sess-honest-01"},
+            headers=self._owner_headers(),
+        ).json()
+        pushed = self.hub.post(
+            "/api/v1/cockpit/mcp/message",
+            json={"role": "assistant", "content": "本地会话记录，不是发往对方的回执"},
+            headers=self._mcp_headers(b_gpt["mcp_token"]),
+        )
+        self.assertEqual(pushed.status_code, 201)
+        self.assertEqual(pushed.json()["delivery_status"], "MIRRORED")
+        self.assertNotEqual(pushed.json()["delivery_status"], "DELIVERED")
+
+        # 5. HTML & JS hygiene: zero inline styles, recipient bar, honest delivery labels, and P1 lock guide
+        html = self.hub.get("/").text
+        self.assertNotIn('style="', html)
+        self.assertIn("cockpit-recipient-bar", html)
+        self.assertIn("unlock-badge", html)
+        self.assertIn("unlock-guide", html)
+        self.assertIn("fresh_preview_url.local.txt", html)
+
+        js_text = self.hub.get("/workbench.js").text
+        self.assertIn("已写入本地（待对方领取）", js_text)
+        self.assertIn("已发往目标会话（无对方回执）", js_text)
+        self.assertIn("对方已确认", js_text)
+        self.assertIn("/api/v1/cockpit/reply-to-source", js_text)
+        self.assertIn("BOOTSTRAP_EXPIRED_OR_USED", js_text)
+        self.assertIn("NO_BROWSER_SESSION", js_text)
 
 
 if __name__ == "__main__":

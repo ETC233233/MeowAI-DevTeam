@@ -75,8 +75,17 @@
           <rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
         </svg>
       </div>
-      <h2>先解锁你的本机工作台</h2>
-      <p id="unlock-reason" class="muted">当前尚未建立本机授权会话。双击电脑上的 <code>Start-MeowAI.cmd</code> 即可一键打开，无需手动输入密码。</p>
+      <span id="unlock-badge" class="pill st-warn">尚未建立会话</span>
+      <h2 id="unlock-title">先解锁你的本机工作台</h2>
+      <p id="unlock-reason" class="muted">当前浏览器尚未建立本机授权会话。直接访问本机端口不会自动登录，请通过当前运行实例生成的一次性登录链接进入。</p>
+      <div id="unlock-guide" class="unlock-guide">
+        <strong>如何重新打开当前实例的链接：</strong>
+        <ul>
+          <li>脚本启动：双击 <code>Start-MeowAI.cmd</code>，会自动用新的引导链接打开浏览器。</li>
+          <li>命令/后台实例：查看当前运行实例的启动终端输出，或打开其本地状态目录中的最新链接文件（如 <code>fresh_preview_url.local.txt</code> 中的 <code>#bootstrap=...</code> 链接）。</li>
+          <li>注意：引导链接为一次性短期凭据，过期或已使用后请勿刷新旧链接，直接打开新链接即可。</li>
+        </ul>
+      </div>
       <div class="unlock-actions">
         <button id="retry-auth" type="button" class="btn-primary">重新检查登录</button>
         <a class="btn-subtle" href="/legacy">前往旧版页面</a>
@@ -228,6 +237,13 @@
               <div id="cockpit-feed" class="cockpit-feed" role="log" aria-live="polite"></div>
 
               <form id="cockpit-send-form" class="cockpit-composer">
+                <div id="cockpit-recipient-bar" class="cockpit-recipient-bar">
+                  <div class="cockpit-recipient-main">
+                    <span id="cockpit-recipient-badge" class="pill">收件人</span>
+                    <span id="cockpit-recipient-text" class="cockpit-recipient-text">当前选中会话</span>
+                  </div>
+                  <div id="cockpit-recipient-actions" class="cockpit-recipient-actions"></div>
+                </div>
                 <textarea id="cockpit-input" rows="2" maxlength="8000" required placeholder="直接给当前模型发消息或追问，Ctrl+Enter 立即发送…"></textarea>
                 <div class="cockpit-composer-bar">
                   <span id="cockpit-notice" class="live-notice" role="status" aria-live="polite"></span>

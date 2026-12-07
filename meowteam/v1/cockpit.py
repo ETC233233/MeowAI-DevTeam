@@ -33,6 +33,19 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|X-Session-Token:\s*\S+|s1\d{2}-[a-z]+-[0-9a-f]{12,}|mcp-[a-z0-9_-]{16,})", re.I)
 
+DELIVERY_STATUS_LABELS: dict[str, str] = {
+    "QUEUED": "已写入本地（待对方领取）",
+    "LEASED": "已发往目标会话（待对方确认）",
+    "SENT": "已发往目标会话（无对方回执）",
+    "DELIVERED": "对方已确认",
+    "MIRRORED": "本地会话镜像",
+    "FAILED": "发送失败",
+}
+
+
+def delivery_status_label(status: str) -> str:
+    return DELIVERY_STATUS_LABELS.get(str(status or ""), str(status or ""))
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -1488,6 +1501,112 @@ class CockpitService:
             ).fetchone()
         return row is not None
 
+    def _has_active_mcp_binding(
+        self,
+        *,
+        model_id: str,
+        session_id: str,
+        client_app: str | None = None,
+    ) -> bool:
+        now = float(self._clock())
+        with self.engine._lock:
+            if client_app:
+                row = self.engine._conn.execute(
+                    """
+                    SELECT 1 FROM cockpit_mcp_bindings
+                    WHERE client_app=? AND model_id=? AND session_id=? AND status='ACTIVE'
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    LIMIT 1
+                    """,
+                    (client_app, model_id, session_id, now),
+                ).fetchone()
+            else:
+                row = self.engine._conn.execute(
+                    """
+                    SELECT 1 FROM cockpit_mcp_bindings
+                    WHERE model_id=? AND session_id=? AND status='ACTIVE'
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    LIMIT 1
+                    """,
+                    (model_id, session_id, now),
+                ).fetchone()
+        return row is not None
+
+    def _is_target_session_bound(self, model_id: str, conversation_id: str) -> bool:
+        if not model_id or not conversation_id:
+            return False
+        prof = self._profile_map().get(model_id)
+        if not prof:
+            return False
+        client_app = prof.get("client_app") or "mcp"
+        if client_app == "antigravity":
+            return self._is_session_selected(conversation_id, model_id)
+        return self._has_active_mcp_binding(model_id=model_id, session_id=conversation_id, client_app=client_app)
+
+    def _verify_source_session(self, source_model_id: str, source_conversation_id: str) -> dict[str, Any]:
+        mid = source_model_id.strip()
+        cid = source_conversation_id.strip()
+        if not _SAFE_ID.fullmatch(cid) or cid in (".", ".."):
+            raise EngineError(422, "INVALID_REQUEST", "source_conversation_id 格式无效")
+        prof = self._require_profile(mid)
+        client_app = prof.get("client_app") or "mcp"
+        verified = (
+            self._is_session_selected(cid, mid)
+            or self._has_active_mcp_binding(model_id=mid, session_id=cid, client_app=client_app)
+            or (client_app == "antigravity" and self.reader.exists(cid))
+            or (client_app == "chatgpt" and self.codex_reader.exists(cid))
+            or (client_app == "deepseek_harness" and self.deepseek_reader.exists(cid))
+        )
+        if not verified:
+            raise EngineError(
+                422,
+                "SOURCE_SESSION_UNVERIFIED",
+                f"无法核验来源会话 {mid}/{cid}，服务端拒绝写入未经验证的来源会话引用",
+            )
+        return {
+            "source_client_app": client_app,
+            "source_model_id": mid,
+            "source_conversation_id": cid,
+            "source_verified": True,
+            "display_name": prof.get("display_name") or mid,
+        }
+
+    def _build_reply_target(
+        self,
+        *,
+        source_client_app: str,
+        source_model_id: str,
+        source_conversation_id: str,
+        source_verified: bool,
+    ) -> dict[str, Any] | None:
+        if not source_verified or not source_model_id or not source_conversation_id:
+            return None
+        prof = self._profile_map().get(source_model_id)
+        client_app = source_client_app or (prof.get("client_app") if prof else "") or "mcp"
+        bound = self._is_target_session_bound(source_model_id, source_conversation_id)
+        can_bind_local = client_app == "antigravity" and self.reader.exists(source_conversation_id)
+        return {
+            "client_app": client_app,
+            "model_id": source_model_id,
+            "display_name": (prof.get("display_name") if prof else None) or source_model_id,
+            "conversation_id": source_conversation_id,
+            "verified": True,
+            "bound": bound,
+            "paused": bool(prof and prof.get("status") == "PAUSED"),
+            "can_bind_local": can_bind_local,
+        }
+
+    def _build_recipient_summary(self, model_id: str, conversation_id: str) -> dict[str, Any] | None:
+        if not model_id or not conversation_id:
+            return None
+        prof = self._profile_map().get(model_id)
+        return {
+            "client_app": (prof.get("client_app") if prof else "") or "mcp",
+            "model_id": model_id,
+            "display_name": (prof.get("display_name") if prof else None) or model_id,
+            "conversation_id": conversation_id,
+        }
+
     # --- Scoped MCP Credential Management ---
 
     def issue_mcp_binding(
@@ -1837,6 +1956,13 @@ class CockpitService:
                 tcalls = json.loads(r["tool_calls_json"] or "[]")
             except json.JSONDecodeError:
                 tcalls = []
+            src_app = str(r["source_client_app"] or "")
+            src_mid = str(r["source_model_id"] or "")
+            src_cid = str(r["source_conversation_id"] or "")
+            src_ver = bool(int(r["source_verified"] or 0))
+            tgt_mid = str(r["target_model_id"] or "")
+            tgt_cid = str(r["target_conversation_id"] or "")
+            d_status = str(r["delivery_status"] or "")
             db_msgs.append(
                 {
                     "seq": r["seq"],
@@ -1848,13 +1974,31 @@ class CockpitService:
                     "content": r["content"],
                     "progress_summary": r["progress_summary"] if show_summary else "",
                     "tool_calls": tcalls,
-                    "delivery_status": r["delivery_status"],
+                    "delivery_status": d_status,
+                    "delivery_label": delivery_status_label(d_status),
                     "lease_id": r["lease_id"],
                     "delivery_attempts": r["delivery_attempts"],
                     "acked_at": r["acked_at"],
+                    "source_client_app": src_app,
+                    "source_model_id": src_mid,
+                    "source_conversation_id": src_cid,
+                    "source_verified": src_ver,
+                    "reply_to_message_id": str(r["reply_to_message_id"] or ""),
+                    "reply_target": self._build_reply_target(
+                        source_client_app=src_app,
+                        source_model_id=src_mid,
+                        source_conversation_id=src_cid,
+                        source_verified=src_ver,
+                    ),
+                    "target_model_id": tgt_mid,
+                    "target_conversation_id": tgt_cid,
+                    "target_recipient": self._build_recipient_summary(tgt_mid, tgt_cid),
                     "created_at": r["created_at"],
                 }
             )
+
+        for m in mirrored:
+            m.setdefault("delivery_label", delivery_status_label(str(m.get("delivery_status") or "MIRRORED")))
 
         if mirrored:
             mirrored_texts = {m["content"].strip()[:120] for m in mirrored if m["role"] == "user" and m["content"]}
@@ -1930,7 +2074,12 @@ class CockpitService:
             activity=f"已新建 Antigravity 会话：{prompt[:40]}",
             active_conversation_id=conv_id,
         )
-        return {"model_id": model_id, "conversation_id": conv_id, "delivery_status": "SENT"}
+        return {
+            "model_id": model_id,
+            "conversation_id": conv_id,
+            "delivery_status": "SENT",
+            "delivery_label": delivery_status_label("SENT"),
+        }
 
     def send_message(
         self,
@@ -1939,6 +2088,10 @@ class CockpitService:
         content: str,
         conversation_id: str = "",
         session_id: str = "",
+        source_model_id: str = "",
+        source_conversation_id: str = "",
+        sender: str = "",
+        reply_to_message_id: str = "",
     ) -> dict[str, Any]:
         text = content.strip()
         if not text:
@@ -1946,6 +2099,22 @@ class CockpitService:
         prof = self._require_profile(model_id)
         self._assert_not_paused(prof)
 
+        src_app = ""
+        src_mid = ""
+        src_cid = ""
+        src_verified = False
+        src_display = ""
+        if source_model_id.strip() or source_conversation_id.strip():
+            if not (source_model_id.strip() and source_conversation_id.strip()):
+                raise EngineError(422, "INVALID_REQUEST", "source_model_id 与 source_conversation_id 必须同时提供")
+            verified_src = self._verify_source_session(source_model_id, source_conversation_id)
+            src_app = verified_src["source_client_app"]
+            src_mid = verified_src["source_model_id"]
+            src_cid = verified_src["source_conversation_id"]
+            src_verified = True
+            src_display = verified_src["display_name"]
+
+        resolved_sender = sender.strip() or src_display or "你"
         client_app = prof.get("client_app") or "mcp"
         conv_id = conversation_id.strip()
 
@@ -1953,7 +2122,20 @@ class CockpitService:
             if not conv_id:
                 return self.create_antigravity_session(model_id=model_id, prompt=text)
             if not self._is_session_selected(conv_id, model_id):
-                raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {conv_id} 未被 Owner 选定，请先绑定后再发送")
+                raise EngineError(
+                    403,
+                    "SESSION_NOT_SELECTED",
+                    f"会话 {conv_id} 未被 Owner 选定，请先绑定后再发送",
+                    extra={
+                        "suggested_bind": {
+                            "client_app": client_app,
+                            "model_id": model_id,
+                            "display_name": prof.get("display_name") or model_id,
+                            "conversation_id": conv_id,
+                            "can_bind_local": self.reader.exists(conv_id),
+                        }
+                    },
+                )
             self.agy.send_message(
                 conv_id,
                 text,
@@ -1965,16 +2147,21 @@ class CockpitService:
                 session_id=conv_id,
                 conversation_id=conv_id,
                 role="user",
-                sender="你",
+                sender=resolved_sender,
                 content=text,
                 delivery_status="SENT",
+                source_client_app=src_app,
+                source_model_id=src_mid,
+                source_conversation_id=src_cid,
+                source_verified=src_verified,
+                reply_to_message_id=reply_to_message_id.strip(),
             )
             self._upsert_presence(
                 model_id=model_id,
                 client_app="antigravity",
                 channel_type="agentapi",
                 live_status="ACTIVE",
-                activity=f"已发送至 Antigravity：{text[:42]}",
+                activity=f"已发往 Antigravity：{text[:42]}",
                 active_conversation_id=conv_id,
             )
             return rec
@@ -1993,10 +2180,170 @@ class CockpitService:
             session_id=target_session,
             conversation_id=target_session,
             role="user",
-            sender="你",
+            sender=resolved_sender,
             content=text,
             delivery_status="QUEUED",
+            source_client_app=src_app,
+            source_model_id=src_mid,
+            source_conversation_id=src_cid,
+            source_verified=src_verified,
+            reply_to_message_id=reply_to_message_id.strip(),
         )
+
+    def reply_to_source(
+        self,
+        *,
+        reply_to_message_id: str,
+        content: str,
+        binding: dict[str, Any] | None = None,
+        sender: str = "",
+        client_app: str | None = None,
+        model_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Route a reply directly back to the server-verified source session of an inbox message."""
+        if binding is not None:
+            self._check_binding_scope(binding, client_app=client_app, model_id=model_id, session_id=session_id)
+        text = content.strip()
+        if not text:
+            raise EngineError(422, "INVALID_REQUEST", "回复内容不能为空")
+        orig_id = reply_to_message_id.strip()
+        if not orig_id:
+            raise EngineError(422, "INVALID_REQUEST", "缺少 reply_to_message_id")
+
+        with self.engine._lock:
+            orig = self.engine._conn.execute(
+                "SELECT * FROM cockpit_messages WHERE message_id=?",
+                (orig_id,),
+            ).fetchone()
+        if orig is None:
+            raise EngineError(404, "MESSAGE_NOT_FOUND", f"未找到待回复消息：{orig_id}")
+        if binding is not None and (orig["model_id"] != binding["model_id"] or orig["session_id"] != binding["session_id"]):
+            raise EngineError(403, "CREDENTIAL_SCOPE_MISMATCH", "该消息不属于当前绑定的客户端与会话，拒绝回复")
+
+        src_verified = bool(int(orig["source_verified"] or 0))
+        target_model_id = str(orig["source_model_id"] or "").strip()
+        target_conv_id = str(orig["source_conversation_id"] or "").strip()
+        if not src_verified or not target_model_id or not target_conv_id:
+            raise EngineError(
+                409,
+                "NO_VERIFIED_SOURCE_SESSION",
+                "该消息没有经服务端验证的来源会话引用，无法自动回复原会话",
+            )
+
+        target_prof = self._require_profile(target_model_id)
+        self._assert_not_paused(target_prof)
+        target_app = target_prof.get("client_app") or "mcp"
+        if not self._is_target_session_bound(target_model_id, target_conv_id):
+            raise EngineError(
+                409,
+                "TARGET_SESSION_NOT_BOUND",
+                f"原会话 {target_prof.get('display_name', target_model_id)}（{target_conv_id[:12]}）尚未绑定，请先绑定后再回复",
+                extra={
+                    "suggested_bind": {
+                        "client_app": target_app,
+                        "model_id": target_model_id,
+                        "display_name": target_prof.get("display_name") or target_model_id,
+                        "conversation_id": target_conv_id,
+                        "can_bind_local": target_app == "antigravity" and self.reader.exists(target_conv_id),
+                    }
+                },
+            )
+
+        if binding is not None:
+            replier_app = binding["client_app"]
+            replier_mid = binding["model_id"]
+            replier_cid = binding["session_id"]
+            replier_verified = True
+            replier_prof = self._profile_map().get(replier_mid)
+            resolved_sender = sender.strip() or (replier_prof.get("display_name") if replier_prof else None) or replier_mid
+        else:
+            replier_mid = str(orig["model_id"] or "").strip()
+            replier_cid = str(orig["session_id"] or orig["conversation_id"] or "").strip()
+            replier_prof = self._profile_map().get(replier_mid)
+            replier_app = (replier_prof.get("client_app") if replier_prof else "") or "mcp"
+            replier_verified = bool(replier_mid and replier_cid and self._is_target_session_bound(replier_mid, replier_cid))
+            resolved_sender = sender.strip() or (replier_prof.get("display_name") if replier_prof else None) or "你"
+
+        if target_app == "antigravity":
+            self.agy.send_message(
+                target_conv_id,
+                text,
+                title=f"MeowAI · {resolved_sender} 回复",
+                as_user=False,
+            )
+            target_msg = self._insert_message(
+                model_id=target_model_id,
+                session_id=target_conv_id,
+                conversation_id=target_conv_id,
+                role="user",
+                sender=resolved_sender,
+                content=text,
+                delivery_status="SENT",
+                source_client_app=replier_app if replier_verified else "",
+                source_model_id=replier_mid if replier_verified else "",
+                source_conversation_id=replier_cid if replier_verified else "",
+                source_verified=replier_verified,
+                reply_to_message_id=orig_id,
+            )
+            self._upsert_presence(
+                model_id=target_model_id,
+                client_app="antigravity",
+                channel_type="agentapi",
+                live_status="ACTIVE",
+                activity=f"收到 {resolved_sender} 回复：{text[:36]}",
+                active_conversation_id=target_conv_id,
+            )
+        else:
+            target_msg = self._insert_message(
+                model_id=target_model_id,
+                session_id=target_conv_id,
+                conversation_id=target_conv_id,
+                role="user",
+                sender=resolved_sender,
+                content=text,
+                delivery_status="QUEUED",
+                source_client_app=replier_app if replier_verified else "",
+                source_model_id=replier_mid if replier_verified else "",
+                source_conversation_id=replier_cid if replier_verified else "",
+                source_verified=replier_verified,
+                reply_to_message_id=orig_id,
+            )
+
+        outbound_record = self._insert_message(
+            model_id=str(orig["model_id"]),
+            session_id=str(orig["session_id"] or orig["conversation_id"] or ""),
+            conversation_id=str(orig["conversation_id"] or orig["session_id"] or ""),
+            role="assistant",
+            sender=resolved_sender,
+            content=text,
+            delivery_status=target_msg["delivery_status"],
+            reply_to_message_id=orig_id,
+            target_model_id=target_model_id,
+            target_conversation_id=target_conv_id,
+        )
+        if binding is not None:
+            self._upsert_presence(
+                model_id=binding["model_id"],
+                client_app=binding["client_app"],
+                live_status="IDLE",
+                activity=f"已回复 {target_prof.get('display_name', target_model_id)}（{target_conv_id[:8]}）",
+                active_conversation_id=binding["session_id"],
+            )
+        recipient = {
+            "client_app": target_app,
+            "model_id": target_model_id,
+            "display_name": target_prof.get("display_name") or target_model_id,
+            "conversation_id": target_conv_id,
+        }
+        return {
+            "reply_to_message_id": orig_id,
+            "recipient": recipient,
+            "delivery_status": target_msg["delivery_status"],
+            "delivery_label": target_msg["delivery_label"],
+            "target_message": target_msg,
+            "outbound_record": outbound_record,
+        }
 
     def _insert_message(
         self,
@@ -2010,6 +2357,13 @@ class CockpitService:
         progress_summary: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
         delivery_status: str = "QUEUED",
+        source_client_app: str = "",
+        source_model_id: str = "",
+        source_conversation_id: str = "",
+        source_verified: bool = False,
+        reply_to_message_id: str = "",
+        target_model_id: str = "",
+        target_conversation_id: str = "",
         created_at: str | None = None,
     ) -> dict[str, Any]:
         mid = uuid4().hex
@@ -2017,15 +2371,37 @@ class CockpitService:
         tc_json = json.dumps(tool_calls or [], ensure_ascii=False)
         redacted = _redact(content, 12000)
         redacted_summary = _redact(progress_summary.strip(), 400) if progress_summary else ""
+        src_flag = 1 if (source_verified and source_model_id and source_conversation_id) else 0
         with self.engine._lock:
             cur = self.engine._conn.execute(
                 """
                 INSERT INTO cockpit_messages(
                     message_id, model_id, session_id, conversation_id, role, sender, content,
-                    progress_summary, tool_calls_json, delivery_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    progress_summary, tool_calls_json, delivery_status,
+                    source_client_app, source_model_id, source_conversation_id, source_verified,
+                    reply_to_message_id, target_model_id, target_conversation_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mid, model_id, session_id, conversation_id, role, sender, redacted, redacted_summary, tc_json, delivery_status, now_iso),
+                (
+                    mid,
+                    model_id,
+                    session_id,
+                    conversation_id,
+                    role,
+                    sender,
+                    redacted,
+                    redacted_summary,
+                    tc_json,
+                    delivery_status,
+                    source_client_app,
+                    source_model_id,
+                    source_conversation_id,
+                    src_flag,
+                    reply_to_message_id,
+                    target_model_id,
+                    target_conversation_id,
+                    now_iso,
+                ),
             )
             seq = int(cur.lastrowid)
             self.engine._conn.commit()
@@ -2041,9 +2417,24 @@ class CockpitService:
             "progress_summary": redacted_summary,
             "tool_calls": tool_calls or [],
             "delivery_status": delivery_status,
+            "delivery_label": delivery_status_label(delivery_status),
             "lease_id": None,
             "delivery_attempts": 0,
             "acked_at": None,
+            "source_client_app": source_client_app,
+            "source_model_id": source_model_id,
+            "source_conversation_id": source_conversation_id,
+            "source_verified": bool(src_flag),
+            "reply_to_message_id": reply_to_message_id,
+            "reply_target": self._build_reply_target(
+                source_client_app=source_client_app,
+                source_model_id=source_model_id,
+                source_conversation_id=source_conversation_id,
+                source_verified=bool(src_flag),
+            ),
+            "target_model_id": target_model_id,
+            "target_conversation_id": target_conversation_id,
+            "target_recipient": self._build_recipient_summary(target_model_id, target_conversation_id),
             "created_at": now_iso,
         }
 
@@ -2201,17 +2592,34 @@ class CockpitService:
                     """,
                     (new_lease_id, sid, lease_exp, attempts, r["message_id"]),
                 )
+                src_app = str(r["source_client_app"] or "")
+                src_mid = str(r["source_model_id"] or "")
+                src_cid = str(r["source_conversation_id"] or "")
+                src_ver = bool(int(r["source_verified"] or 0))
                 leased_out.append(
                     {
                         "seq": r["seq"],
                         "message_id": r["message_id"],
                         "session_id": r["session_id"],
                         "conversation_id": r["conversation_id"],
+                        "sender": r["sender"],
                         "content": r["content"],
                         "delivery_status": "LEASED",
+                        "delivery_label": delivery_status_label("LEASED"),
                         "lease_id": new_lease_id,
                         "lease_expires_at": lease_exp,
                         "delivery_attempts": attempts,
+                        "source_client_app": src_app,
+                        "source_model_id": src_mid,
+                        "source_conversation_id": src_cid,
+                        "source_verified": src_ver,
+                        "reply_to_message_id": str(r["reply_to_message_id"] or ""),
+                        "reply_target": self._build_reply_target(
+                            source_client_app=src_app,
+                            source_model_id=src_mid,
+                            source_conversation_id=src_cid,
+                            source_verified=src_ver,
+                        ),
                         "created_at": r["created_at"],
                     }
                 )
@@ -2256,6 +2664,7 @@ class CockpitService:
                 return {
                     "message_id": row["message_id"],
                     "delivery_status": "DELIVERED",
+                    "delivery_label": delivery_status_label("DELIVERED"),
                     "acked_at": row["acked_at"],
                     "idempotent": True,
                 }
@@ -2280,6 +2689,7 @@ class CockpitService:
         return {
             "message_id": message_id.strip(),
             "delivery_status": "DELIVERED",
+            "delivery_label": delivery_status_label("DELIVERED"),
             "acked_at": now_iso,
             "idempotent": False,
         }
@@ -2314,7 +2724,7 @@ class CockpitService:
             content=content,
             progress_summary=progress_summary,
             tool_calls=tool_calls,
-            delivery_status="DELIVERED",
+            delivery_status="MIRRORED",
         )
         self._upsert_presence(
             model_id=mid,
