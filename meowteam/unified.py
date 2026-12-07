@@ -311,7 +311,7 @@ def build_hub(
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
-    v1_engine = V1ControlEngine(resolved_v1_db)
+    v1_engine = V1ControlEngine(resolved_v1_db, agy_brain_dir=cockpit_brain_dir)
     neon_mount = by_id.get("neon")
     v1_orchestrator = V1Orchestrator(
         v1_engine,

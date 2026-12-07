@@ -40,6 +40,19 @@ class V1DispatchInput(StrictModel):
     session_token: str | None = Field(default=None, max_length=256)
 
 
+class V1QaDispatchInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    target_commit_sha: str | None = Field(default=None, max_length=64)
+    model: str = Field(default="gemini-hydrogen", min_length=1, max_length=64)
+    effort: str | None = Field(default=None, max_length=32)
+    workspace_path: str | None = Field(default=None, max_length=500)
+    lease_seconds: float = Field(default=300.0, gt=0, le=86400)
+    override_id: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=64)
+    conversation_id: str | None = Field(default=None, max_length=128)
+    session_token: str | None = Field(default=None, max_length=256)
+
+
 class V1ClientReportInput(StrictModel):
     task_id: str = Field(min_length=1, max_length=64)
     attempt_id: str = Field(min_length=1, max_length=64)
@@ -108,6 +121,7 @@ def build_v1_engine_routes(
                     "schema_version": engine.profiles.schema_version,
                     "phase": engine.profiles.phase,
                     "active_route_models": list(engine.profiles.active_route_models),
+                    "qa_route_models": list(engine.profiles.qa_route_models),
                     "models": engine.profiles.list_profiles(),
                 },
             }
@@ -224,6 +238,91 @@ def build_v1_engine_routes(
 
         return JSONResponse(result, status_code=201)
 
+    async def qa_dispatch_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        idem_key = r.headers.get("idempotency-key", "")
+        if not idem_key or not idem_regex.fullmatch(idem_key):
+            raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
+        body = await payload(r, V1QaDispatchInput)
+        actor = sess.role if sess is not None else "owner"
+        result = engine.dispatch_qa_review(
+            actor=actor,
+            task_id=body.task_id,
+            dispatch_id=idem_key,
+            target_commit_sha=body.target_commit_sha,
+            model=body.model,
+            effort=body.effort,
+            workspace_path=body.workspace_path,
+            lease_seconds=body.lease_seconds,
+            override_id=body.override_id,
+            session_id=body.session_id,
+            conversation_id=body.conversation_id,
+        )
+        if result["outcome"] == "ALREADY_ACCEPTED":
+            return JSONResponse(result, status_code=200)
+
+        if orchestrator is not None:
+            task = engine.get_task(body.task_id)
+            attempt = result["attempt"]
+            target_sha = str(result.get("target_commit_sha") or "")
+            prepared_wt_path: str | None = None
+            try:
+                wt_info = await asyncio.to_thread(
+                    orchestrator.prepare_worktree_for_attempt,
+                    task=task,
+                    attempt=attempt,
+                    checkout_sha=target_sha,
+                )
+                if wt_info is not None:
+                    attempt = wt_info["attempt"]
+                    prepared_wt_path = wt_info["worktree_path"]
+                    result["attempt"] = attempt
+                    result["worktree"] = {
+                        "worktree_path": wt_info["worktree_path"],
+                        "base_sha": wt_info["base_sha"],
+                        "detached": wt_info["detached"],
+                        "clean": wt_info["clean"],
+                        "read_only_qa": True,
+                    }
+
+                bridge_info = await orchestrator.forward_dispatch_to_bridge(
+                    task=task,
+                    attempt=attempt,
+                    conversation_id=body.conversation_id,
+                    session_id=body.session_id,
+                    session_token=body.session_token,
+                    dispatch_mode="qa_readonly",
+                    target_commit_sha=target_sha,
+                )
+                if bridge_info is not None:
+                    result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                    result["bridge_dispatch"] = bridge_info
+            except Exception as exc:
+                if prepared_wt_path:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                # When Hydrogen QA is unavailable, PAUSE QA cleanly and NEVER fall back to Neon!
+                paused = engine.pause_qa_review(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"Hydrogen QA unavailable: {exc}",
+                    source="orchestrator",
+                )
+                return JSONResponse(
+                    {
+                        "code": "QA_PAUSED",
+                        "detail": f"Hydrogen 独立 QA 不可用，已暂停复核（禁止回退给原执行者 Neon）：{exc}",
+                        "fallback_to_neon": False,
+                        "attempt": paused,
+                    },
+                    status_code=503,
+                )
+
+        return JSONResponse(result, status_code=201)
+
     async def client_report_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
         if sess is not None or not bearer:
@@ -241,17 +340,18 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             source="bridge_client",
         )
-        if orchestrator is not None:
+        if orchestrator is not None and res.get("outcome") == "RECORDED":
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,
                 task_id=body.task_id,
                 attempt_id=body.attempt_id,
-                report_result=res,
+                report_result={"status": res.get("outcome"), "attempt": res.get("attempt")},
                 event_type=body.event_type,
             )
             if ver is not None:
                 res["verification"] = ver
-        return JSONResponse(res, status_code=200)
+        status_code = 202 if res.get("outcome") == "PENDING_VERIFICATION" else 200
+        return JSONResponse(res, status_code=status_code)
 
     async def pool_state_endpoint(r: Request):
         resolve_auth(r)
@@ -351,6 +451,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET"]),
         Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/qa/dispatch", qa_dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
         Route("/api/v1/engine/pools/{pool_id}", pool_state_endpoint, methods=["GET"]),
         Route("/api/v1/engine/overrides", overrides_endpoint, methods=["GET", "POST"]),

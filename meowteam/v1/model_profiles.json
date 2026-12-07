@@ -1,13 +1,14 @@
 {
   "schema_version": "1",
   "phase": "stage_1",
-  "active_route_models": ["gemini-neon"],
+  "active_route_models": ["gemini-neon", "gemini-hydrogen"],
+  "qa_route_models": ["gemini-hydrogen"],
   "models": [
     {
       "provider": "google_ai_pro",
       "client_app": "antigravity",
       "display_name": "Gemini 4 Neon",
-      "agentapi_model": "pro",
+      "agentapi_model": "gemini-4-neon-high",
       "model_id": "gemini-neon",
       "pool": "gemini",
       "role": "tech_lead",
@@ -25,19 +26,15 @@
       "provider": "google_ai_pro",
       "client_app": "antigravity",
       "display_name": "Gemini 4 Hydrogen",
-      "agentapi_model": "flash",
+      "agentapi_model": "gemini-4-hydrogen-medium",
       "model_id": "gemini-hydrogen",
       "pool": "gemini",
-      "role": "worker",
-      "status": "STANDBY_STAGE_1",
+      "role": "qa_reviewer",
+      "status": "ACTIVE",
       "default_effort": "medium",
       "supported_efforts": ["low", "medium", "high"],
-      "escalation": {
-        "on_consecutive_failures": 2,
-        "next_effort": "high",
-        "fallback_model_id": "gemini-neon"
-      },
-      "allowed_task_types": ["module_impl", "unit_test", "ui_incremental", "repo_scan"]
+      "escalation": null,
+      "allowed_task_types": ["qa_review", "regression_test", "unit_test", "repo_scan"]
     },
     {
       "provider": "google_ai_pro",

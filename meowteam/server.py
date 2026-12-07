@@ -118,6 +118,7 @@ def build_app(
     repo_paths=None,
     worktrees_root=None,
     evidence_root=None,
+    brain_dir=None,
 ):
     data_dir = data_dir.resolve()
 
@@ -135,11 +136,11 @@ def build_app(
             owns_v1_engine = False
             effective_v1_engine = v1_engine
             if effective_v1_engine is None and config.mode == "bridge" and not archive:
-                effective_v1_engine = V1ControlEngine(data_dir / "meowai_v1.sqlite3")
+                effective_v1_engine = V1ControlEngine(data_dir / "meowai_v1.sqlite3", agy_brain_dir=brain_dir)
                 owns_v1_engine = True
             app.state.v1_engine = effective_v1_engine
             app.state.neon_bridge = (
-                NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client)
+                NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client, brain_dir=brain_dir)
                 if effective_v1_engine is not None
                 else None
             )
