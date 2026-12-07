@@ -407,8 +407,12 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         task, att = self._create_open_attempt(dispatch_id="dsh-state-guard-01")
         wh_file = self.root / "wh-state-guard.trigger"
 
-        # 1. Missing attempt / wrong task_id / wrong dispatch_id -> rejected BEFORE BudgetGate.reserve (0 reservations!)
+        # 1. Empty, whitespace-only, missing attempt / wrong task_id / wrong dispatch_id -> rejected BEFORE BudgetGate.reserve (0 reservations!)
         for tid_arg, aid_arg, did_arg in (
+            (task["task_id"], "", "dsh-state-guard-01"),
+            (task["task_id"], "   ", "dsh-state-guard-01"),
+            ("", att["attempt_id"], att["dispatch_id"]),
+            (task["task_id"], att["attempt_id"], "  "),
             (task["task_id"], "att-missing-999", "dsh-state-guard-01"),
             ("wrong-task-id", att["attempt_id"], att["dispatch_id"]),
             (task["task_id"], att["attempt_id"], "wrong-dispatch-id"),
@@ -426,6 +430,24 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
             self.assertEqual(r["outcome"], "GATE_BLOCKED")
             self.assertEqual(r["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
             self.assertFalse(r["dispatched"])
+            r_wh_empty = adapter.trigger_attempt(
+                task_id=tid_arg,
+                attempt_id=aid_arg,
+                dispatch_id=did_arg,
+                prompt="should not reserve webhook",
+                workspace_path=str(self.root),
+                entrypoint="deepseek_harness_webhook",
+                model_id="deepseek-v4.1-flash-1017",
+                effort=None,
+                webhook_trigger_file=wh_file,
+            )
+            self.assertEqual(r_wh_empty["outcome"], "GATE_BLOCKED")
+            self.assertEqual(r_wh_empty["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+            self.assertFalse(r_wh_empty["dispatched"])
+
+        # Standalone read-only gate check without attempt_id still works for pool inspection
+        ro_gate = adapter.check_cash_pool_gate(task_id=task["task_id"], execution_id="ro-check-01")
+        self.assertTrue(ro_gate["allowed"])
 
         # 2. Wrong pool (gemini) -> rejected BEFORE BudgetGate.reserve
         with self.engine._tx() as conn:
