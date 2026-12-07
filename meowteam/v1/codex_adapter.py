@@ -32,6 +32,7 @@ from .engine import EngineError, V1ControlEngine
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_LAUNCHABLE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING")
 
 
 def _utc_now_iso() -> str:
@@ -384,6 +385,49 @@ class CodexCliAdapter:
             return True, "verified unconsumed attempt-scoped override"
         return False, f"audit override {ov_id} is not authorized for attempt {attempt_id} / dispatch {dispatch_id}"
 
+    def _validate_launchable_attempt(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Verify attempt exists in V1ControlEngine, matches (task_id, attempt_id, dispatch_id, work_codex), and is launchable."""
+        try:
+            att = self.engine.get_attempt(attempt_id)
+        except EngineError:
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt not found in V1 engine: {attempt_id}",
+            }
+        if str(att.get("task_id") or "") != task_id:
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt task_id mismatch: {att.get('task_id')} != {task_id}",
+            }
+        if str(att.get("dispatch_id") or "") != dispatch_id:
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt dispatch_id mismatch: {att.get('dispatch_id')} != {dispatch_id}",
+            }
+        if str(att.get("pool_id") or "") != "work_codex":
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt pool_id {att.get('pool_id')} != work_codex",
+            }
+        status = str(att.get("status") or "").upper()
+        if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt {attempt_id} is in non-launchable state {status}",
+            }
+        return att, None
+
     def check_quota_gate(
         self,
         *,
@@ -393,47 +437,28 @@ class CodexCliAdapter:
         allow_v1_override_id: str | None = None,
     ) -> dict[str, Any]:
         pool = self.engine.get_pool_state("work_codex")
+        att: dict[str, Any] | None = None
+        if attempt_id:
+            att, att_err = self._validate_launchable_attempt(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
+            if att_err is not None:
+                return {**att_err, "v1_pool": pool}
+
         eff = pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {"allowed": False, "code": f"QUOTA_{eff}", "reason": f"work_codex pool is {eff}", "v1_pool": pool}
-
-        att: dict[str, Any] | None = None
-        if attempt_id:
-            try:
-                att = self.engine.get_attempt(attempt_id)
-            except EngineError:
-                att = None
 
         if eff == "UNKNOWN":
             if att is None:
                 return {
                     "allowed": False,
-                    "code": "OVERRIDE_INVALID",
-                    "reason": "cannot verify override without a valid V1 attempt record",
+                    "code": "ATTEMPT_NOT_LAUNCHABLE",
+                    "reason": "cannot verify override without a valid launchable V1 attempt record",
                     "v1_pool": pool,
                 }
-            if task_id and str(att.get("task_id") or "") != task_id:
-                return {
-                    "allowed": False,
-                    "code": "OVERRIDE_INVALID",
-                    "reason": "attempt task_id mismatch during override verification",
-                    "v1_pool": pool,
-                }
-            if dispatch_id and str(att.get("dispatch_id") or "") != dispatch_id:
-                return {
-                    "allowed": False,
-                    "code": "OVERRIDE_INVALID",
-                    "reason": "attempt dispatch_id mismatch during override verification",
-                    "v1_pool": pool,
-                }
-            if str(att.get("pool_id") or "") != "work_codex":
-                return {
-                    "allowed": False,
-                    "code": "OVERRIDE_INVALID",
-                    "reason": f"attempt pool_id {att.get('pool_id')} is not work_codex",
-                    "v1_pool": pool,
-                }
-
             eff_ov_id = (allow_v1_override_id or att.get("override_id") or "").strip()
             if not eff_ov_id:
                 code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"

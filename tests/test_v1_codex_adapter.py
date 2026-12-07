@@ -336,15 +336,86 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(ov_after["consumed_at"], ov_before["consumed_at"])
         self.assertEqual(ov_after["consumed_attempt_id"], att_a2["attempt_id"])
 
-        # Replaying that engine-consumed override on a different attempt is rejected
+        # Replaying that engine-consumed override on a different launchable attempt is rejected
+        self.engine.fail_attempt(attempt_id=att_a2["attempt_id"], dispatch_id=att_a2["dispatch_id"], reason="free slot", source="fixture")
+        task_c, att_c = self._create_codex_attempt(dispatch_id="codex-ov-replay-03")
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE attempts SET task_id=? WHERE attempt_id=?", (task_a["task_id"], att_c["attempt_id"]))
         replay_gate = adapter.check_quota_gate(
             task_id=task_a["task_id"],
-            attempt_id=att_a["attempt_id"],
-            dispatch_id=att_a["dispatch_id"],
+            attempt_id=att_c["attempt_id"],
+            dispatch_id=att_c["dispatch_id"],
             allow_v1_override_id=ov_engine_consumed["override_id"],
         )
         self.assertFalse(replay_gate["allowed"])
         self.assertEqual(replay_gate["code"], "OVERRIDE_INVALID")
+
+    def test_green_quota_rejects_invalid_and_non_launchable_attempts_without_spawning(self) -> None:
+        self._enable_codex_pool_in_fixture()
+        called = []
+        adapter = CodexCliAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            codex_exe=Path(r"C:\Bundled\codex.exe"),
+            sessions_dir=self.sessions_dir,
+            runner=lambda *a, **kw: called.append(a),
+        )
+        task, att = self._create_codex_attempt(dispatch_id="codex-state-guard-01")
+
+        # 1. Nonexistent attempt / wrong task_id / wrong dispatch_id under AVAILABLE green quota
+        for tid_arg, aid_arg, did_arg in (
+            (task["task_id"], "att-does-not-exist", "codex-state-guard-01"),
+            ("wrong-task-id", att["attempt_id"], att["dispatch_id"]),
+            (task["task_id"], att["attempt_id"], "wrong-dispatch-id"),
+        ):
+            r = adapter.trigger_attempt(
+                task_id=tid_arg,
+                attempt_id=aid_arg,
+                dispatch_id=did_arg,
+                prompt="should not launch",
+                entrypoint="codex_cli_exec",
+                model_id="gpt-6.2-sol",
+                effort="medium",
+            )
+            self.assertEqual(r["outcome"], "GATE_BLOCKED")
+            self.assertEqual(r["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+            self.assertFalse(r["dispatched"])
+
+        # 2. Wrong pool (gemini) rejected under green quota
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE attempts SET pool_id='gemini' WHERE attempt_id=?", (att["attempt_id"],))
+        r_pool = adapter.trigger_attempt(
+            task_id=task["task_id"],
+            attempt_id=att["attempt_id"],
+            dispatch_id=att["dispatch_id"],
+            prompt="wrong pool",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="medium",
+        )
+        self.assertEqual(r_pool["outcome"], "GATE_BLOCKED")
+        self.assertEqual(r_pool["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE attempts SET pool_id='work_codex' WHERE attempt_id=?", (att["attempt_id"],))
+
+        # 3. Non-launchable states (RECONCILING, SUBMITTED, FAILED, CANCELLED, VERIFIED) rejected under green quota
+        for bad_status in ("RECONCILING", "SUBMITTED", "FAILED", "CANCELLED", "VERIFIED"):
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET status=? WHERE attempt_id=?", (bad_status, att["attempt_id"]))
+            r_st = adapter.trigger_attempt(
+                task_id=task["task_id"],
+                attempt_id=att["attempt_id"],
+                dispatch_id=att["dispatch_id"],
+                prompt=f"status {bad_status}",
+                entrypoint="codex_cli_exec",
+                model_id="gpt-6.2-sol",
+                effort="medium",
+            )
+            self.assertEqual(r_st["outcome"], "GATE_BLOCKED")
+            self.assertEqual(r_st["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+            self.assertFalse(r_st["dispatched"])
+
+        self.assertEqual(len(called), 0)
 
     def test_codex_cli_trigger_param_audit_dedup_and_handoff_effort_switch(self) -> None:
         self._enable_codex_pool_in_fixture()
