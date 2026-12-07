@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -223,10 +223,28 @@ ALTER TABLE cockpit_messages
     ADD COLUMN progress_summary TEXT NOT NULL DEFAULT '';
 """
 
+_MIGRATION_V4_SQL = """
+CREATE TABLE IF NOT EXISTS cockpit_reader_cursors (
+    session_key TEXT PRIMARY KEY,
+    client_app TEXT NOT NULL,
+    session_ref TEXT NOT NULL,
+    file_path TEXT NOT NULL DEFAULT '',
+    file_ino TEXT NOT NULL DEFAULT '',
+    prefix_len INTEGER NOT NULL DEFAULT 0,
+    prefix_sha256 TEXT NOT NULL DEFAULT '',
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cockpit_reader_cursors_app
+    ON cockpit_reader_cursors(client_app, session_ref);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
     (3, "p2_progress_summary_columns", _MIGRATION_V3_SQL),
+    (4, "p2_reader_cursors_table", _MIGRATION_V4_SQL),
 )
 
 

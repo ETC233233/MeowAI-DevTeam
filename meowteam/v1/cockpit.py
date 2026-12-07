@@ -75,6 +75,763 @@ def default_codex_sessions_dir() -> Path:
     return Path.home() / ".codex" / "sessions"
 
 
+def default_deepseek_sessions_dir() -> Path:
+    env = os.environ.get("MEOW_DEEPSEEK_SESSIONS_DIR", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".dsh" / "sessions"
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _ms_to_iso(ms: Any) -> str:
+    try:
+        val = float(ms)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    # Heuristic: DeepSeek emits epoch milliseconds (~1.7e12); tolerate seconds too
+    sec = val / 1000.0 if val > 1e11 else val
+    return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat(timespec="milliseconds")
+
+
+_MISSING_ZSTD_NOTICE = "缺少解压支持：当前 Python 环境缺少 zstd 解压器（需要 Python 3.14+ 内置 compression.zstd 或安装可选依赖 zstandard）。"
+
+
+def zstd_decompression_available() -> bool:
+    """Return True if either Python 3.14+ `compression.zstd` or optional `zstandard` is importable."""
+    try:
+        import compression.zstd  # noqa: F401
+
+        return True
+    except ImportError:
+        try:
+            import zstandard  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
+
+
+def _decompress_complete_zstd_frames(buf: bytes) -> tuple[list[tuple[bytes, int]], int]:
+    """Incrementally decompress ONLY complete zstd frames from `buf`.
+
+    - Stops cleanly before any trailing partial/truncated frame without raising or corrupting output.
+    - Uses a bounded sliding slice window per frame to stay O(N) on multi-megabyte multi-frame logs.
+    Returns `(list_of_(decompressed_bytes, end_offset_in_buf), total_bytes_consumed)`.
+    """
+    if not buf:
+        return [], 0
+    zstd_mod = None
+    zstd_err: tuple[type[BaseException], ...] = ()
+    try:
+        import compression.zstd as _czstd  # Python 3.14+ stdlib
+
+        zstd_mod = _czstd
+        zstd_err = (_czstd.ZstdError,)
+    except ImportError:
+        try:
+            import zstandard as _zstandard  # Optional fallback on Python <= 3.13
+
+            zstd_mod = _zstandard
+            zstd_err = (_zstandard.ZstdError,)
+        except ImportError:
+            return [], 0
+
+    mv = memoryview(buf)
+    pos = 0
+    n = len(mv)
+    frames: list[tuple[bytes, int]] = []
+
+    while pos < n:
+        if hasattr(zstd_mod, "ZstdDecompressor"):
+            decomp = zstd_mod.ZstdDecompressor()
+            # Python stdlib compression.zstd exposes `.decompress()` + `.eof` + `.unused_data`
+            if hasattr(decomp, "eof"):
+                win = 32768
+                cur = pos
+                parts: list[bytes] = []
+                eof = False
+                consumed = 0
+                try:
+                    while cur < n:
+                        end = min(n, cur + win)
+                        out = decomp.decompress(mv[cur:end])
+                        if out:
+                            parts.append(out)
+                        if decomp.eof:
+                            consumed = (end - pos) - len(decomp.unused_data)
+                            eof = True
+                            break
+                        cur = end
+                        win = min(win * 2, 1024 * 1024)
+                except zstd_err:
+                    break
+                if not eof or consumed <= 0:
+                    break
+                pos += consumed
+                frames.append((b"".join(parts), pos))
+                continue
+            # Fallback for `zstandard` third-party library on Python 3.11-3.13
+            if hasattr(decomp, "decompressobj"):
+                obj = decomp.decompressobj()
+                win = 32768
+                cur = pos
+                parts = []
+                eof = False
+                consumed = 0
+                try:
+                    while cur < n:
+                        end = min(n, cur + win)
+                        out = obj.decompress(bytes(mv[cur:end]))
+                        if out:
+                            parts.append(out)
+                        if getattr(obj, "eof", False):
+                            unused = getattr(obj, "unused_data", b"")
+                            consumed = (end - pos) - len(unused)
+                            eof = True
+                            break
+                        cur = end
+                        win = min(win * 2, 1024 * 1024)
+                except zstd_err:
+                    break
+                if not eof or consumed <= 0:
+                    break
+                pos += consumed
+                frames.append((b"".join(parts), pos))
+                continue
+        break
+    return frames, pos
+
+
+class CursorStoreProtocol(Protocol):
+    def load(self, session_key: str) -> dict[str, Any] | None: ...
+    def save(self, session_key: str, data: dict[str, Any]) -> None: ...
+
+
+class _SQLiteReaderCursorStore:
+    """Persists confirmed reader offsets & filtered visible cache in `cockpit_reader_cursors`."""
+
+    def __init__(self, engine: V1ControlEngine) -> None:
+        self.engine = engine
+
+    def load(self, session_key: str) -> dict[str, Any] | None:
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "SELECT * FROM cockpit_reader_cursors WHERE session_key=?",
+                (session_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            state = json.loads(row["state_json"] or "{}")
+        except json.JSONDecodeError:
+            state = {}
+        if not isinstance(state, dict):
+            state = {}
+        state.update(
+            {
+                "file_path": str(row["file_path"] or ""),
+                "file_ino": str(row["file_ino"] or ""),
+                "prefix_len": int(row["prefix_len"] or 0),
+                "prefix_sha256": str(row["prefix_sha256"] or ""),
+                "byte_offset": int(row["byte_offset"] or 0),
+            }
+        )
+        return state
+
+    def save(self, session_key: str, data: dict[str, Any]) -> None:
+        client_app = str(data.get("client_app") or "deepseek_harness")
+        session_ref = str(data.get("session_ref") or session_key)
+        file_path = str(data.get("file_path") or "")
+        file_ino = str(data.get("file_ino") or "")
+        prefix_len = int(data.get("prefix_len") or 0)
+        prefix_sha256 = str(data.get("prefix_sha256") or "")
+        byte_offset = int(data.get("safe_byte_offset", data.get("byte_offset") or 0))
+        # STRICT SECURITY BOUNDARY: NEVER persist unparsed cross-frame fragments (`pending_line`/`pending_bytes`)!
+        persisted_state = {
+            "seen_keys": list(data.get("seen_keys") or [])[-4000:],
+            "seen_tool_calls": dict(data.get("seen_tool_calls") or {}),
+            "messages": list(data.get("messages") or [])[-160:],
+            "meta": dict(data.get("meta") or {}),
+        }
+        now_iso = _utc_now_iso()
+        with self.engine._lock:
+            self.engine._conn.execute(
+                """
+                INSERT INTO cockpit_reader_cursors(
+                    session_key, client_app, session_ref, file_path, file_ino,
+                    prefix_len, prefix_sha256, byte_offset, state_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    file_path=excluded.file_path,
+                    file_ino=excluded.file_ino,
+                    prefix_len=excluded.prefix_len,
+                    prefix_sha256=excluded.prefix_sha256,
+                    byte_offset=excluded.byte_offset,
+                    state_json=excluded.state_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    session_key,
+                    client_app,
+                    session_ref,
+                    file_path,
+                    file_ino,
+                    prefix_len,
+                    prefix_sha256,
+                    byte_offset,
+                    json.dumps(persisted_state, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            self.engine._conn.commit()
+
+
+class DeepSeekZstdTranscriptReader:
+    """Strictly read-only incremental multi-frame zstd reader for ONE Owner-selected DeepSeek Harness session.
+
+    Guarantees:
+    1. Partial-frame append: consumes ONLY complete zstd frames; trailing incomplete bytes remain pending
+       until the rest of the frame arrives.
+    2. Reconnect resume & truncation/rotation detection: tracks confirmed `(byte_offset, prefix_sha256, file_ino)`
+       and persists via optional `cursor_store`; detects truncated or rotated/replaced logs and resets cleanly.
+    3. Deterministic event deduplication: repeated refreshes, reconnects, re-read frames, or overlapping
+       `assistant/message` `tool-call` + standalone `tool/call` events emit each visible event exactly once.
+    4. Strict zero-raw-reasoning boundary: NEVER reads, stores, or exposes `reasoning`/`thinking`/`thought`
+       blocks or raw `data.stream` deltas.
+    """
+
+    source_label = "DeepSeek 本地会话日志（只读）"
+    missing_zstd_source_label = "DeepSeek 本地会话日志（缺少解压支持）"
+    _PREFIX_MAX = 256
+    _MAX_SEEN_KEYS = 4000
+    _MAX_MESSAGES = 160
+
+    def __init__(
+        self,
+        sessions_dir: Path | str | None = None,
+        *,
+        active_window_seconds: float = 45.0,
+        cursor_store: CursorStoreProtocol | None = None,
+        zstd_available: bool | None = None,
+    ) -> None:
+        self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
+        self.active_window_seconds = float(active_window_seconds)
+        self.cursor_store: CursorStoreProtocol | None = cursor_store
+        self._zstd_available_override = zstd_available
+        self._cursors: dict[str, dict[str, Any]] = {}
+        # Cross-frame raw byte fragments stay strictly in RAM (NEVER persisted to SQLite!)
+        self._pending_bytes: dict[str, bytes] = {}
+
+    def is_decompression_available(self) -> bool:
+        if self._zstd_available_override is not None:
+            return bool(self._zstd_available_override)
+        return zstd_decompression_available()
+
+    def attach_cursor_store(self, store: CursorStoreProtocol) -> None:
+        if self.cursor_store is None:
+            self.cursor_store = store
+
+    def _safe_session_path(self, session_ref: str) -> Path | None:
+        ref = (session_ref or "").strip()
+        if not _SAFE_ID.fullmatch(ref) or ref in (".", ".."):
+            return None
+        if not self.sessions_dir.is_dir():
+            return None
+        root = self.sessions_dir.resolve()
+        cands = {ref} if ref.startswith("session-") else {ref, f"session-{ref}"}
+        matches: list[Path] = []
+        try:
+            # Direct child: <root>/<cand>/session.v4.jsonl.zstd
+            for cname in cands:
+                p = (root / cname / "session.v4.jsonl.zstd").resolve()
+                if root in p.parents and p.is_file():
+                    matches.append(p)
+            # Workspace-scoped child: <root>/<workspace-slug>/<cand>/session.v4.jsonl.zstd
+            for ws_dir in root.iterdir():
+                if not ws_dir.is_dir():
+                    continue
+                for cname in cands:
+                    p = (ws_dir / cname / "session.v4.jsonl.zstd").resolve()
+                    if root in p.parents and p.is_file():
+                        matches.append(p)
+        except OSError:
+            return None
+        if not matches:
+            return None
+        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return matches[0]
+
+    def exists(self, session_ref: str) -> bool:
+        return self._safe_session_path(session_ref) is not None
+
+    @staticmethod
+    def _fresh_cursor(session_ref: str, *, resets_count: int = 0, last_reset_reason: str = "") -> dict[str, Any]:
+        return {
+            "client_app": "deepseek_harness",
+            "session_ref": session_ref,
+            "file_path": "",
+            "file_ino": "",
+            "prefix_len": 0,
+            "prefix_sha256": "",
+            "byte_offset": 0,
+            "safe_byte_offset": 0,
+            "seen_keys": [],
+            "seen_tool_calls": {},
+            "messages": [],
+            "meta": {
+                "title": "",
+                "observed_model": None,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "turn_count": 0,
+                "open_turn": False,
+                "last_event_ts": "",
+                "last_preview": "",
+                "frames_read": 0,
+                "duplicates_skipped": 0,
+                "resets_count": resets_count,
+                "last_reset_reason": last_reset_reason,
+                "partial_tail_bytes": 0,
+            },
+        }
+
+    def _load_cursor(self, session_ref: str) -> dict[str, Any]:
+        if session_ref in self._cursors:
+            return self._cursors[session_ref]
+        key = f"deepseek_harness:{session_ref}"
+        loaded = self.cursor_store.load(key) if self.cursor_store is not None else None
+        if isinstance(loaded, dict):
+            cur = self._fresh_cursor(session_ref)
+            for k in ("file_path", "file_ino", "prefix_len", "prefix_sha256", "byte_offset"):
+                if k in loaded:
+                    cur[k] = loaded[k]
+            # Persisted byte_offset is always a safe complete-line checkpoint (no raw cross-frame fragment)
+            cur["safe_byte_offset"] = int(cur["byte_offset"])
+            if isinstance(loaded.get("seen_keys"), list):
+                cur["seen_keys"] = [str(x) for x in loaded["seen_keys"][-self._MAX_SEEN_KEYS :]]
+            if isinstance(loaded.get("seen_tool_calls"), dict):
+                cur["seen_tool_calls"] = dict(loaded["seen_tool_calls"])
+            if isinstance(loaded.get("messages"), list):
+                cur["messages"] = list(loaded["messages"][-self._MAX_MESSAGES :])
+            if isinstance(loaded.get("meta"), dict):
+                cur["meta"].update(loaded["meta"])
+            self._cursors[session_ref] = cur
+            self._pending_bytes.setdefault(session_ref, b"")
+            return cur
+        cur = self._fresh_cursor(session_ref)
+        self._cursors[session_ref] = cur
+        self._pending_bytes[session_ref] = b""
+        return cur
+
+    def _save_cursor(self, session_ref: str, cur: dict[str, Any]) -> None:
+        self._cursors[session_ref] = cur
+        if self.cursor_store is not None:
+            self.cursor_store.save(f"deepseek_harness:{session_ref}", cur)
+
+    @staticmethod
+    def _event_dedup_key(rec: dict[str, Any]) -> str:
+        rtype = str(rec.get("type") or "")
+        seq = rec.get("seq")
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+        if rtype == "user/message":
+            uid = str(data.get("id") or "").strip()
+            if uid:
+                return f"user:{uid}"
+        elif rtype == "assistant/message":
+            msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+            mid = str(msg.get("id") or "").strip()
+            if mid:
+                return f"assistant:{mid}"
+        elif rtype == "tool/call":
+            cid = str(data.get("callId") or "").strip()
+            if cid:
+                return f"tool_call:{cid}"
+        elif rtype == "tool/result":
+            msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+            cid = str(msg.get("toolCallId") or "").strip()
+            if cid:
+                return f"tool_result:{cid}"
+        if seq is not None:
+            return f"{rtype}:seq:{seq}"
+        canonical = json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return f"{rtype}:sha:{_sha256_hex(canonical)[:24]}"
+
+    @staticmethod
+    def _extract_visible_text_blocks(content: Any) -> str:
+        """Extract ONLY visible `text` blocks; strictly ignore `reasoning`/`thinking`/`thought`."""
+        if isinstance(content, str):
+            return _redact(content.strip(), 8000)
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            btype = str(item.get("type") or "").lower()
+            # STRICT BOUNDARY: ONLY allow visible text blocks; NEVER reasoning/thinking/thought
+            if btype in ("text", "input_text", "output_text"):
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    parts.append(txt)
+        return _redact("\n".join(parts), 8000)
+
+    def _apply_record(
+        self,
+        session_ref: str,
+        cur: dict[str, Any],
+        seen_set: set[str],
+        rec: dict[str, Any],
+    ) -> bool:
+        """Apply one parsed JSONL event into `cur` with deterministic deduplication. Returns True if new."""
+        dkey = self._event_dedup_key(rec)
+        meta = cur["meta"]
+        if dkey in seen_set:
+            meta["duplicates_skipped"] = int(meta.get("duplicates_skipped") or 0) + 1
+            return False
+        seen_set.add(dkey)
+        cur["seen_keys"].append(dkey)
+        if len(cur["seen_keys"]) > self._MAX_SEEN_KEYS:
+            evicted = cur["seen_keys"].pop(0)
+            seen_set.discard(evicted)
+
+        rtype = str(rec.get("type") or "")
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+        ts_iso = _ms_to_iso(rec.get("time")) or str(rec.get("timestamp") or "")
+        if ts_iso:
+            meta["last_event_ts"] = ts_iso
+
+        if rtype in ("model/selection", "request/context"):
+            if data.get("model"):
+                meta["observed_model"] = str(data["model"])
+        elif rtype == "session/title":
+            if data.get("title"):
+                meta["title"] = _redact(str(data["title"]).strip(), 120)
+        elif rtype == "turn/start":
+            meta["open_turn"] = True
+        elif rtype == "turn/end":
+            meta["open_turn"] = False
+        elif rtype == "user/message":
+            txt = self._extract_visible_text_blocks(data.get("content"))
+            if txt:
+                meta["turn_count"] = int(meta.get("turn_count") or 0) + 1
+                if not meta.get("title"):
+                    meta["title"] = txt.splitlines()[0][:56]
+                meta["last_preview"] = txt.splitlines()[0][:80]
+                cur["messages"].append(
+                    {
+                        "message_id": f"dsh-{session_ref[:8]}-{_sha256_hex(dkey)[:12]}",
+                        "conversation_id": session_ref,
+                        "role": "user",
+                        "sender": "你",
+                        "content": txt,
+                        "progress_summary": "",
+                        "summary_source": "",
+                        "tool_calls": [],
+                        "model": None,
+                        "source_label": self.source_label,
+                        "delivery_status": "MIRRORED",
+                        "created_at": ts_iso,
+                    }
+                )
+        elif rtype == "assistant/message":
+            msg_obj = data.get("message") if isinstance(data.get("message"), dict) else {}
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            if usage:
+                meta["input_tokens"] = max(
+                    int(meta.get("input_tokens") or 0),
+                    int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
+                )
+                meta["output_tokens"] = max(
+                    int(meta.get("output_tokens") or 0),
+                    int(usage.get("outputTokens") or usage.get("output_tokens") or 0),
+                )
+            content_blocks = msg_obj.get("content")
+            txt = self._extract_visible_text_blocks(content_blocks)
+            tools: list[dict[str, Any]] = []
+            seen_tc: dict[str, dict[str, Any]] = cur["seen_tool_calls"]
+            if isinstance(content_blocks, list):
+                for blk in content_blocks:
+                    if isinstance(blk, dict) and str(blk.get("type") or "") == "tool-call":
+                        cid = str(blk.get("id") or "").strip()
+                        tname = str(blk.get("name") or "tool")
+                        if cid and cid in seen_tc:
+                            continue
+                        entry = {"call_id": cid, "name": tname, "summary": ""}
+                        tools.append({"name": tname, "summary": "", "call_id": cid})
+                        if cid:
+                            seen_tc[cid] = {"name": tname, "summary": "", "msg_id": ""}
+            if txt or tools:
+                if txt:
+                    meta["last_preview"] = txt.splitlines()[0][:80]
+                model_name = str(meta.get("observed_model") or "DeepSeek")
+                mid = f"dsh-{session_ref[:8]}-{_sha256_hex(dkey)[:12]}"
+                for tc in tools:
+                    cid = tc.get("call_id") or ""
+                    if cid and cid in seen_tc:
+                        seen_tc[cid]["msg_id"] = mid
+                cur["messages"].append(
+                    {
+                        "message_id": mid,
+                        "conversation_id": session_ref,
+                        "role": "assistant",
+                        "sender": model_name,
+                        "content": txt,
+                        "progress_summary": "",
+                        "summary_source": "",
+                        "tool_calls": [{"name": t["name"], "summary": t["summary"]} for t in tools],
+                        "model": model_name,
+                        "source_label": self.source_label,
+                        "delivery_status": "MIRRORED",
+                        "created_at": ts_iso,
+                    }
+                )
+        elif rtype == "tool/call":
+            cid = str(data.get("callId") or "").strip()
+            tname = str(data.get("name") or "tool")
+            seen_tc = cur["seen_tool_calls"]
+            if cid and cid in seen_tc:
+                # Already recorded via assistant/message `tool-call` block -> deduplicate!
+                meta["duplicates_skipped"] = int(meta.get("duplicates_skipped") or 0) + 1
+                return False
+            model_name = str(meta.get("observed_model") or "DeepSeek")
+            mid = f"dsh-{session_ref[:8]}-{_sha256_hex(dkey)[:12]}"
+            if cid:
+                seen_tc[cid] = {"name": tname, "summary": "", "msg_id": mid}
+            cur["messages"].append(
+                {
+                    "message_id": mid,
+                    "conversation_id": session_ref,
+                    "role": "tool",
+                    "sender": model_name,
+                    "content": "",
+                    "progress_summary": "",
+                    "summary_source": "",
+                    "tool_calls": [{"name": tname, "summary": ""}],
+                    "model": model_name,
+                    "source_label": self.source_label,
+                    "delivery_status": "MIRRORED",
+                    "created_at": ts_iso,
+                }
+            )
+        elif rtype == "tool/result":
+            msg_obj = data.get("message") if isinstance(data.get("message"), dict) else {}
+            cid = str(msg_obj.get("toolCallId") or "").strip()
+            status_txt = "error" if msg_obj.get("isError") else "ok"
+            seen_tc = cur["seen_tool_calls"]
+            if cid and cid in seen_tc:
+                seen_tc[cid]["summary"] = status_txt
+                target_mid = seen_tc[cid].get("msg_id")
+                target_name = seen_tc[cid].get("name")
+                for m in reversed(cur["messages"]):
+                    if m.get("message_id") == target_mid:
+                        for tc in m.get("tool_calls") or []:
+                            if tc.get("name") == target_name and not tc.get("summary"):
+                                tc["summary"] = status_txt
+                                break
+                        break
+
+        if len(cur["messages"]) > self._MAX_MESSAGES:
+            cur["messages"] = cur["messages"][-self._MAX_MESSAGES :]
+        if len(cur["seen_tool_calls"]) > 2000:
+            # Keep most recent 1500 entries
+            for old_k in list(cur["seen_tool_calls"].keys())[:-1500]:
+                cur["seen_tool_calls"].pop(old_k, None)
+        return True
+
+    def sync_session(self, session_ref: str) -> dict[str, Any] | None:
+        """Incrementally sync new complete zstd frames for ONE Owner-selected session."""
+        path = self._safe_session_path(session_ref)
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+            with path.open("rb") as fh:
+                head_buf = fh.read(self._PREFIX_MAX)
+        except OSError:
+            return None
+
+        cur = self._load_cursor(session_ref)
+        if not self.is_decompression_available():
+            return {
+                "cursor": cur,
+                "mtime": st.st_mtime,
+                "file_size": st.st_size,
+                "byte_offset": int(cur["byte_offset"]),
+                "safe_byte_offset": int(cur.get("safe_byte_offset", cur["byte_offset"])),
+                "partial_tail_bytes": st.st_size,
+                "new_frames": 0,
+                "new_events": 0,
+                "reset_reason": "",
+                "resets_count": int(cur["meta"].get("resets_count") or 0),
+                "duplicates_skipped": int(cur["meta"].get("duplicates_skipped") or 0),
+                "decompression_available": False,
+                "decompression_error": _MISSING_ZSTD_NOTICE,
+            }
+
+        cur_ino = f"{st.st_dev}:{st.st_ino}" if getattr(st, "st_ino", 0) else ""
+        path_str = str(path)
+        reset_reason = ""
+
+        if cur["file_path"]:
+            if cur["file_path"] != path_str:
+                reset_reason = "rotated"
+            elif st.st_size < max(int(cur["byte_offset"]), int(cur.get("safe_byte_offset") or 0)):
+                reset_reason = "truncated"
+            elif cur["file_ino"] and cur_ino and cur["file_ino"] != cur_ino:
+                reset_reason = "rotated"
+            elif int(cur["prefix_len"]) > 0:
+                plen = int(cur["prefix_len"])
+                if len(head_buf) < plen or _sha256_bytes(head_buf[:plen]) != cur["prefix_sha256"]:
+                    reset_reason = "rotated"
+                elif len(head_buf) > plen:
+                    cur["prefix_len"] = len(head_buf)
+                    cur["prefix_sha256"] = _sha256_bytes(head_buf)
+
+        if reset_reason:
+            resets = int(cur["meta"].get("resets_count") or 0) + 1
+            cur = self._fresh_cursor(session_ref, resets_count=resets, last_reset_reason=reset_reason)
+            self._pending_bytes[session_ref] = b""
+
+        if not cur["file_path"]:
+            cur["file_path"] = path_str
+            cur["file_ino"] = cur_ino
+            cur["prefix_len"] = len(head_buf)
+            cur["prefix_sha256"] = _sha256_bytes(head_buf) if head_buf else ""
+
+        offset = int(cur["byte_offset"])
+        delta = b""
+        if st.st_size > offset:
+            try:
+                with path.open("rb") as fh:
+                    fh.seek(offset)
+                    delta = fh.read()
+            except OSError:
+                return None
+
+        new_events = 0
+        new_frames = 0
+        consumed = 0
+        partial_tail_bytes = 0
+        if delta:
+            frames, consumed = _decompress_complete_zstd_frames(delta)
+            partial_tail_bytes = len(delta) - consumed
+            new_frames = len(frames)
+            if consumed > 0:
+                cur["meta"]["frames_read"] = int(cur["meta"].get("frames_read") or 0) + new_frames
+                seen_set = set(cur["seen_keys"])
+                # Concatenate raw bytes across frame boundaries BEFORE UTF-8 decoding so split
+                # multi-byte UTF-8 characters (e.g. Chinese) never garble; keep leftover ONLY in RAM.
+                pending = bytearray(self._pending_bytes.get(session_ref, b""))
+                for chunk_bytes, rel_end in frames:
+                    pending.extend(chunk_bytes)
+                    last_nl = pending.rfind(b"\n")
+                    if last_nl != -1:
+                        complete_block = bytes(pending[:last_nl])
+                        del pending[: last_nl + 1]
+                        for raw_line_bytes in complete_block.split(b"\n"):
+                            if not raw_line_bytes.strip():
+                                continue
+                            raw_line = raw_line_bytes.decode("utf-8", errors="replace").strip()
+                            if not raw_line:
+                                continue
+                            try:
+                                rec = json.loads(raw_line)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(rec, dict):
+                                if self._apply_record(session_ref, cur, seen_set, rec):
+                                    new_events += 1
+                    frame_end_abs = offset + rel_end
+                    cur["byte_offset"] = frame_end_abs
+                    # Advance persisted safe checkpoint ONLY when zero unparsed fragment remains
+                    if not pending:
+                        cur["safe_byte_offset"] = frame_end_abs
+                self._pending_bytes[session_ref] = bytes(pending)
+
+        cur["meta"]["partial_tail_bytes"] = partial_tail_bytes
+        if reset_reason or consumed > 0 or (offset == 0 and st.st_size == 0):
+            self._save_cursor(session_ref, cur)
+        else:
+            self._cursors[session_ref] = cur
+
+        return {
+            "cursor": cur,
+            "mtime": st.st_mtime,
+            "file_size": st.st_size,
+            "byte_offset": int(cur["byte_offset"]),
+            "safe_byte_offset": int(cur.get("safe_byte_offset", cur["byte_offset"])),
+            "partial_tail_bytes": partial_tail_bytes,
+            "new_frames": new_frames,
+            "new_events": new_events,
+            "reset_reason": reset_reason,
+            "resets_count": int(cur["meta"].get("resets_count") or 0),
+            "duplicates_skipped": int(cur["meta"].get("duplicates_skipped") or 0),
+            "decompression_available": True,
+            "decompression_error": "",
+        }
+
+    def summarize_conversation(self, session_ref: str, *, now: float | None = None) -> dict[str, Any] | None:
+        synced = self.sync_session(session_ref)
+        if synced is None:
+            return None
+        cur = synced["cursor"]
+        meta = cur["meta"]
+        cur_now = float(now if now is not None else time.time())
+        mtime = float(synced["mtime"])
+        decomp_ok = bool(synced.get("decompression_available", True))
+        decomp_err = str(synced.get("decompression_error") or "")
+        live_status = (
+            "OFFLINE"
+            if not decomp_ok
+            else "ACTIVE"
+            if (meta.get("open_turn") or (cur_now - mtime) <= self.active_window_seconds)
+            else "IDLE"
+        )
+        mtime_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        updated_at = str(meta.get("last_event_ts") or mtime_iso)
+        return {
+            "conversation_id": session_ref,
+            "title": str(meta.get("title") or f"DeepSeek 会话 {session_ref[:8]}"),
+            "observed_model": meta.get("observed_model"),
+            "live_status": live_status,
+            "last_preview": decomp_err if not decomp_ok else str(meta.get("last_preview") or ""),
+            "input_tokens": int(meta.get("input_tokens") or 0),
+            "output_tokens": int(meta.get("output_tokens") or 0),
+            "turn_count": int(meta.get("turn_count") or 0),
+            "message_count": len(cur.get("messages") or []),
+            "byte_offset": int(synced["byte_offset"]),
+            "safe_byte_offset": int(synced["safe_byte_offset"]),
+            "partial_tail_bytes": int(synced["partial_tail_bytes"]),
+            "resets_count": int(synced["resets_count"]),
+            "duplicates_skipped": int(synced["duplicates_skipped"]),
+            "decompression_available": decomp_ok,
+            "decompression_error": decomp_err,
+            "source_label": self.source_label if decomp_ok else self.missing_zstd_source_label,
+            "updated_at": updated_at,
+            "mtime": mtime,
+        }
+
+    def read_visible_messages(
+        self,
+        session_ref: str,
+        *,
+        limit: int = 60,
+        include_progress_summary: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read ONLY visible deduplicated messages & tool calls (ZERO raw internal reasoning)."""
+        _ = include_progress_summary  # DeepSeek exposes no verified public summary separate from raw reasoning
+        synced = self.sync_session(session_ref)
+        if synced is None:
+            return []
+        msgs = list(synced["cursor"].get("messages") or [])
+        return msgs[-max(1, min(limit, 120)) :]
+
+
 class CodexTranscriptReader:
     """Strictly read-only reader for ONE Owner-selected Codex `rollout-*.jsonl` session file.
 
@@ -561,12 +1318,16 @@ class CockpitService:
         *,
         transcript_reader: AntigravityTranscriptReader | None = None,
         codex_reader: CodexTranscriptReader | None = None,
+        deepseek_reader: DeepSeekZstdTranscriptReader | None = None,
         agy_driver: CockpitAgentApiProtocol | None = None,
         clock=None,
     ) -> None:
         self.engine = engine
         self.reader = transcript_reader or AntigravityTranscriptReader()
         self.codex_reader = codex_reader or CodexTranscriptReader()
+        cursor_store = _SQLiteReaderCursorStore(engine)
+        self.deepseek_reader = deepseek_reader or DeepSeekZstdTranscriptReader(cursor_store=cursor_store)
+        self.deepseek_reader.attach_cursor_store(cursor_store)
         self.agy: CockpitAgentApiProtocol = agy_driver or LiveAntigravityDriver()
         self._clock = clock or time.time
 
@@ -628,6 +1389,10 @@ class CockpitService:
             if not self.codex_reader.exists(cid):
                 raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 Codex 会话日志：{cid}")
             summary = self.codex_reader.summarize_conversation(cid, now=self._clock())
+        elif client_app == "deepseek_harness":
+            if not self.deepseek_reader.exists(cid):
+                raise EngineError(404, "CONVERSATION_NOT_FOUND", f"本机未找到选定 DeepSeek 会话日志：{cid}")
+            summary = self.deepseek_reader.summarize_conversation(cid, now=self._clock())
         resolved_title = title.strip() or (summary["title"] if summary else f"选定会话 {cid[:8]}")
         now_iso = _utc_now_iso()
         flag = 1 if show_progress_summary else 0
@@ -824,6 +1589,7 @@ class CockpitService:
                 "SELECT conversation_id, client_app FROM cockpit_selected_sessions ORDER BY created_at DESC LIMIT 8"
             ).fetchall()
         top_mtime = 0.0
+        extra_sig_parts: list[str] = []
         for r in sel_rows:
             cid = str(r["conversation_id"])
             app = str(r["client_app"])
@@ -832,11 +1598,18 @@ class CockpitService:
                 if app == "antigravity"
                 else self.codex_reader.summarize_conversation(cid, now=self._clock())
                 if app == "chatgpt"
+                else self.deepseek_reader.summarize_conversation(cid, now=self._clock())
+                if app == "deepseek_harness"
                 else None
             )
             if s:
                 top_mtime = max(top_mtime, round(float(s["mtime"]), 1))
-        return f"{msg_row['s']}:{msg_row['c']}:{msg_row['a']}:{pres_row['u']}:{pres_row['c']}:{len(sel_rows)}:{top_mtime}"
+                if app == "deepseek_harness":
+                    extra_sig_parts.append(
+                        f"{cid[:8]}:{s.get('byte_offset', 0)}:{s.get('message_count', 0)}:{s.get('resets_count', 0)}"
+                    )
+        extra_sig = ",".join(extra_sig_parts)
+        return f"{msg_row['s']}:{msg_row['c']}:{msg_row['a']}:{pres_row['u']}:{pres_row['c']}:{len(sel_rows)}:{top_mtime}:{extra_sig}"
 
     def list_overview(self) -> dict[str, Any]:
         now = float(self._clock())
@@ -858,6 +1631,11 @@ class CockpitService:
                     entry["title"] = sel["title"] or summ["title"]
             elif sel["client_app"] == "chatgpt":
                 summ = self.codex_reader.summarize_conversation(sel["conversation_id"], now=now)
+                if summ:
+                    entry.update(summ)
+                    entry["title"] = sel["title"] or summ["title"]
+            elif sel["client_app"] == "deepseek_harness":
+                summ = self.deepseek_reader.summarize_conversation(sel["conversation_id"], now=now)
                 if summ:
                     entry.update(summ)
                     entry["title"] = sel["title"] or summ["title"]
@@ -907,10 +1685,24 @@ class CockpitService:
                 live_status = str(sel_info.get("live_status") or "IDLE")
                 activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定 Codex 会话")
                 channel_label = "Codex 选定日志镜像"
+            elif client_app == "deepseek_harness" and sel_info and not mcp_online:
+                if sel_info.get("decompression_available") is False:
+                    live_status = "OFFLINE"
+                    activity = str(sel_info.get("decompression_error") or _MISSING_ZSTD_NOTICE)
+                    channel_label = "DeepSeek 日志（缺少解压支持）"
+                else:
+                    live_status = str(sel_info.get("live_status") or "IDLE")
+                    activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定 DeepSeek 会话")
+                    channel_label = "DeepSeek 选定日志镜像"
             elif mcp_online and pres:
                 live_status = str(pres.get("live_status") or "IDLE")
                 activity = str(pres.get("activity") or "MCP 插件已在线")
-                channel_label = "Codex MCP + 日志" if (client_app == "chatgpt" and sel_info) else "MCP 插件在线"
+                if client_app == "chatgpt" and sel_info:
+                    channel_label = "Codex MCP + 日志"
+                elif client_app == "deepseek_harness" and sel_info:
+                    channel_label = "DeepSeek MCP + 日志"
+                else:
+                    channel_label = "MCP 插件在线"
             elif client_app == "antigravity":
                 live_status = "STANDBY"
                 activity = "未选定镜像会话（可按 ID 绑定或直接新建）"
@@ -963,6 +1755,8 @@ class CockpitService:
         mirrored: list[dict[str, Any]] = []
         event_source = "MCP 通道"
         last_updated = ""
+        decompression_missing = False
+        decompression_notice = ""
         if client_app == "antigravity":
             selected = self.list_selected_sessions(model_id=model_id)
             if resolved_conv:
@@ -970,7 +1764,7 @@ class CockpitService:
                     raise EngineError(403, "SESSION_NOT_SELECTED", f"会话 {resolved_conv} 未被 Owner 选定镜像")
             elif selected:
                 resolved_conv = selected[0]["conversation_id"]
-        elif client_app == "chatgpt":
+        elif client_app in ("chatgpt", "deepseek_harness"):
             selected = self.list_selected_sessions(model_id=model_id)
             if not resolved_conv:
                 if selected:
@@ -1006,6 +1800,24 @@ class CockpitService:
                     limit=limit,
                     include_progress_summary=show_summary,
                 )
+        elif client_app == "deepseek_harness" and resolved_conv and self._is_session_selected(resolved_conv, model_id):
+            if self.deepseek_reader.exists(resolved_conv):
+                summ = self.deepseek_reader.summarize_conversation(resolved_conv, now=self._clock())
+                if summ:
+                    last_updated = str(summ.get("updated_at") or "")
+                    if summ.get("decompression_available") is False:
+                        decompression_missing = True
+                        decompression_notice = str(summ.get("decompression_error") or _MISSING_ZSTD_NOTICE)
+                        event_source = self.deepseek_reader.missing_zstd_source_label
+                    else:
+                        event_source = self.deepseek_reader.source_label
+                        mirrored = self.deepseek_reader.read_visible_messages(
+                            resolved_conv,
+                            limit=limit,
+                            include_progress_summary=show_summary,
+                        )
+                else:
+                    event_source = self.deepseek_reader.source_label
 
         with self.engine._lock:
             if resolved_conv:
@@ -1063,6 +1875,8 @@ class CockpitService:
             "show_progress_summary": show_summary,
             "event_source": event_source,
             "last_updated": last_updated,
+            "decompression_missing": decompression_missing,
+            "decompression_notice": decompression_notice,
             "conversation_id": resolved_conv,
             "messages": combined[-limit:],
         }
