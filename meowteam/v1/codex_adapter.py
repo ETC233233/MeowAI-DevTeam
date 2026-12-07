@@ -39,22 +39,33 @@ def _utc_now_iso() -> str:
 
 
 def find_bundled_codex_exe() -> Path | None:
-    """Locate local bundled `codex.exe` without hardcoding a specific user profile path."""
+    """Locate local bundled `codex.exe` via env var, PATH, or Windows Appx package metadata."""
+    env_exe = os.environ.get("MEOW_CODEX_EXE", "").strip()
+    if env_exe and Path(env_exe).is_file():
+        return Path(env_exe).resolve()
     found = shutil.which("codex") or shutil.which("codex.exe")
     if found and Path(found).is_file():
         return Path(found).resolve()
-    win_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
-    if win_apps.is_dir():
+    if os.name == "nt":
         try:
-            candidates = sorted(
-                win_apps.glob("OpenAI.Codex_*/app/resources/codex.exe"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1 -ExpandProperty InstallLocation)",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
             )
-            for c in candidates:
-                if c.is_file():
-                    return c.resolve()
-        except OSError:
+            install_loc = (proc.stdout or "").strip()
+            if install_loc:
+                cand = Path(install_loc) / "app" / "resources" / "codex.exe"
+                if cand.is_file():
+                    return cand.resolve()
+        except (OSError, subprocess.SubprocessError):
             pass
     return None
 
