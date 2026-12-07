@@ -234,6 +234,13 @@ class CodexAdapterFixtureTests(unittest.TestCase):
             resolution="CANCELLED_SAFE_CHECKPOINT",
             reason="phase 1 reconciled",
             candidate_commit_sha="base7777",
+            stop_confirmation={
+                "attempt_id": att1["attempt_id"],
+                "dispatch_id": att1["dispatch_id"],
+                "client_state": "STOPPED",
+                "verified_by": "codex_cli_adapter",
+                "evidence_ref": f"codex-exit://{r1['thread_id']}#rc={r1['exit_code']}",
+            },
         )
         resumed = self.engine.resume_handoff(
             actor="owner",

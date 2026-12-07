@@ -269,6 +269,7 @@ def build_codex_exec_command(
     bridge_port: int | None = None,
     bridge_role: str = "codex",
     sandbox_mode: str = "read-only",
+    allow_readonly_shell: bool = False,
 ) -> list[str]:
     """Construct a safe non-interactive `codex.exe exec` command with explicit model & effort."""
     cmd: list[str] = [
@@ -291,10 +292,10 @@ def build_codex_exec_command(
             str(int(bridge_port)),
         ]
         server = "mcp_servers.meowai_codex"
+        if not allow_readonly_shell:
+            cmd.extend(["-c", "features.shell_tool=false"])
         cmd.extend(
             [
-                "-c",
-                "features.shell_tool=false",
                 "-c",
                 f"{server}.command={json.dumps(sys.executable)}",
                 "-c",
@@ -384,6 +385,7 @@ class CodexCliAdapter:
         bridge_port: int | None = None,
         bridge_token: str = "",
         override_id: str | None = None,
+        allow_readonly_shell: bool = False,
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
@@ -441,6 +443,7 @@ class CodexCliAdapter:
             workspace_path=workspace_path,
             resume_thread_id=resume_thread_id,
             bridge_port=bridge_port,
+            allow_readonly_shell=allow_readonly_shell,
         )
         env = {
             k: os.environ[k]
