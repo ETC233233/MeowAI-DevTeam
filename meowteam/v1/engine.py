@@ -19,6 +19,11 @@ from uuid import uuid4
 
 from .migrations import apply_migrations
 from .profiles import ModelProfilesRegistry, load_model_profiles
+from .qa_evidence import (
+    default_agy_brain_dir,
+    inspect_dispatch_execution_model,
+    parse_observed_antigravity_model,
+)
 
 ACTIVE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
 TERMINAL_ATTEMPT_STATUSES = ("VERIFIED", "FAILED", "CANCELLED")
@@ -71,10 +76,12 @@ class V1ControlEngine:
         *,
         profiles: ModelProfilesRegistry | None = None,
         clock: Callable[[], float] | None = None,
+        agy_brain_dir: Path | str | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self.profiles = profiles or load_model_profiles()
         self._clock = clock or time.time
+        self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -1118,6 +1125,7 @@ class V1ControlEngine:
         evidence_ref: str | None = None,
         session_id: str | None = None,
         source: str = "client",
+        brain_dir: Path | str | None = None,
     ) -> dict[str, Any]:
         clean_report_id = _clean_text(report_id, "report_id", max_len=128)
         ev_type = _clean_text(event_type, "event_type", max_len=64).upper()
@@ -1144,6 +1152,8 @@ class V1ControlEngine:
         )
 
         reject_info: tuple[int, str, str] | None = None
+        qa_model_verification: dict[str, Any] | None = None
+        effective_brain_dir = Path(brain_dir) if brain_dir is not None else self.agy_brain_dir
         now = self._now()
         now_iso = _iso_from_ts(now)
         with self._tx() as conn:
@@ -1211,7 +1221,9 @@ class V1ControlEngine:
                             (now_iso, task_id, attempt_id),
                         )
                     elif ev_type in ("QA_PASSED", "QA_FAILED"):
-                        if str(att["model_id"]).strip().lower() not in self.profiles.qa_route_models:
+                        expected_family = str(att["model_id"]).strip().lower()
+                        requested_effort = str(att["effort"]).strip().lower()
+                        if expected_family not in self.profiles.qa_route_models:
                             reject_info = (
                                 403,
                                 "FORBIDDEN_ROLE_TRANSITION",
@@ -1220,39 +1232,150 @@ class V1ControlEngine:
                         elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
                             reject_info = (409, "INVALID_STATE", f"cannot report {ev_type} from {att['status']}")
                         else:
-                            sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64) or str(att["commit_sha"] or "")
-                            if not sha:
-                                reject_info = (422, "INVALID_REQUEST", f"{ev_type} report requires checked commit_sha")
-                            elif ev_type == "QA_PASSED":
-                                # Release slot & active_attempt_id cleanly without modifying task.status / task.verified_*
-                                conn.execute(
-                                    """
-                                    UPDATE attempts
-                                    SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
-                                        task_progress_at=?, updated_at=?
-                                    WHERE attempt_id=?
-                                    """,
-                                    (sha, evidence_ref, now, now_iso, attempt_id),
+                            reported_sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
+                            expected_sha = str(att["commit_sha"] or "").strip()
+                            body_checked_sha = str(body.get("checked_sha") or "").strip()
+                            if not reported_sha:
+                                reject_info = (422, "INVALID_REQUEST", f"{ev_type} report requires explicit commit_sha")
+                            elif expected_sha and reported_sha != expected_sha:
+                                reject_info = (
+                                    409,
+                                    "QA_SHA_MISMATCH",
+                                    f"QA reported commit_sha {reported_sha} != target_commit_sha {expected_sha}",
                                 )
-                                conn.execute(
-                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                                    (now_iso, task_id, attempt_id),
+                            elif body_checked_sha and expected_sha and body_checked_sha != expected_sha:
+                                reject_info = (
+                                    409,
+                                    "QA_SHA_MISMATCH",
+                                    f"QA payload checked_sha {body_checked_sha} != target_commit_sha {expected_sha}",
                                 )
                             else:
-                                reason = str(body.get("summary") or body.get("reason") or "qa_review_failed")
-                                conn.execute(
-                                    """
-                                    UPDATE attempts
-                                    SET status='FAILED', commit_sha=?, failure_reason=?,
-                                        evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=?
-                                    WHERE attempt_id=?
-                                    """,
-                                    (sha, reason[:500], evidence_ref, now, now_iso, attempt_id),
+                                # Unified server-side QA verification (applies identically to 8766 & 8770):
+                                # require bound session + explicit dispatch_id marker in transcript + matching Hydrogen family!
+                                bound_sid = att["session_id"] or session_id
+                                srow = (
+                                    conn.execute("SELECT * FROM sessions WHERE session_id=?", (bound_sid,)).fetchone()
+                                    if bound_sid
+                                    else None
                                 )
-                                conn.execute(
-                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                                    (now_iso, task_id, attempt_id),
-                                )
+                                if srow is None or not str(srow["external_session_ref"] or "").strip():
+                                    reject_info = (
+                                        403,
+                                        "SESSION_MISMATCH",
+                                        "independent QA report requires an active L2+ bound session",
+                                    )
+                                else:
+                                    obs = inspect_dispatch_execution_model(
+                                        brain_dir=effective_brain_dir,
+                                        conversation_id=str(srow["external_session_ref"]),
+                                        dispatch_id=dispatch_id,
+                                    )
+                                    if not obs.get("evidence_found"):
+                                        # Log arrived late or current dispatch_id marker missing (NO time-window fallback!).
+                                        # Keep attempt pending verification and DO NOT consume report_id so client can retry.
+                                        conn.execute(
+                                            "UPDATE attempts SET status='RUNNING', task_progress_at=?, updated_at=? WHERE attempt_id=?",
+                                            (now, now_iso, attempt_id),
+                                        )
+                                        self._append_event(
+                                            conn,
+                                            event_type="qa.evidence_pending",
+                                            source=source,
+                                            task_id=task_id,
+                                            attempt_id=attempt_id,
+                                            session_id=bound_sid,
+                                            dispatch_id=dispatch_id,
+                                            report_id=None,
+                                            payload_summary={
+                                                "code": "QA_EVIDENCE_PENDING",
+                                                "event_type": ev_type,
+                                                "report_id_unconsumed": clean_report_id,
+                                                "commit_sha": reported_sha,
+                                                "marker_found": bool(obs.get("marker_found")),
+                                            },
+                                        )
+                                        pending_att = conn.execute(
+                                            "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+                                        ).fetchone()
+                                        return {
+                                            "outcome": "PENDING_VERIFICATION",
+                                            "code": "QA_EVIDENCE_PENDING",
+                                            "retryable": True,
+                                            "detail": (
+                                                f"dispatch {dispatch_id} 的本地执行记录尚未就绪或缺少本次派单标记，"
+                                                f"已保持待核对（未消耗原 report_id，可原样重试）"
+                                            ),
+                                            "attempt": self._attempt_dict(pending_att),
+                                        }
+
+                                    observed_models = list(obs.get("observed_models") or [])
+                                    observed_families = list(obs.get("observed_families") or [])
+                                    observed_efforts = list(obs.get("observed_efforts") or [])
+                                    family_matched = bool(observed_models) and all(
+                                        parse_observed_antigravity_model(m)[0] == expected_family
+                                        for m in observed_models
+                                    )
+                                    if not family_matched:
+                                        reject_info = (
+                                            409,
+                                            "QA_MODEL_FAMILY_MISMATCH",
+                                            (
+                                                f"dispatch {dispatch_id} observed model family {observed_families} "
+                                                f"({observed_models}) does not match expected QA reviewer {expected_family}; "
+                                                f"cannot count as independent QA"
+                                            ),
+                                        )
+                                    else:
+                                        effort_deviation = bool(observed_efforts) and any(
+                                            e != requested_effort for e in observed_efforts
+                                        )
+                                        qa_model_verification = {
+                                            "evidence_found": True,
+                                            "scope_matched_by": obs.get("scope_matched_by"),
+                                            "step_count": obs.get("step_count", 0),
+                                            "expected_family": expected_family,
+                                            "requested_effort": requested_effort,
+                                            "session_trust_level": srow["trust_level"],
+                                            "target_commit_sha": expected_sha or reported_sha,
+                                            "sha_matched": True,
+                                            "observed_models": observed_models,
+                                            "observed_families": observed_families,
+                                            "observed_efforts": observed_efforts,
+                                            "observed_model": obs.get("primary_model"),
+                                            "observed_family": obs.get("primary_family"),
+                                            "observed_effort": obs.get("primary_effort"),
+                                            "family_matched": True,
+                                            "effort_deviation": effort_deviation,
+                                        }
+                                        if ev_type == "QA_PASSED":
+                                            conn.execute(
+                                                """
+                                                UPDATE attempts
+                                                SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
+                                                    task_progress_at=?, updated_at=?
+                                                WHERE attempt_id=?
+                                                """,
+                                                (reported_sha, evidence_ref, now, now_iso, attempt_id),
+                                            )
+                                            conn.execute(
+                                                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                                (now_iso, task_id, attempt_id),
+                                            )
+                                        else:
+                                            reason = str(body.get("summary") or body.get("reason") or "qa_review_failed")
+                                            conn.execute(
+                                                """
+                                                UPDATE attempts
+                                                SET status='FAILED', commit_sha=?, failure_reason=?,
+                                                    evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=?
+                                                WHERE attempt_id=?
+                                                """,
+                                                (reported_sha, reason[:500], evidence_ref, now, now_iso, attempt_id),
+                                            )
+                                            conn.execute(
+                                                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                                (now_iso, task_id, attempt_id),
+                                            )
                     elif ev_type == "CANCELLED":
                         reason = str(body.get("reason") or "confirmed_cancelled")
                         conn.execute(
@@ -1272,6 +1395,9 @@ class V1ControlEngine:
                     logged_event_type = (
                         f"qa.{ev_type[3:].lower()}" if ev_type in ("QA_PASSED", "QA_FAILED") else f"client.{ev_type.lower()}"
                     )
+                    summary_payload = {"event_type": ev_type, "commit_sha": commit_sha or att["commit_sha"], **body}
+                    if qa_model_verification is not None:
+                        summary_payload["model_verification"] = qa_model_verification
                     self._append_event(
                         conn,
                         event_type=logged_event_type,
@@ -1282,11 +1408,14 @@ class V1ControlEngine:
                         dispatch_id=dispatch_id,
                         report_id=clean_report_id,
                         payload_hash=payload_hash,
-                        payload_summary={"event_type": ev_type, "commit_sha": commit_sha or att["commit_sha"], **body},
+                        payload_summary=summary_payload,
                         evidence_ref=evidence_ref,
                     )
                     updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-                    return {"outcome": "RECORDED", "attempt": self._attempt_dict(updated)}
+                    out_res: dict[str, Any] = {"outcome": "RECORDED", "attempt": self._attempt_dict(updated)}
+                    if qa_model_verification is not None:
+                        out_res["model_verification"] = qa_model_verification
+                    return out_res
 
         st, cd, dt = reject_info
         self._audit_rejection(code=cd, detail=dt, source=source, task_id=task_id, attempt_id=attempt_id, session_id=session_id, dispatch_id=dispatch_id)

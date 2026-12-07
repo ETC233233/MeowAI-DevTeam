@@ -136,7 +136,7 @@ def build_app(
             owns_v1_engine = False
             effective_v1_engine = v1_engine
             if effective_v1_engine is None and config.mode == "bridge" and not archive:
-                effective_v1_engine = V1ControlEngine(data_dir / "meowai_v1.sqlite3")
+                effective_v1_engine = V1ControlEngine(data_dir / "meowai_v1.sqlite3", agy_brain_dir=brain_dir)
                 owns_v1_engine = True
             app.state.v1_engine = effective_v1_engine
             app.state.neon_bridge = (

@@ -12,9 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
-import re
 import secrets
 import shutil
 import subprocess
@@ -23,143 +21,11 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .engine import EngineError, V1ControlEngine
-
-_SAFE_CONV_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
-_DISPATCH_ID_MARKER_RE = re.compile(r"dispatch_id=([A-Za-z0-9._-]+)")
-
-
-def _default_agy_brain_dir() -> Path:
-    env = os.environ.get("MEOW_AGY_BRAIN_DIR", "").strip()
-    if env:
-        return Path(env)
-    return Path.home() / ".gemini" / "antigravity" / "brain"
-
-
-def parse_observed_antigravity_model(raw_model: str | None) -> tuple[str | None, str | None]:
-    """Parse an observed Antigravity model string into `(canonical_family, observed_effort)`.
-
-    Examples:
-      - `gemini-4-neon-high` -> `('gemini-neon', 'high')`
-      - `gemini-4-hydrogen-medium` -> `('gemini-hydrogen', 'medium')`
-      - `gemini-4-hydrogen-tiered-high` -> `('gemini-hydrogen', 'tiered-high')`
-      - `claude-sonnet-5-5-medium` -> `('claude-sonnet-5.5', 'medium')`
-    """
-    raw = (raw_model or "").strip().lower()
-    if not raw:
-        return None, None
-    prefixes = (
-        ("gemini-4-neon-", "gemini-neon"),
-        ("gemini-neon-", "gemini-neon"),
-        ("gemini-4-hydrogen-", "gemini-hydrogen"),
-        ("gemini-hydrogen-", "gemini-hydrogen"),
-        ("gemini-4-carbon-", "gemini-carbon"),
-        ("claude-sonnet-5-5-", "claude-sonnet-5.5"),
-        ("claude-sonnet-5.5-", "claude-sonnet-5.5"),
-        ("claude-opus-5-5-", "claude-opus-5.5"),
-        ("claude-opus-5.5-", "claude-opus-5.5"),
-    )
-    for pref, family in prefixes:
-        if raw.startswith(pref):
-            eff = raw[len(pref) :].strip() or None
-            return family, eff
-    exact = {
-        "gemini-neon": "gemini-neon",
-        "gemini-4-neon": "gemini-neon",
-        "gemini-hydrogen": "gemini-hydrogen",
-        "gemini-4-hydrogen": "gemini-hydrogen",
-        "claude-sonnet-5.5": "claude-sonnet-5.5",
-        "claude-opus-5.5": "claude-opus-5.5",
-    }
-    if raw in exact:
-        return exact[raw], None
-    return None, None
-
-
-def inspect_dispatch_execution_model(
-    *,
-    brain_dir: Path,
-    conversation_id: str,
-    dispatch_id: str,
-    attempt_created_at: str | None = None,
-) -> dict[str, Any]:
-    """Inspect ONLY the execution record for `dispatch_id` in `transcript.jsonl` (zero raw thinking)."""
-    cid = (conversation_id or "").strip()
-    if not _SAFE_CONV_ID.fullmatch(cid) or cid in (".", "..") or not brain_dir.is_dir():
-        return {"evidence_found": False, "observed_models": [], "observed_families": [], "observed_efforts": []}
-    root = brain_dir.resolve()
-    tpath = (root / cid / ".system_generated" / "logs" / "transcript.jsonl").resolve()
-    if root not in tpath.parents or not tpath.is_file():
-        return {"evidence_found": False, "observed_models": [], "observed_families": [], "observed_efforts": []}
-
-    try:
-        raw_lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return {"evidence_found": False, "observed_models": [], "observed_families": [], "observed_efforts": []}
-
-    records: list[dict[str, Any]] = []
-    for ln in raw_lines:
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            obj = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            records.append(obj)
-
-    # Locate the exact USER_INPUT / SYSTEM_MESSAGE step containing `dispatch_id=<dispatch_id>`
-    # (`agentapi send-message` without `--as-user` logs dispatch prompts as `SYSTEM_MESSAGE`).
-    target_marker = f"dispatch_id={dispatch_id}"
-    start_idx = -1
-    for i, rec in enumerate(records):
-        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE") and target_marker in str(rec.get("content") or ""):
-            start_idx = i
-
-    scoped_models: list[str] = []
-    if start_idx >= 0:
-        for rec in records[start_idx + 1 :]:
-            if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
-                m = _DISPATCH_ID_MARKER_RE.search(str(rec.get("content") or ""))
-                if m and m.group(1) != dispatch_id:
-                    break
-            mod = rec.get("model")
-            if isinstance(mod, str) and mod.strip():
-                scoped_models.append(mod.strip())
-    elif attempt_created_at:
-        for rec in records:
-            ts = str(rec.get("created_at") or "")
-            if ts and ts >= attempt_created_at:
-                mod = rec.get("model")
-                if isinstance(mod, str) and mod.strip():
-                    scoped_models.append(mod.strip())
-
-    if not scoped_models:
-        return {"evidence_found": False, "observed_models": [], "observed_families": [], "observed_efforts": []}
-
-    unique_models: list[str] = []
-    families: list[str] = []
-    efforts: list[str] = []
-    for mod in scoped_models:
-        if mod not in unique_models:
-            unique_models.append(mod)
-        fam, eff = parse_observed_antigravity_model(mod)
-        if fam and fam not in families:
-            families.append(fam)
-        if eff and eff not in efforts:
-            efforts.append(eff)
-
-    return {
-        "evidence_found": True,
-        "scope_matched_by": "dispatch_id_marker" if start_idx >= 0 else "attempt_created_at",
-        "step_count": len(scoped_models),
-        "observed_models": unique_models,
-        "observed_families": families,
-        "observed_efforts": efforts,
-        "primary_model": unique_models[-1],
-        "primary_family": families[-1] if families else None,
-        "primary_effort": efforts[-1] if efforts else None,
-    }
+from .qa_evidence import (
+    default_agy_brain_dir as _default_agy_brain_dir,
+    inspect_dispatch_execution_model,
+    parse_observed_antigravity_model,
+)
 
 
 class AgentApiProtocol(Protocol):
@@ -734,81 +600,22 @@ class NeonBridgeAdapter:
         commit_sha: str | None = None,
         evidence_ref: str | None = None,
     ) -> dict[str, Any]:
-        session = self.verify_session_token(session_id, session_token)
-        att = self.engine.get_attempt(attempt_id)
-        ev_upper = str(event_type or "").strip().upper()
-
-        # Verify actual executed model family & effort strictly from THIS dispatch_id's execution record.
-        obs = inspect_dispatch_execution_model(
-            brain_dir=self.brain_dir,
-            conversation_id=str(session.get("external_session_ref") or ""),
-            dispatch_id=dispatch_id,
-            attempt_created_at=att.get("created_at"),
-        )
-        expected_family = str(att.get("model_id") or "").strip().lower()
-        requested_effort = str(att.get("effort") or "").strip().lower()
-        model_verification: dict[str, Any] = {
-            "evidence_found": bool(obs.get("evidence_found")),
-            "expected_family": expected_family,
-            "requested_effort": requested_effort,
-            "session_trust_level": session.get("trust_level"),
-        }
-        if obs.get("evidence_found"):
-            observed_families = list(obs.get("observed_families") or [])
-            observed_efforts = list(obs.get("observed_efforts") or [])
-            observed_models = list(obs.get("observed_models") or [])
-            family_matched = bool(observed_models) and all(
-                parse_observed_antigravity_model(m)[0] == expected_family for m in observed_models
-            )
-            effort_deviation = bool(observed_efforts) and any(e != requested_effort for e in observed_efforts)
-            model_verification.update(
-                {
-                    "scope_matched_by": obs.get("scope_matched_by"),
-                    "step_count": obs.get("step_count", 0),
-                    "observed_models": observed_models,
-                    "observed_families": observed_families,
-                    "observed_efforts": observed_efforts,
-                    "observed_model": obs.get("primary_model"),
-                    "observed_family": obs.get("primary_family"),
-                    "observed_effort": obs.get("primary_effort"),
-                    "family_matched": family_matched,
-                    "effort_deviation": effort_deviation,
-                }
-            )
-            # Model family mismatch on QA report CANNOT count as independent QA!
-            if ev_upper in ("QA_PASSED", "QA_FAILED") and not family_matched:
-                detail = (
-                    f"dispatch {dispatch_id} observed model family {observed_families} ({observed_models}) "
-                    f"does not match expected QA reviewer {expected_family}; cannot count as independent QA"
-                )
-                self.engine._audit_rejection(
-                    code="QA_MODEL_FAMILY_MISMATCH",
-                    detail=detail,
-                    source=self.adapter_id,
-                    task_id=task_id,
-                    attempt_id=attempt_id,
-                    session_id=session_id,
-                    dispatch_id=dispatch_id,
-                )
-                raise EngineError(409, "QA_MODEL_FAMILY_MISMATCH", detail)
-
-        enriched_payload = dict(payload) if isinstance(payload, dict) else {}
-        if obs.get("evidence_found"):
-            enriched_payload["model_verification"] = model_verification
-
+        self.verify_session_token(session_id, session_token)
         res = self.engine.receive_client_report(
             task_id=task_id,
             attempt_id=attempt_id,
             dispatch_id=dispatch_id,
             report_id=report_id,
             event_type=event_type,
-            payload=enriched_payload,
+            payload=payload,
             commit_sha=commit_sha,
             evidence_ref=evidence_ref,
             session_id=session_id,
             source=self.adapter_id,
+            brain_dir=self.brain_dir,
         )
         out: dict[str, Any] = {"status": res["outcome"], "attempt": res["attempt"]}
-        if obs.get("evidence_found"):
-            out["model_verification"] = model_verification
+        for extra_k in ("code", "retryable", "detail", "model_verification"):
+            if extra_k in res:
+                out[extra_k] = res[extra_k]
         return out

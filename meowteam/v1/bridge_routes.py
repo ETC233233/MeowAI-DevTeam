@@ -168,7 +168,7 @@ def build_bridge_v1_routes(
             evidence_ref=body.evidence_ref,
         )
         orchestrator = get_orchestrator(request) if get_orchestrator is not None else None
-        if orchestrator is not None:
+        if orchestrator is not None and res.get("status") == "RECORDED":
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,
                 task_id=body.task_id,
@@ -178,7 +178,8 @@ def build_bridge_v1_routes(
             )
             if ver is not None:
                 res["verification"] = ver
-        return JSONResponse(res, status_code=200)
+        status_code = 202 if res.get("status") == "PENDING_VERIFICATION" else 200
+        return JSONResponse(res, status_code=status_code)
 
     return [
         Route("/api/v1/bridge/sessions/bind", bind_session, methods=["POST"]),

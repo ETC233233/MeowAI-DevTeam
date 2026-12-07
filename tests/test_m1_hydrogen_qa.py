@@ -91,7 +91,9 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.candidate_sha = self._git("rev-parse", "HEAD").strip()
 
         self.v1_db = self.root / "v1.sqlite3"
-        self.shared_engine = V1ControlEngine(self.v1_db)
+        self.brain_dir = self.root / "agy-brain"
+        self.brain_dir.mkdir()
+        self.shared_engine = V1ControlEngine(self.v1_db, agy_brain_dir=self.brain_dir)
         self.addCleanup(self.shared_engine.close)
         self.fake_agy = _FakeAntigravityApi(
             fail_conv="conv-hydrogen-offline",
@@ -101,8 +103,6 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         )
         self.wt_root = self.root / "worktrees"
         self.ev_root = self.root / "evidence"
-        self.brain_dir = self.root / "agy-brain"
-        self.brain_dir.mkdir()
         self.repo_paths = {"sample": self.repo}
 
         self.bridge_app = build_app(
@@ -143,6 +143,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
             require_default_leader=False,
             v1_db_path=self.v1_db,
             owner_token=OWNER_TOKEN,
+            cockpit_brain_dir=self.brain_dir,
             repo_paths=self.repo_paths,
             worktrees_root=self.wt_root,
             evidence_root=self.ev_root,
@@ -331,6 +332,33 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         )
         self.assertEqual(forbid_ver.status_code, 403)
         self.assertEqual(forbid_ver.json()["code"], "FORBIDDEN_ROLE_TRANSITION")
+
+        # Seed dispatch-scoped Hydrogen transcript evidence for this QA attempt
+        self._write_transcript_records(
+            "conv-hydrogen-qa-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={qa_att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+
+        # Reporting wrong commit_sha (not matching target_commit_sha) -> 409 QA_SHA_MISMATCH
+        bad_sha = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": tid,
+                "attempt_id": qa_att["attempt_id"],
+                "dispatch_id": qa_att["dispatch_id"],
+                "report_id": "rep-qa-wrong-sha",
+                "session_id": qa_sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.base_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.base_sha, "summary": "wrong sha"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": qa_tok},
+        )
+        self.assertEqual(bad_sha.status_code, 409, bad_sha.text)
+        self.assertEqual(bad_sha.json()["code"], "QA_SHA_MISMATCH")
 
         # Hydrogen autonomously reports QA_PASSED -> recorded cleanly, slot freed, task stays VERIFIED (awaiting Owner)
         rep_qa = self.bridge.post(
@@ -559,6 +587,217 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertFalse(mv3["effort_deviation"])
         self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")
         self.assertEqual(mv3["observed_effort"], "medium")
+
+    def test_late_transcript_stays_pending_and_allows_retry_with_original_report_id(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Late log QA retry test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-late-log-01",
+            },
+            headers=self._owner_headers("m1-qa-late-log-01"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        report_payload = {
+            "task_id": t["task_id"],
+            "attempt_id": att["attempt_id"],
+            "dispatch_id": att["dispatch_id"],
+            "report_id": "rep-late-original-id-01",
+            "session_id": sess["session_id"],
+            "event_type": "QA_PASSED",
+            "commit_sha": self.candidate_sha,
+            "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "QA passed after late flush"},
+        }
+
+        # 1. Before transcript flushes -> 202 PENDING_VERIFICATION (QA_EVIDENCE_PENDING), attempt stays RUNNING, report_id NOT consumed!
+        r_pending = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_pending.status_code, 202, r_pending.text)
+        self.assertEqual(r_pending.json()["status"], "PENDING_VERIFICATION")
+        self.assertEqual(r_pending.json()["code"], "QA_EVIDENCE_PENDING")
+        self.assertTrue(r_pending.json()["retryable"])
+        self.assertEqual(r_pending.json()["attempt"]["status"], "RUNNING")
+
+        evs_pending = self.hub.get(f"/api/v1/engine/tasks/{t['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs_pending])
+        self.assertIn("qa.evidence_pending", [e["event_type"] for e in evs_pending])
+
+        # 2. Transcript arrives later with explicit dispatch_id marker + Hydrogen model -> retry with EXACT SAME report_id succeeds!
+        self._write_transcript_records(
+            "conv-qa-late-log-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_ok = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["status"], "RECORDED")
+        self.assertTrue(r_ok.json()["model_verification"]["family_matched"])
+        self.assertFalse(r_ok.json()["model_verification"]["effort_deviation"])
+
+        # 3. Third replay with same report_id is cleanly deduplicated as DUPLICATE
+        r_dup = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_dup.status_code, 200, r_dup.text)
+        self.assertEqual(r_dup.json()["status"], "DUPLICATE")
+
+    def test_stale_old_dispatch_record_without_current_marker_cannot_pass_by_time_window(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Old dispatch record must not pass via time window", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-stale-only-01",
+            },
+            headers=self._owner_headers("m1-qa-current-disp-02"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has a Hydrogen step with a FUTURE timestamp (> attempt.created_at),
+        # BUT only under an OLD dispatch_id (missing current dispatch_id marker!) -> MUST NOT pass!
+        self._write_transcript_records(
+            "conv-qa-stale-only-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "created_at": "2099-01-01T00:00:00Z", "content": "dispatch_id=old-previous-dispatch-999"},
+                {"type": "PLANNER_RESPONSE", "created_at": "2099-01-01T00:00:05Z", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_res = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t["task_id"],
+                "attempt_id": att["attempt_id"],
+                "dispatch_id": att["dispatch_id"],
+                "report_id": "rep-stale-only-01",
+                "session_id": sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "should stay pending"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_res.status_code, 202, r_res.text)
+        self.assertEqual(r_res.json()["code"], "QA_EVIDENCE_PENDING")
+        evs = self.hub.get(f"/api/v1/engine/tasks/{t['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs])
+
+    def test_8770_direct_engine_reports_enforces_same_qa_dispatch_model_and_sha_checks(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "8770 direct report QA gate", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-direct-8770",
+            },
+            headers=self._owner_headers("m1-qa-8770-direct"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        direct_headers = self._owner_headers()
+
+        # 1. Direct 8770 report with wrong commit_sha -> 409 QA_SHA_MISMATCH
+        r_sha = self.hub.post(
+            "/api/v1/engine/reports",
+            json={
+                "task_id": t["task_id"],
+                "attempt_id": att["attempt_id"],
+                "dispatch_id": att["dispatch_id"],
+                "report_id": "rep-8770-sha-bad",
+                "session_id": sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.base_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.base_sha},
+            },
+            headers=direct_headers,
+        )
+        self.assertEqual(r_sha.status_code, 409, r_sha.text)
+        self.assertEqual(r_sha.json()["code"], "QA_SHA_MISMATCH")
+
+        # 2. Direct 8770 report before transcript exists -> 202 PENDING_VERIFICATION (original report_id preserved)
+        valid_direct_body = {
+            "task_id": t["task_id"],
+            "attempt_id": att["attempt_id"],
+            "dispatch_id": att["dispatch_id"],
+            "report_id": "rep-8770-direct-01",
+            "session_id": sess["session_id"],
+            "event_type": "QA_PASSED",
+            "commit_sha": self.candidate_sha,
+            "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "8770 direct QA report"},
+        }
+        r_pend = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_pend.status_code, 202, r_pend.text)
+        self.assertEqual(r_pend.json()["code"], "QA_EVIDENCE_PENDING")
+
+        # 3. Transcript shows Neon instead of Hydrogen for this dispatch_id -> 409 QA_MODEL_FAMILY_MISMATCH via 8770!
+        self._write_transcript_records(
+            "conv-qa-direct-8770",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+            ],
+        )
+        r_fam = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_fam.status_code, 409, r_fam.text)
+        self.assertEqual(r_fam.json()["code"], "QA_MODEL_FAMILY_MISMATCH")
+
+        # 4. Transcript has valid Hydrogen for this dispatch_id -> retry with SAME report_id succeeds (200 RECORDED)!
+        self._write_transcript_records(
+            "conv-qa-direct-8770",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_ok = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["outcome"], "RECORDED")
+        self.assertTrue(r_ok.json()["model_verification"]["family_matched"])
+        self.assertTrue(r_ok.json()["model_verification"]["sha_matched"])
+        self.assertFalse(r_ok.json()["model_verification"]["effort_deviation"])
 
     def test_hydrogen_unavailable_pauses_qa_and_never_falls_back_to_neon(self) -> None:
         t_res = self.hub.post(
@@ -793,6 +1032,217 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertFalse(mv3["effort_deviation"])
         self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")
         self.assertEqual(mv3["observed_effort"], "medium")
+
+    def test_late_transcript_stays_pending_and_allows_retry_with_original_report_id(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Late log QA retry test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-late-log-01",
+            },
+            headers=self._owner_headers("m1-qa-late-log-01"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        report_payload = {
+            "task_id": t["task_id"],
+            "attempt_id": att["attempt_id"],
+            "dispatch_id": att["dispatch_id"],
+            "report_id": "rep-late-original-id-01",
+            "session_id": sess["session_id"],
+            "event_type": "QA_PASSED",
+            "commit_sha": self.candidate_sha,
+            "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "QA passed after late flush"},
+        }
+
+        # 1. Before transcript flushes -> 202 PENDING_VERIFICATION (QA_EVIDENCE_PENDING), attempt stays RUNNING, report_id NOT consumed!
+        r_pending = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_pending.status_code, 202, r_pending.text)
+        self.assertEqual(r_pending.json()["status"], "PENDING_VERIFICATION")
+        self.assertEqual(r_pending.json()["code"], "QA_EVIDENCE_PENDING")
+        self.assertTrue(r_pending.json()["retryable"])
+        self.assertEqual(r_pending.json()["attempt"]["status"], "RUNNING")
+
+        evs_pending = self.hub.get(f"/api/v1/engine/tasks/{t['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs_pending])
+        self.assertIn("qa.evidence_pending", [e["event_type"] for e in evs_pending])
+
+        # 2. Transcript arrives later with explicit dispatch_id marker + Hydrogen model -> retry with EXACT SAME report_id succeeds!
+        self._write_transcript_records(
+            "conv-qa-late-log-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_ok = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["status"], "RECORDED")
+        self.assertTrue(r_ok.json()["model_verification"]["family_matched"])
+        self.assertFalse(r_ok.json()["model_verification"]["effort_deviation"])
+
+        # 3. Third replay with same report_id is cleanly deduplicated as DUPLICATE
+        r_dup = self.bridge.post(
+            "/api/v1/bridge/report",
+            json=report_payload,
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_dup.status_code, 200, r_dup.text)
+        self.assertEqual(r_dup.json()["status"], "DUPLICATE")
+
+    def test_stale_old_dispatch_record_without_current_marker_cannot_pass_by_time_window(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Old dispatch record must not pass via time window", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-stale-only-01",
+            },
+            headers=self._owner_headers("m1-qa-current-disp-02"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has a Hydrogen step with a FUTURE timestamp (> attempt.created_at),
+        # BUT only under an OLD dispatch_id (missing current dispatch_id marker!) -> MUST NOT pass!
+        self._write_transcript_records(
+            "conv-qa-stale-only-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "created_at": "2099-01-01T00:00:00Z", "content": "dispatch_id=old-previous-dispatch-999"},
+                {"type": "PLANNER_RESPONSE", "created_at": "2099-01-01T00:00:05Z", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_res = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t["task_id"],
+                "attempt_id": att["attempt_id"],
+                "dispatch_id": att["dispatch_id"],
+                "report_id": "rep-stale-only-01",
+                "session_id": sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "should stay pending"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_res.status_code, 202, r_res.text)
+        self.assertEqual(r_res.json()["code"], "QA_EVIDENCE_PENDING")
+        evs = self.hub.get(f"/api/v1/engine/tasks/{t['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs])
+
+    def test_8770_direct_engine_reports_enforces_same_qa_dispatch_model_and_sha_checks(self) -> None:
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "8770 direct report QA gate", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-direct-8770",
+            },
+            headers=self._owner_headers("m1-qa-8770-direct"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        direct_headers = self._owner_headers()
+
+        # 1. Direct 8770 report with wrong commit_sha -> 409 QA_SHA_MISMATCH
+        r_sha = self.hub.post(
+            "/api/v1/engine/reports",
+            json={
+                "task_id": t["task_id"],
+                "attempt_id": att["attempt_id"],
+                "dispatch_id": att["dispatch_id"],
+                "report_id": "rep-8770-sha-bad",
+                "session_id": sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.base_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.base_sha},
+            },
+            headers=direct_headers,
+        )
+        self.assertEqual(r_sha.status_code, 409, r_sha.text)
+        self.assertEqual(r_sha.json()["code"], "QA_SHA_MISMATCH")
+
+        # 2. Direct 8770 report before transcript exists -> 202 PENDING_VERIFICATION (original report_id preserved)
+        valid_direct_body = {
+            "task_id": t["task_id"],
+            "attempt_id": att["attempt_id"],
+            "dispatch_id": att["dispatch_id"],
+            "report_id": "rep-8770-direct-01",
+            "session_id": sess["session_id"],
+            "event_type": "QA_PASSED",
+            "commit_sha": self.candidate_sha,
+            "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "8770 direct QA report"},
+        }
+        r_pend = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_pend.status_code, 202, r_pend.text)
+        self.assertEqual(r_pend.json()["code"], "QA_EVIDENCE_PENDING")
+
+        # 3. Transcript shows Neon instead of Hydrogen for this dispatch_id -> 409 QA_MODEL_FAMILY_MISMATCH via 8770!
+        self._write_transcript_records(
+            "conv-qa-direct-8770",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+            ],
+        )
+        r_fam = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_fam.status_code, 409, r_fam.text)
+        self.assertEqual(r_fam.json()["code"], "QA_MODEL_FAMILY_MISMATCH")
+
+        # 4. Transcript has valid Hydrogen for this dispatch_id -> retry with SAME report_id succeeds (200 RECORDED)!
+        self._write_transcript_records(
+            "conv-qa-direct-8770",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_ok = self.hub.post("/api/v1/engine/reports", json=valid_direct_body, headers=direct_headers)
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["outcome"], "RECORDED")
+        self.assertTrue(r_ok.json()["model_verification"]["family_matched"])
+        self.assertTrue(r_ok.json()["model_verification"]["sha_matched"])
+        self.assertFalse(r_ok.json()["model_verification"]["effort_deviation"])
 
 
 if __name__ == "__main__":

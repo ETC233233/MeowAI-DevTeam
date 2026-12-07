@@ -340,17 +340,18 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             source="bridge_client",
         )
-        if orchestrator is not None:
+        if orchestrator is not None and res.get("outcome") == "RECORDED":
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,
                 task_id=body.task_id,
                 attempt_id=body.attempt_id,
-                report_result=res,
+                report_result={"status": res.get("outcome"), "attempt": res.get("attempt")},
                 event_type=body.event_type,
             )
             if ver is not None:
                 res["verification"] = ver
-        return JSONResponse(res, status_code=200)
+        status_code = 202 if res.get("outcome") == "PENDING_VERIFICATION" else 200
+        return JSONResponse(res, status_code=status_code)
 
     async def pool_state_endpoint(r: Request):
         resolve_auth(r)
