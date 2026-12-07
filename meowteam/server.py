@@ -118,6 +118,7 @@ def build_app(
     repo_paths=None,
     worktrees_root=None,
     evidence_root=None,
+    brain_dir=None,
 ):
     data_dir = data_dir.resolve()
 
@@ -139,7 +140,7 @@ def build_app(
                 owns_v1_engine = True
             app.state.v1_engine = effective_v1_engine
             app.state.neon_bridge = (
-                NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client)
+                NeonBridgeAdapter(effective_v1_engine, agentapi=agentapi_client, brain_dir=brain_dir)
                 if effective_v1_engine is not None
                 else None
             )

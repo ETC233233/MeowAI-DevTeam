@@ -34,18 +34,22 @@ OWNER_TOKEN = "m1-hydrogen-owner-secret-" + "b" * 24
 
 
 class _FakeAntigravityApi:
-    def __init__(self, *, fail_conv: str = "") -> None:
+    def __init__(self, *, fail_conv: str = "", extra_meta_by_conv: dict[str, dict] | None = None) -> None:
         self.fail_conv = fail_conv
+        self.extra_meta_by_conv = dict(extra_meta_by_conv or {})
         self.sent: list[dict] = []
 
     def get_conversation_metadata(self, conversation_id: str) -> dict:
         if conversation_id == self.fail_conv:
             raise EngineError(503, "UNAVAILABLE", "Hydrogen conversation unreachable")
-        return {
+        base = {
             "rootConversationId": conversation_id,
             "interactionMode": "INTERACTION_MODE_INTERACTIVE",
             "workspaceUris": ["file:///workspace"],
         }
+        if conversation_id in self.extra_meta_by_conv:
+            base.update(self.extra_meta_by_conv[conversation_id])
+        return base
 
     def send_message(self, conversation_id: str, content: str, *, title: str = "", as_user: bool = False) -> dict:
         if conversation_id == self.fail_conv:
@@ -89,9 +93,16 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.v1_db = self.root / "v1.sqlite3"
         self.shared_engine = V1ControlEngine(self.v1_db)
         self.addCleanup(self.shared_engine.close)
-        self.fake_agy = _FakeAntigravityApi(fail_conv="conv-hydrogen-offline")
+        self.fake_agy = _FakeAntigravityApi(
+            fail_conv="conv-hydrogen-offline",
+            extra_meta_by_conv={
+                "conv-meta-wrong-model": {"verifiedModel": "gemini-4-neon-high", "verifiedEffort": "high"}
+            },
+        )
         self.wt_root = self.root / "worktrees"
         self.ev_root = self.root / "evidence"
+        self.brain_dir = self.root / "agy-brain"
+        self.brain_dir.mkdir()
         self.repo_paths = {"sample": self.repo}
 
         self.bridge_app = build_app(
@@ -103,6 +114,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
             repo_paths=self.repo_paths,
             worktrees_root=self.wt_root,
             evidence_root=self.ev_root,
+            brain_dir=self.brain_dir,
         )
         cm = TestClient(self.bridge_app, base_url="http://127.0.0.1:8766")
         self.bridge = cm.__enter__()
@@ -355,6 +367,195 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         pool = self.hub.get("/api/v1/engine/pools/gemini", headers=self._owner_headers()).json()
         self.assertEqual(pool["in_use_slots"], 0)
 
+    def _write_transcript_records(self, conv_id: str, records: list[dict]) -> None:
+        log_dir = self.brain_dir / conv_id / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_bind_rejects_mismatched_trusted_metadata_and_report_verifies_dispatch_scoped_model_and_effort(self) -> None:
+        # 1. Bind-time trusted metadata mismatch -> 403 SESSION_MISMATCH
+        bad_bind = self.bridge.post(
+            "/api/v1/bridge/sessions/bind",
+            json={
+                "conversation_id": "conv-meta-wrong-model",
+                "requested_model": "gemini-hydrogen",
+                "requested_effort": "medium",
+            },
+            headers={
+                "Authorization": f"Bearer {self.bridge_app.state.tokens['leader']}",
+                "Origin": "http://127.0.0.1:8766",
+            },
+        )
+        self.assertEqual(bad_bind.status_code, 403, bad_bind.text)
+        self.assertEqual(bad_bind.json()["code"], "SESSION_MISMATCH")
+
+        # 2. Report-time QA model-family mismatch on THIS dispatch_id -> 409 QA_MODEL_FAMILY_MISMATCH (cannot count as QA!)
+        t1 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA family mismatch test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov1 = self._grant_override(t1["task_id"])
+        d1 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t1["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov1,
+                "conversation_id": "conv-qa-mismatch-01",
+            },
+            headers=self._owner_headers("m1-qa-fam-mismatch"),
+        ).json()
+        att1 = d1["attempt"]
+        sess1 = d1["bridge_dispatch"]["session"]
+        tok1 = (self.wt_root / "session-tokens" / f"{att1['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has an OLD Hydrogen turn, then THIS dispatch_id ran on Neon -> MUST reject as QA_MODEL_FAMILY_MISMATCH!
+        self._write_transcript_records(
+            "conv-qa-mismatch-01",
+            [
+                {"type": "USER_INPUT", "content": "dispatch_id=old-other-dispatch"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+                {"type": "USER_INPUT", "content": f"dispatch_id={att1['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+            ],
+        )
+        rep_bad = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t1["task_id"],
+                "attempt_id": att1["attempt_id"],
+                "dispatch_id": att1["dispatch_id"],
+                "report_id": "rep-qa-fam-bad",
+                "session_id": sess1["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "should fail family check"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok1},
+        )
+        self.assertEqual(rep_bad.status_code, 409, rep_bad.text)
+        self.assertEqual(rep_bad.json()["code"], "QA_MODEL_FAMILY_MISMATCH")
+        evs_bad = self.hub.get(f"/api/v1/engine/tasks/{t1['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs_bad])
+        self.assertTrue(
+            any(e["event_type"] == "audit.rejected" and e["payload_summary"].get("code") == "QA_MODEL_FAMILY_MISMATCH" for e in evs_bad)
+        )
+        # Release slot for next sub-case
+        self.shared_engine.fail_attempt(attempt_id=att1["attempt_id"], dispatch_id=att1["dispatch_id"], reason="rejected")
+
+        # 3. Same family (Hydrogen) with effort deviation (requested medium, observed tiered-high) -> RECORDED with deviation!
+        t2 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA effort deviation test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov2 = self._grant_override(t2["task_id"])
+        d2 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t2["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov2,
+                "conversation_id": "conv-qa-effort-dev-02",
+            },
+            headers=self._owner_headers("m1-qa-eff-dev"),
+        ).json()
+        att2 = d2["attempt"]
+        sess2 = d2["bridge_dispatch"]["session"]
+        self.assertEqual(sess2["trust_level"], "L2")
+        tok2 = (self.wt_root / "session-tokens" / f"{att2['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has OLD Neon turn (ignored!), then THIS dispatch_id ran on gemini-4-hydrogen-tiered-high
+        self._write_transcript_records(
+            "conv-qa-effort-dev-02",
+            [
+                {"type": "USER_INPUT", "content": "dispatch_id=unrelated-old-neon"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+                {"type": "USER_INPUT", "content": f"dispatch_id={att2['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-tiered-high"},
+            ],
+        )
+        rep_dev = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t2["task_id"],
+                "attempt_id": att2["attempt_id"],
+                "dispatch_id": att2["dispatch_id"],
+                "report_id": "rep-qa-eff-dev-01",
+                "session_id": sess2["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "Hydrogen tiered-high QA passed"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok2},
+        )
+        self.assertEqual(rep_dev.status_code, 200, rep_dev.text)
+        mv = rep_dev.json()["model_verification"]
+        self.assertTrue(mv["family_matched"])
+        self.assertTrue(mv["effort_deviation"])
+        self.assertEqual(mv["requested_effort"], "medium")
+        self.assertEqual(mv["observed_effort"], "tiered-high")
+        self.assertEqual(mv["observed_model"], "gemini-4-hydrogen-tiered-high")
+        self.assertEqual(mv["session_trust_level"], "L2")  # L2 remains strictly session binding
+
+        # 4. Exact match (gemini-4-hydrogen-medium for effort=medium) -> family_matched=True, effort_deviation=False!
+        t3 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA exact match test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov3 = self._grant_override(t3["task_id"])
+        d3 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t3["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov3,
+                "conversation_id": "conv-qa-exact-03",
+            },
+            headers=self._owner_headers("m1-qa-exact-03"),
+        ).json()
+        att3 = d3["attempt"]
+        sess3 = d3["bridge_dispatch"]["session"]
+        tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        self._write_transcript_records(
+            "conv-qa-exact-03",
+            [
+                {"type": "USER_INPUT", "content": f"dispatch_id={att3['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        rep_ok = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t3["task_id"],
+                "attempt_id": att3["attempt_id"],
+                "dispatch_id": att3["dispatch_id"],
+                "report_id": "rep-qa-exact-01",
+                "session_id": sess3["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "Hydrogen medium exact match"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok3},
+        )
+        self.assertEqual(rep_ok.status_code, 200, rep_ok.text)
+        mv3 = rep_ok.json()["model_verification"]
+        self.assertTrue(mv3["family_matched"])
+        self.assertFalse(mv3["effort_deviation"])
+        self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(mv3["observed_effort"], "medium")
+
     def test_hydrogen_unavailable_pauses_qa_and_never_falls_back_to_neon(self) -> None:
         t_res = self.hub.post(
             "/api/v1/engine/tasks",
@@ -395,6 +596,195 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertFalse(paused_events[0]["payload_summary"]["fallback_to_neon"])
         pool = self.hub.get("/api/v1/engine/pools/gemini", headers=self._owner_headers()).json()
         self.assertEqual(pool["in_use_slots"], 0)
+
+    def _write_transcript_records(self, conv_id: str, records: list[dict]) -> None:
+        log_dir = self.brain_dir / conv_id / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "transcript.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_bind_rejects_mismatched_trusted_metadata_and_report_verifies_dispatch_scoped_model_and_effort(self) -> None:
+        # 1. Bind-time trusted metadata mismatch -> 403 SESSION_MISMATCH
+        bad_bind = self.bridge.post(
+            "/api/v1/bridge/sessions/bind",
+            json={
+                "conversation_id": "conv-meta-wrong-model",
+                "requested_model": "gemini-hydrogen",
+                "requested_effort": "medium",
+            },
+            headers={
+                "Authorization": f"Bearer {self.bridge_app.state.tokens['leader']}",
+                "Origin": "http://127.0.0.1:8766",
+            },
+        )
+        self.assertEqual(bad_bind.status_code, 403, bad_bind.text)
+        self.assertEqual(bad_bind.json()["code"], "SESSION_MISMATCH")
+
+        # 2. Report-time QA model-family mismatch on THIS dispatch_id -> 409 QA_MODEL_FAMILY_MISMATCH (cannot count as QA!)
+        t1 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA family mismatch test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov1 = self._grant_override(t1["task_id"])
+        d1 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t1["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov1,
+                "conversation_id": "conv-qa-mismatch-01",
+            },
+            headers=self._owner_headers("m1-qa-fam-mismatch"),
+        ).json()
+        att1 = d1["attempt"]
+        sess1 = d1["bridge_dispatch"]["session"]
+        tok1 = (self.wt_root / "session-tokens" / f"{att1['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has an OLD Hydrogen turn, then THIS dispatch_id ran on Neon -> MUST reject as QA_MODEL_FAMILY_MISMATCH!
+        self._write_transcript_records(
+            "conv-qa-mismatch-01",
+            [
+                {"type": "USER_INPUT", "content": "dispatch_id=old-other-dispatch"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+                {"type": "USER_INPUT", "content": f"dispatch_id={att1['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+            ],
+        )
+        rep_bad = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t1["task_id"],
+                "attempt_id": att1["attempt_id"],
+                "dispatch_id": att1["dispatch_id"],
+                "report_id": "rep-qa-fam-bad",
+                "session_id": sess1["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "should fail family check"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok1},
+        )
+        self.assertEqual(rep_bad.status_code, 409, rep_bad.text)
+        self.assertEqual(rep_bad.json()["code"], "QA_MODEL_FAMILY_MISMATCH")
+        evs_bad = self.hub.get(f"/api/v1/engine/tasks/{t1['task_id']}", headers=self._owner_headers()).json()["events"]
+        self.assertNotIn("qa.passed", [e["event_type"] for e in evs_bad])
+        self.assertTrue(
+            any(e["event_type"] == "audit.rejected" and e["payload_summary"].get("code") == "QA_MODEL_FAMILY_MISMATCH" for e in evs_bad)
+        )
+        # Release slot for next sub-case
+        self.shared_engine.fail_attempt(attempt_id=att1["attempt_id"], dispatch_id=att1["dispatch_id"], reason="rejected")
+
+        # 3. Same family (Hydrogen) with effort deviation (requested medium, observed tiered-high) -> RECORDED with deviation!
+        t2 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA effort deviation test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov2 = self._grant_override(t2["task_id"])
+        d2 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t2["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov2,
+                "conversation_id": "conv-qa-effort-dev-02",
+            },
+            headers=self._owner_headers("m1-qa-eff-dev"),
+        ).json()
+        att2 = d2["attempt"]
+        sess2 = d2["bridge_dispatch"]["session"]
+        self.assertEqual(sess2["trust_level"], "L2")
+        tok2 = (self.wt_root / "session-tokens" / f"{att2['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        # Transcript has OLD Neon turn (ignored!), then THIS dispatch_id ran on gemini-4-hydrogen-tiered-high
+        self._write_transcript_records(
+            "conv-qa-effort-dev-02",
+            [
+                {"type": "USER_INPUT", "content": "dispatch_id=unrelated-old-neon"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+                {"type": "USER_INPUT", "content": f"dispatch_id={att2['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-tiered-high"},
+            ],
+        )
+        rep_dev = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t2["task_id"],
+                "attempt_id": att2["attempt_id"],
+                "dispatch_id": att2["dispatch_id"],
+                "report_id": "rep-qa-eff-dev-01",
+                "session_id": sess2["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "Hydrogen tiered-high QA passed"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok2},
+        )
+        self.assertEqual(rep_dev.status_code, 200, rep_dev.text)
+        mv = rep_dev.json()["model_verification"]
+        self.assertTrue(mv["family_matched"])
+        self.assertTrue(mv["effort_deviation"])
+        self.assertEqual(mv["requested_effort"], "medium")
+        self.assertEqual(mv["observed_effort"], "tiered-high")
+        self.assertEqual(mv["observed_model"], "gemini-4-hydrogen-tiered-high")
+        self.assertEqual(mv["session_trust_level"], "L2")  # L2 remains strictly session binding
+
+        # 4. Exact match (gemini-4-hydrogen-medium for effort=medium) -> family_matched=True, effort_deviation=False!
+        t3 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "QA exact match test", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov3 = self._grant_override(t3["task_id"])
+        d3 = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t3["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov3,
+                "conversation_id": "conv-qa-exact-03",
+            },
+            headers=self._owner_headers("m1-qa-exact-03"),
+        ).json()
+        att3 = d3["attempt"]
+        sess3 = d3["bridge_dispatch"]["session"]
+        tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        self._write_transcript_records(
+            "conv-qa-exact-03",
+            [
+                {"type": "USER_INPUT", "content": f"dispatch_id={att3['dispatch_id']}"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        rep_ok = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t3["task_id"],
+                "attempt_id": att3["attempt_id"],
+                "dispatch_id": att3["dispatch_id"],
+                "report_id": "rep-qa-exact-01",
+                "session_id": sess3["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha, "summary": "Hydrogen medium exact match"},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok3},
+        )
+        self.assertEqual(rep_ok.status_code, 200, rep_ok.text)
+        mv3 = rep_ok.json()["model_verification"]
+        self.assertTrue(mv3["family_matched"])
+        self.assertFalse(mv3["effort_deviation"])
+        self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(mv3["observed_effort"], "medium")
 
 
 if __name__ == "__main__":
