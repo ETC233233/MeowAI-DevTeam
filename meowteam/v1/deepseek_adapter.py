@@ -36,6 +36,7 @@ from .engine import EngineError, V1ControlEngine
 from .handoff import evaluate_param_verification
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
+_LAUNCHABLE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING")
 
 DSH_MODEL_MAP: dict[str, tuple[str, str]] = {
     # Canonical V1 model_id -> (dsh provider, dsh model slug)
@@ -345,14 +346,72 @@ class DeepSeekHarnessAdapter:
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
         self._runner = runner or subprocess.run
 
+    def _validate_launchable_attempt(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Verify attempt exists in V1ControlEngine, matches (task_id, attempt_id, dispatch_id, deepseek), and is launchable."""
+        try:
+            att = self.engine.get_attempt(attempt_id)
+        except EngineError:
+            return None, {
+                "allowed": False,
+                "gate": "attempt_state",
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt not found in V1 engine: {attempt_id}",
+            }
+        if str(att.get("task_id") or "") != task_id:
+            return None, {
+                "allowed": False,
+                "gate": "attempt_state",
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt task_id mismatch: {att.get('task_id')} != {task_id}",
+            }
+        if str(att.get("dispatch_id") or "") != dispatch_id:
+            return None, {
+                "allowed": False,
+                "gate": "attempt_state",
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt dispatch_id mismatch: {att.get('dispatch_id')} != {dispatch_id}",
+            }
+        if str(att.get("pool_id") or "") != "deepseek":
+            return None, {
+                "allowed": False,
+                "gate": "attempt_state",
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt pool_id {att.get('pool_id')} != deepseek",
+            }
+        status = str(att.get("status") or "").upper()
+        if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
+            return None, {
+                "allowed": False,
+                "gate": "attempt_state",
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": f"attempt {attempt_id} is in non-launchable state {status}",
+            }
+        return att, None
+
     def _check_v1_pool_only(
         self,
         *,
         task_id: str,
         attempt_id: str | None = None,
+        dispatch_id: str = "",
         allow_v1_override_id: str | None = None,
     ) -> dict[str, Any]:
         v1_pool = self.engine.get_pool_state("deepseek")
+        att: dict[str, Any] | None = None
+        if attempt_id:
+            att, att_err = self._validate_launchable_attempt(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
+            if att_err is not None:
+                return {**att_err, "v1_pool": v1_pool}
         eff = v1_pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {
@@ -362,12 +421,6 @@ class DeepSeekHarnessAdapter:
                 "reason": f"DeepSeek pool is {eff}",
                 "v1_pool": v1_pool,
             }
-        att: dict[str, Any] | None = None
-        if attempt_id:
-            try:
-                att = self.engine.get_attempt(attempt_id)
-            except EngineError:
-                att = None
         if eff == "UNKNOWN":
             eff_ov = (allow_v1_override_id or (att.get("override_id") if att else "") or "").strip()
             if not eff_ov:
@@ -459,6 +512,7 @@ class DeepSeekHarnessAdapter:
         v1_check = self._check_v1_pool_only(
             task_id=task_id,
             attempt_id=attempt_id,
+            dispatch_id=execution_id,
             allow_v1_override_id=allow_v1_override_id,
         )
         if not v1_check["allowed"]:
@@ -529,10 +583,11 @@ class DeepSeekHarnessAdapter:
                 "dispatch_id": dispatch_id,
             }
 
-        # 2. Check V1 pool state (slots/availability) before reserving
+        # 2. Validate launchable Attempt + V1 pool state BEFORE reserving local ledger or cash-pool budget!
         v1_check = self._check_v1_pool_only(
             task_id=task_id,
             attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
             allow_v1_override_id=override_id,
         )
         if not v1_check["allowed"]:
