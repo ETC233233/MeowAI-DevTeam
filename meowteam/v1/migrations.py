@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -257,12 +257,90 @@ ALTER TABLE cockpit_messages
     ADD COLUMN target_conversation_id TEXT NOT NULL DEFAULT '';
 """
 
+_MIGRATION_V6_SQL = """
+ALTER TABLE attempts
+    ADD COLUMN client_entrypoint TEXT NOT NULL DEFAULT '';
+ALTER TABLE attempts
+    ADD COLUMN observed_model TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE attempts
+    ADD COLUMN observed_effort TEXT NOT NULL DEFAULT 'UNKNOWN';
+ALTER TABLE attempts
+    ADD COLUMN observed_provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE attempts
+    ADD COLUMN param_verification_status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (
+        param_verification_status IN ('UNKNOWN', 'MATCHED', 'DEVIATED', 'MISMATCH')
+    );
+ALTER TABLE attempts
+    ADD COLUMN param_evidence_ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE attempts
+    ADD COLUMN handoff_id TEXT;
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    from_attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    from_session_id TEXT REFERENCES sessions(session_id),
+    from_external_session_ref TEXT NOT NULL DEFAULT '',
+    to_attempt_id TEXT REFERENCES attempts(attempt_id),
+    to_session_id TEXT REFERENCES sessions(session_id),
+    to_external_session_ref TEXT NOT NULL DEFAULT '',
+    trigger_reason TEXT NOT NULL CHECK (
+        trigger_reason IN (
+            'PHASE_COMPLETED',
+            'CONTEXT_LIMIT',
+            'CONSECUTIVE_FAILURES',
+            'REPO_EVIDENCE_CONFLICT',
+            'MODEL_OR_EFFORT_SWITCH'
+        )
+    ),
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'PENDING_RECONCILE',
+            'READY',
+            'RESUMED',
+            'CANCELLED'
+        )
+    ),
+    requested_model TEXT NOT NULL DEFAULT '',
+    requested_effort TEXT NOT NULL DEFAULT '',
+    requested_client_entrypoint TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL DEFAULT '',
+    candidate_commit_sha TEXT NOT NULL DEFAULT '',
+    packet_json TEXT NOT NULL,
+    packet_sha256 TEXT NOT NULL,
+    repo_confirmed_sha TEXT NOT NULL DEFAULT '',
+    repo_confirmed_at TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_handoffs_task ON handoffs(task_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_handoff_per_task
+    ON handoffs(task_id)
+    WHERE status IN ('PENDING_RECONCILE', 'READY');
+
+CREATE TABLE IF NOT EXISTS runner_stop_credentials (
+    credential_id TEXT PRIMARY KEY,
+    adapter_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    dispatch_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at REAL NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runner_stop_creds_attempt
+    ON runner_stop_credentials(attempt_id, dispatch_id);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
     (3, "p2_progress_summary_columns", _MIGRATION_V3_SQL),
     (4, "p2_reader_cursors_table", _MIGRATION_V4_SQL),
     (5, "p2_reply_to_source_columns", _MIGRATION_V5_SQL),
+    (6, "v1_client_handoff_and_param_audit", _MIGRATION_V6_SQL),
 )
 
 
