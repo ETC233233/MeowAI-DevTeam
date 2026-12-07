@@ -413,6 +413,15 @@ def build_v1_engine_routes(
         resolve_auth(r)
         return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
 
+    async def pool_sync_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        if sess is None and not bearer:
+            raise Problem(401, "未认证")
+        pool_id = r.path_params["pool_id"]
+        res = engine.sync_pool_from_observations(pool_id)
+        status_code = 200 if res.get("synced") else 409
+        return JSONResponse(res, status_code=status_code)
+
     async def overrides_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
         if r.method == "GET":
@@ -631,6 +640,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/qa/dispatch", qa_dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
         Route("/api/v1/engine/pools/{pool_id}", pool_state_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/pools/{pool_id}/sync", pool_sync_endpoint, methods=["POST"]),
         Route("/api/v1/engine/overrides", overrides_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/events", events_endpoint, methods=["GET"]),
         Route("/api/v1/engine/tasks/{task_id}/approve-merge", approve_merge_endpoint, methods=["POST"]),
