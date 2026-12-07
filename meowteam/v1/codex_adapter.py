@@ -387,8 +387,6 @@ class CodexCliAdapter:
         override_id: str | None = None,
         allow_readonly_shell: bool = False,
         timeout_seconds: float = 120.0,
-        session_id: str | None = None,
-        session_token: str | None = None,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
         req_caps: list[str] = ["active_wake", "select_model", "select_effort"]
@@ -525,17 +523,22 @@ class CodexCliAdapter:
             evidence_ref=ev["evidence_ref"],
             source="codex_cli_adapter",
         )
-        # Record server-trusted adapter stop confirmation ONLY when codex.exe cleanly exited (rc=0)
+        # Platform-controlled runner issues a scoped credential (never exposed to codex.exe child)
+        # and records stop confirmation ONLY after observing managed subprocess exit (rc=0)
         stop_conf: dict[str, Any] | None = None
         if proc.returncode == 0:
+            stop_cred = self.engine.issue_runner_stop_credential(
+                adapter_id="codex_cli_adapter",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
             stop_conf = self.engine.record_attempt_stop_confirmation(
                 attempt_id=attempt_id,
                 dispatch_id=dispatch_id,
                 client_state="STOPPED",
                 evidence_ref=f"codex-exit://{observed_thread_id or attempt_id}#rc={proc.returncode}",
-                session_id=session_id,
-                session_token=session_token,
-                adapter_source="codex_cli_adapter",
+                adapter_token=stop_cred["adapter_token"],
             )
         return {
             "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
