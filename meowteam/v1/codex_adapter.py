@@ -303,7 +303,7 @@ def build_codex_exec_command(
                 "-c",
                 f'{server}.env_vars=["{codex_wake.TOKEN_NAME}"]',
                 "-c",
-                f'{server}.enabled_tools=["claim_task","submit_report"]',
+                f'{server}.enabled_tools=["claim_task","request_decision","submit_report"]',
                 "-c",
                 f"{server}.required=true",
             ]
@@ -387,6 +387,8 @@ class CodexCliAdapter:
         override_id: str | None = None,
         allow_readonly_shell: bool = False,
         timeout_seconds: float = 120.0,
+        session_id: str | None = None,
+        session_token: str | None = None,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
         req_caps: list[str] = ["active_wake", "select_model", "select_effort"]
@@ -523,6 +525,18 @@ class CodexCliAdapter:
             evidence_ref=ev["evidence_ref"],
             source="codex_cli_adapter",
         )
+        # Record server-trusted adapter stop confirmation ONLY when codex.exe cleanly exited (rc=0)
+        stop_conf: dict[str, Any] | None = None
+        if proc.returncode == 0:
+            stop_conf = self.engine.record_attempt_stop_confirmation(
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                client_state="STOPPED",
+                evidence_ref=f"codex-exit://{observed_thread_id or attempt_id}#rc={proc.returncode}",
+                session_id=session_id,
+                session_token=session_token,
+                adapter_source="codex_cli_adapter",
+            )
         return {
             "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
             "dispatched": True,
@@ -533,6 +547,7 @@ class CodexCliAdapter:
             "launch": rec,
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],
+            "stop_confirmation": stop_conf,
         }
 
     def reconcile_after_restart(self) -> list[dict[str, Any]]:
