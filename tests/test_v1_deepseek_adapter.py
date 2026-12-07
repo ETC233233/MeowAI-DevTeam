@@ -299,19 +299,15 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
             requested_client_entrypoint="deepseek_harness_headless",
         )
         self.assertEqual(ho_req["handoff"]["status"], "PENDING_RECONCILE")
+        self.assertIsNotNone(r1["stop_confirmation"])
+        self.assertTrue(r1["stop_confirmation"]["confirmed"])
         self.engine.reconcile_handoff_source(
             actor="owner",
             handoff_id=ho_req["handoff"]["handoff_id"],
             resolution="CANCELLED_SAFE_CHECKPOINT",
             reason="phase 1 checkpoint confirmed",
             candidate_commit_sha="base1111",
-            stop_confirmation={
-                "attempt_id": att1["attempt_id"],
-                "dispatch_id": att1["dispatch_id"],
-                "client_state": "STOPPED",
-                "verified_by": "deepseek_harness_adapter",
-                "evidence_ref": f"dsh-exit://{r1['external_session_id']}#rc={r1['exit_code']}",
-            },
+            stop_evidence_event_id=r1["stop_confirmation"]["stop_evidence_event_id"],
         )
         resumed = self.engine.resume_handoff(
             actor="owner",

@@ -387,6 +387,8 @@ class DeepSeekHarnessAdapter:
         override_id: str | None = None,
         webhook_trigger_file: Path | None = None,
         timeout_seconds: float = 120.0,
+        session_id: str | None = None,
+        session_token: str | None = None,
     ) -> dict[str, Any]:
         """Gate-checked, persistently deduplicated DeepSeek Harness trigger."""
         req_caps: list[str] = ["active_wake", "select_model"]
@@ -560,6 +562,18 @@ class DeepSeekHarnessAdapter:
             evidence_ref=ev["evidence_ref"],
             source="deepseek_harness_adapter",
         )
+        # 5. Record server-trusted adapter stop confirmation ONLY when subprocess cleanly exited (rc=0)
+        stop_conf: dict[str, Any] | None = None
+        if proc.returncode == 0:
+            stop_conf = self.engine.record_attempt_stop_confirmation(
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                client_state="STOPPED",
+                evidence_ref=f"dsh-exit://{observed_session_id or attempt_id}#rc={proc.returncode}",
+                session_id=session_id,
+                session_token=session_token,
+                adapter_source="deepseek_harness_adapter",
+            )
         return {
             "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
             "dispatched": True,
@@ -569,6 +583,7 @@ class DeepSeekHarnessAdapter:
             "launch": rec,
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],
+            "stop_confirmation": stop_conf,
         }
 
     def reconcile_after_restart(self) -> list[dict[str, Any]]:
