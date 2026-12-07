@@ -325,16 +325,22 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
         self.assertEqual(early.status_code, 409)
         self.assertEqual(early.json()["code"], "HANDOFF_RECONCILE_REQUIRED")
 
-        # Trusted adapter records stop confirmation first; reconcile references ONLY its server-stored event_id
+        # Platform-controlled local runner holds a scoped stop credential and records stop ONLY after observing exit
+        stop_cred = eng.issue_runner_stop_credential(
+            adapter_id="antigravity_agentapi",
+            task_id=tid,
+            attempt_id=att1["attempt_id"],
+            dispatch_id=att1["dispatch_id"],
+        )
         stop_ev = eng.record_attempt_stop_confirmation(
             attempt_id=att1["attempt_id"],
             dispatch_id=att1["dispatch_id"],
-            session_id=old_sess["session_id"],
             client_state="STOPPED",
             evidence_ref="fixture://stop/ext-sess-old-01",
-            adapter_source="antigravity_agentapi",
+            adapter_token=stop_cred["adapter_token"],
         )
         self.assertTrue(stop_ev["confirmed"])
+        self.assertEqual(stop_ev["verified_by"], "antigravity_agentapi")
         rec = self.hub.post(
             f"/api/v1/engine/handoffs/{ho['handoff_id']}/reconcile",
             json={
@@ -524,7 +530,6 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
             json={
                 "dispatch_id": att1["dispatch_id"],
-                "session_id": old_sess["session_id"],
                 "client_state": "STOPPED",
                 "evidence_ref": "fixture://forged/cookie",
             },
@@ -532,37 +537,133 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
         )
         self.assertEqual(forged_cookie_stop.status_code, 403, forged_cookie_stop.text)
 
-        # 3. Bearer call WITHOUT matching bound session token CANNOT forge stop-confirmation (403 SESSION_MISMATCH)
+        # 3. Normal Owner/Leader Bearer token CANNOT self-issue stop confirmation (403)
         forged_bearer_stop = self.hub.post(
             f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
             json={
                 "dispatch_id": att1["dispatch_id"],
-                "session_id": old_sess["session_id"],
                 "client_state": "STOPPED",
-                "evidence_ref": "fixture://forged/no-session-token",
+                "evidence_ref": "fixture://forged/owner-bearer",
             },
             headers=self._owner_headers(),
         )
         self.assertEqual(forged_bearer_stop.status_code, 403, forged_bearer_stop.text)
-        self.assertEqual(forged_bearer_stop.json()["code"], "SESSION_MISMATCH")
 
-        # 4. Adapter reporting ACTIVE / UNKNOWN / CANCEL_REQUESTED does NOT create attempt.stop_confirmed
+        # Even stuffing Owner Bearer into X-Meow-Adapter-Token is rejected (403 ADAPTER_AUTH_REQUIRED)
+        forged_owner_as_adapter = self.hub.post(
+            f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
+            json={
+                "dispatch_id": att1["dispatch_id"],
+                "client_state": "STOPPED",
+                "evidence_ref": "fixture://forged/owner-as-adapter",
+            },
+            headers={"Origin": ORIGIN, "X-Meow-Adapter-Token": OWNER_TOKEN},
+        )
+        self.assertEqual(forged_owner_as_adapter.status_code, 403, forged_owner_as_adapter.text)
+        self.assertEqual(forged_owner_as_adapter.json()["code"], "ADAPTER_AUTH_REQUIRED")
+
+        # 4. Original worker session token CANNOT self-attest process stop (in ANY header combination -> 403)!
+        for sess_hdrs in (
+            {**self._owner_headers(), "X-Session-Token": real_sess_tok},
+            {"Origin": ORIGIN, "Authorization": f"Bearer {real_sess_tok}"},
+            {"Origin": ORIGIN, "X-Meow-Adapter-Token": real_sess_tok},
+            {"Origin": ORIGIN, "Authorization": f"Adapter {real_sess_tok}"},
+        ):
+            forged_sess_stop = self.hub.post(
+                f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
+                json={
+                    "dispatch_id": att1["dispatch_id"],
+                    "client_state": "STOPPED",
+                    "evidence_ref": "fixture://forged/session-self-attest",
+                },
+                headers=sess_hdrs,
+            )
+            self.assertEqual(forged_sess_stop.status_code, 403, forged_sess_stop.text)
+
+        # 5. Caller CANNOT supply `adapter_source` in payload (422 StrictModel rejection, even with valid adapter cred!)
+        att1_cred = eng.issue_runner_stop_credential(
+            adapter_id="antigravity_agentapi",
+            task_id=tid,
+            attempt_id=att1["attempt_id"],
+            dispatch_id=att1["dispatch_id"],
+        )
+        forged_source_field = self.hub.post(
+            f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
+            json={
+                "dispatch_id": att1["dispatch_id"],
+                "client_state": "STOPPED",
+                "evidence_ref": "fixture://forged/source-field",
+                "adapter_source": "codex_cli_adapter",
+            },
+            headers={"Origin": ORIGIN, "X-Meow-Adapter-Token": att1_cred["adapter_token"]},
+        )
+        self.assertEqual(forged_source_field.status_code, 422, forged_source_field.text)
+
+        # 6. Unbound Attempt (session_id IS NULL) STILL rejects Owner Bearer, bogus token, AND cross-task adapter cred!
+        t_unbound = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Unbound attempt stop guard", "repo_ref": "sample", "base_sha": "base9902"},
+            headers=self._owner_headers(),
+        ).json()
+        now_iso = eng._now_iso()
+        unbound_att_id = "att-unbound-guard-01"
+        with eng._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO attempts(
+                    attempt_id, task_id, session_id, dispatch_id, request_hash,
+                    pool_id, model_id, effort, status, cancel_requested,
+                    workspace_path, lease_expires_at, infra_heartbeat_at,
+                    client_entrypoint, created_at, updated_at
+                ) VALUES (?, ?, NULL, 'disp-unbound-guard-01', 'hash-unbound-01', 'work_codex', 'gpt-6.2-sol', 'medium', 'DISPATCHING', 0, '', ?, ?, 'codex_cli_exec', ?, ?)
+                """,
+                (unbound_att_id, t_unbound["task_id"], eng._now() + 300, eng._now(), now_iso, now_iso),
+            )
+            conn.execute("UPDATE tasks SET active_attempt_id=?, updated_at=? WHERE task_id=?", (unbound_att_id, now_iso, t_unbound["task_id"]))
+        self.assertIsNone(eng.get_attempt(unbound_att_id)["session_id"])
+
+        # 6a. Normal Owner Bearer rejected on unbound attempt
+        unbound_bearer = self.hub.post(
+            f"/api/v1/engine/attempts/{unbound_att_id}/stop-confirmation",
+            json={
+                "dispatch_id": "disp-unbound-guard-01",
+                "client_state": "STOPPED",
+                "evidence_ref": "fixture://forged/unbound-bearer",
+            },
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(unbound_bearer.status_code, 403, unbound_bearer.text)
+
+        # 6b. Cross-task/cross-attempt adapter credential (issued for att1) rejected on unbound_att (403 ADAPTER_SCOPE_MISMATCH)
+        unbound_wrong_scope = self.hub.post(
+            f"/api/v1/engine/attempts/{unbound_att_id}/stop-confirmation",
+            json={
+                "dispatch_id": "disp-unbound-guard-01",
+                "client_state": "STOPPED",
+                "evidence_ref": "fixture://forged/cross-scope",
+            },
+            headers={"Origin": ORIGIN, "X-Meow-Adapter-Token": att1_cred["adapter_token"]},
+        )
+        self.assertEqual(unbound_wrong_scope.status_code, 403, unbound_wrong_scope.text)
+        self.assertEqual(unbound_wrong_scope.json()["code"], "ADAPTER_SCOPE_MISMATCH")
+
+        # 7. Real scoped adapter reporting ACTIVE / UNKNOWN / CANCEL_REQUESTED does NOT create attempt.stop_confirmed
         for non_stop in ("ACTIVE", "UNKNOWN", "CANCEL_REQUESTED"):
             r_ns = self.hub.post(
                 f"/api/v1/engine/attempts/{att1['attempt_id']}/stop-confirmation",
                 json={
                     "dispatch_id": att1["dispatch_id"],
-                    "session_id": old_sess["session_id"],
                     "client_state": non_stop,
                     "evidence_ref": f"fixture://probe/{non_stop.lower()}",
                 },
-                headers={**self._owner_headers(), "X-Session-Token": real_sess_tok},
+                headers={"Origin": ORIGIN, "X-Meow-Adapter-Token": att1_cred["adapter_token"]},
             )
             self.assertEqual(r_ns.status_code, 200)
             self.assertFalse(r_ns.json()["confirmed"])
             self.assertIsNone(r_ns.json()["stop_evidence_event_id"])
+            self.assertEqual(r_ns.json()["verified_by"], "antigravity_agentapi")
 
-        # 5. Calling /reconcile with NO stop event or with a non-stop/fabricated event ID is rejected (409 SOURCE_STOP_UNCONFIRMED)
+        # 8. Calling /reconcile with NO stop event or with a non-stop/fabricated event ID is rejected (409 SOURCE_STOP_UNCONFIRMED)
         dispatched_ev_id = eng.list_events(task_id=tid)[-1]["event_id"]
         for bad_ev_id in ("", "ev-nonexistent-999", dispatched_ev_id):
             res = self.hub.post(
@@ -628,18 +729,24 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             headers=self._owner_headers(),
         ).json()["handoff"]
 
+        # Real platform-issued adapter credential scoped to (t1, att_a1, dispatch_id) derives adapter identity strictly from token
+        cred_a1 = eng.issue_runner_stop_credential(
+            adapter_id="codex_cli_adapter",
+            task_id=t1["task_id"],
+            attempt_id=att_a1["attempt_id"],
+            dispatch_id=att_a1["dispatch_id"],
+        )
         stop_rec = self.hub.post(
             f"/api/v1/engine/attempts/{att_a1['attempt_id']}/stop-confirmation",
             json={
                 "dispatch_id": att_a1["dispatch_id"],
-                "session_id": sess_a1["session_id"],
                 "client_state": "STOPPED",
                 "evidence_ref": "fixture://pid-exit/0",
-                "adapter_source": "codex_cli_adapter",
             },
-            headers={**self._owner_headers(), "X-Session-Token": sess_tok_a},
+            headers={"Origin": ORIGIN, "X-Meow-Adapter-Token": cred_a1["adapter_token"]},
         )
         self.assertEqual(stop_rec.status_code, 200, stop_rec.text)
+        self.assertEqual(stop_rec.json()["verified_by"], "codex_cli_adapter")
         stop_ev_id = stop_rec.json()["stop_evidence_event_id"]
         self.assertTrue(stop_ev_id)
 

@@ -2280,6 +2280,78 @@ class V1ControlEngine:
             "from_attempt": self._attempt_dict(att_after),
         }
 
+    def issue_runner_stop_credential(
+        self,
+        *,
+        adapter_id: str,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        ttl_seconds: float = 3600.0,
+    ) -> dict[str, Any]:
+        """Internal platform-only API issuing a scoped stop-attestation credential for a supervised runner."""
+        clean_adapter = _clean_text(adapter_id, "adapter_id", max_len=64)
+        if clean_adapter not in TRUSTED_STOP_SOURCES:
+            self._audit_rejection(
+                code="UNTRUSTED_STOP_SOURCE",
+                detail=f"untrusted adapter_id for runner stop credential: {clean_adapter}",
+                source=clean_adapter,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
+            raise EngineError(403, "UNTRUSTED_STOP_SOURCE", f"来源 {clean_adapter} 无权签发停写适配器凭据")
+        clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        if ttl_seconds <= 0 or ttl_seconds > 86400:
+            raise EngineError(422, "INVALID_REQUEST", "ttl_seconds must be within (0, 86400]")
+
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        expires_at = now + float(ttl_seconds)
+        cred_id = f"rsc-{uuid4().hex[:24]}"
+        adapter_token = f"meow_adapter_{secrets.token_urlsafe(32)}"
+        token_hash = hashlib.sha256(adapter_token.encode("utf-8")).hexdigest()
+
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
+                (attempt_id, task_id, clean_did),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found for runner stop credential scope")
+            conn.execute(
+                """
+                INSERT INTO runner_stop_credentials(
+                    credential_id, adapter_id, task_id, attempt_id, dispatch_id,
+                    token_hash, expires_at, revoked_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (cred_id, clean_adapter, task_id, attempt_id, clean_did, token_hash, expires_at, now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.stop_credential_issued",
+                source=clean_adapter,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=clean_did,
+                payload_summary={
+                    "credential_id": cred_id,
+                    "adapter_id": clean_adapter,
+                    "expires_at": expires_at,
+                },
+            )
+        return {
+            "credential_id": cred_id,
+            "adapter_id": clean_adapter,
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "dispatch_id": clean_did,
+            "adapter_token": adapter_token,
+            "expires_at": expires_at,
+        }
+
     def record_attempt_stop_confirmation(
         self,
         *,
@@ -2287,94 +2359,147 @@ class V1ControlEngine:
         dispatch_id: str,
         client_state: str,
         evidence_ref: str,
-        session_id: str | None = None,
-        session_token: str | None = None,
-        adapter_source: str = "bridge_adapter",
+        adapter_token: str,
     ) -> dict[str, Any]:
-        """Record a server-verified adapter stop confirmation for `(attempt_id, dispatch_id, session_id)`."""
-        clean_src = _clean_text(adapter_source, "adapter_source", max_len=64)
-        if clean_src not in TRUSTED_STOP_SOURCES:
-            self._audit_rejection(
-                code="UNTRUSTED_STOP_SOURCE",
-                detail=f"untrusted stop confirmation source: {clean_src}",
-                source=clean_src,
-                attempt_id=attempt_id,
-                dispatch_id=dispatch_id,
-            )
-            raise EngineError(403, "UNTRUSTED_STOP_SOURCE", f"来源 {clean_src} 无权写入可信停写确认")
-
+        """Record a platform-verified runner stop confirmation; adapter identity is derived strictly from `adapter_token`."""
         clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
         clean_state = _clean_text(client_state, "client_state", max_len=32).upper()
         clean_ev = _clean_text(evidence_ref, "evidence_ref", max_len=500)
+        supplied_tok = (adapter_token or "").strip()
         now = self._now()
 
-        with self._tx() as conn:
-            att = conn.execute(
-                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
-                (attempt_id, clean_did),
-            ).fetchone()
-            if att is None:
-                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
-
-            bound_sid = str(att["session_id"] or "").strip()
-            if bound_sid:
-                if not session_id or session_id.strip() != bound_sid:
-                    raise EngineError(403, "SESSION_MISMATCH", "停止确认缺少或错配原 Attempt 绑定的 session_id")
-                srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (bound_sid,)).fetchone()
-                if srow is None:
-                    raise EngineError(403, "SESSION_MISMATCH", "原 Attempt 绑定会话不存在")
-                if srow["session_token_hash"]:
-                    supplied_tok = (session_token or "").strip()
-                    supplied_hash = hashlib.sha256(supplied_tok.encode("utf-8")).hexdigest() if supplied_tok else ""
-                    if not supplied_tok or not secrets.compare_digest(supplied_hash, str(srow["session_token_hash"])):
-                        raise EngineError(403, "SESSION_MISMATCH", "停止确认缺少有效的原会话令牌，拒绝伪造停写证据")
-                    if srow["token_expires_at"] is not None and float(srow["token_expires_at"]) <= now:
-                        raise EngineError(403, "SESSION_MISMATCH", "原会话令牌已过期")
-
-            if clean_state != "STOPPED":
-                ev_id = self._append_event(
-                    conn,
-                    event_type="attempt.stop_unconfirmed",
-                    source=clean_src,
-                    task_id=att["task_id"],
-                    attempt_id=attempt_id,
-                    session_id=att["session_id"],
-                    dispatch_id=clean_did,
-                    evidence_ref=clean_ev,
-                    payload_summary={"client_state": clean_state, "verified_by": clean_src},
-                )
-                return {
-                    "confirmed": False,
-                    "client_state": clean_state,
-                    "stop_evidence_event_id": None,
-                    "audit_event_id": ev_id,
-                }
-
-            ev_id = self._append_event(
-                conn,
-                event_type="attempt.stop_confirmed",
-                source=clean_src,
-                task_id=att["task_id"],
+        if not supplied_tok:
+            self._audit_rejection(
+                code="ADAPTER_AUTH_REQUIRED",
+                detail="missing dedicated runner adapter stop credential",
+                source="unauthenticated",
                 attempt_id=attempt_id,
-                session_id=att["session_id"],
                 dispatch_id=clean_did,
-                evidence_ref=clean_ev,
-                payload_summary={
-                    "client_state": "STOPPED",
-                    "verified_by": clean_src,
-                    "evidence_ref": clean_ev,
-                },
             )
-        return {
-            "confirmed": True,
-            "client_state": "STOPPED",
-            "stop_evidence_event_id": ev_id,
-            "attempt_id": attempt_id,
-            "dispatch_id": clean_did,
-            "session_id": bound_sid or None,
-            "verified_by": clean_src,
-            "evidence_ref": clean_ev,
-        }
+            raise EngineError(
+                403,
+                "ADAPTER_AUTH_REQUIRED",
+                "停写确认必须使用受平台签发的独立适配器凭据；普通 Bearer、浏览器会话及原会话令牌均不可签发停写证明",
+            )
+
+        supplied_hash = hashlib.sha256(supplied_tok.encode("utf-8")).hexdigest()
+        reject_audit: tuple[int, str, str, str, str | None, str] | None = None
+        result_payload: dict[str, Any] | None = None
+        with self._tx() as conn:
+            cred = conn.execute(
+                "SELECT * FROM runner_stop_credentials WHERE token_hash=?",
+                (supplied_hash,),
+            ).fetchone()
+            if (
+                cred is None
+                or not secrets.compare_digest(supplied_hash, str(cred["token_hash"]))
+                or cred["revoked_at"] is not None
+                or float(cred["expires_at"]) <= now
+                or str(cred["adapter_id"]) not in TRUSTED_STOP_SOURCES
+            ):
+                reject_audit = (
+                    403,
+                    "ADAPTER_AUTH_REQUIRED",
+                    "独立适配器停写凭据无效、已过期或不属于受信任适配器；拒绝由普通 Bearer/原会话令牌自签停写证明",
+                    "untrusted_caller",
+                    None,
+                    "invalid, expired, or non-adapter stop credential rejected",
+                )
+            else:
+                verified_adapter = str(cred["adapter_id"])
+                cred_id = str(cred["credential_id"])
+
+                att = conn.execute(
+                    "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                    (attempt_id, clean_did),
+                ).fetchone()
+                if att is None:
+                    raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+
+                # Enforce strict (task_id, attempt_id, dispatch_id) scope match for BOTH bound and unbound attempts!
+                if (
+                    str(cred["task_id"]) != str(att["task_id"])
+                    or str(cred["attempt_id"]) != str(att["attempt_id"])
+                    or str(cred["dispatch_id"]) != str(att["dispatch_id"])
+                ):
+                    reject_audit = (
+                        403,
+                        "ADAPTER_SCOPE_MISMATCH",
+                        "适配器停写凭据与目标 (task_id, attempt_id, dispatch_id) 范围不匹配",
+                        verified_adapter,
+                        str(att["task_id"]),
+                        (
+                            f"adapter credential {cred_id} scoped to ({cred['task_id']}, {cred['attempt_id']}, {cred['dispatch_id']}) "
+                            f"rejected for ({att['task_id']}, {attempt_id}, {clean_did})"
+                        ),
+                    )
+                elif clean_state != "STOPPED":
+                    ev_id = self._append_event(
+                        conn,
+                        event_type="attempt.stop_unconfirmed",
+                        source=verified_adapter,
+                        task_id=att["task_id"],
+                        attempt_id=attempt_id,
+                        session_id=att["session_id"],
+                        dispatch_id=clean_did,
+                        evidence_ref=clean_ev,
+                        payload_summary={
+                            "client_state": clean_state,
+                            "verified_by": verified_adapter,
+                            "credential_id": cred_id,
+                        },
+                    )
+                    result_payload = {
+                        "confirmed": False,
+                        "client_state": clean_state,
+                        "stop_evidence_event_id": None,
+                        "audit_event_id": ev_id,
+                        "verified_by": verified_adapter,
+                        "credential_id": cred_id,
+                    }
+                else:
+                    ev_id = self._append_event(
+                        conn,
+                        event_type="attempt.stop_confirmed",
+                        source=verified_adapter,
+                        task_id=att["task_id"],
+                        attempt_id=attempt_id,
+                        session_id=att["session_id"],
+                        dispatch_id=clean_did,
+                        evidence_ref=clean_ev,
+                        payload_summary={
+                            "client_state": "STOPPED",
+                            "verified_by": verified_adapter,
+                            "credential_id": cred_id,
+                            "evidence_ref": clean_ev,
+                        },
+                    )
+                    result_payload = {
+                        "confirmed": True,
+                        "client_state": "STOPPED",
+                        "stop_evidence_event_id": ev_id,
+                        "credential_id": cred_id,
+                        "task_id": str(att["task_id"]),
+                        "attempt_id": attempt_id,
+                        "dispatch_id": clean_did,
+                        "session_id": str(att["session_id"] or "").strip() or None,
+                        "verified_by": verified_adapter,
+                        "evidence_ref": clean_ev,
+                    }
+
+        if reject_audit is not None:
+            status_code, code, user_msg, src, tid, detail = reject_audit
+            self._audit_rejection(
+                code=code,
+                detail=detail,
+                source=src,
+                task_id=tid,
+                attempt_id=attempt_id,
+                dispatch_id=clean_did,
+            )
+            raise EngineError(status_code, code, user_msg)
+        assert result_payload is not None
+        return result_payload
 
     def reconcile_handoff_source(
         self,
@@ -2453,6 +2578,23 @@ class V1ControlEngine:
                         ev_payload = {}
                     bound_sid = str(att["session_id"] or "").strip()
                     ev_sid = str(ev_row["session_id"] or "").strip()
+                    ev_cred_id = str(ev_payload.get("credential_id") or "").strip()
+                    cred_row = (
+                        conn.execute(
+                            "SELECT * FROM runner_stop_credentials WHERE credential_id=?",
+                            (ev_cred_id,),
+                        ).fetchone()
+                        if ev_cred_id
+                        else None
+                    )
+                    cred_ok = (
+                        cred_row is not None
+                        and cred_row["revoked_at"] is None
+                        and str(cred_row["adapter_id"]) == str(ev_row["source"])
+                        and str(cred_row["task_id"]) == str(ho["task_id"])
+                        and str(cred_row["attempt_id"]) == from_att_id
+                        and str(cred_row["dispatch_id"]) == str(att["dispatch_id"])
+                    )
                     ev_valid = (
                         str(ev_row["event_type"]) == "attempt.stop_confirmed"
                         and str(ev_row["source"]) in TRUSTED_STOP_SOURCES
@@ -2462,6 +2604,7 @@ class V1ControlEngine:
                         and (not bound_sid or ev_sid == bound_sid)
                         and str(ev_payload.get("client_state") or "").upper() == "STOPPED"
                         and bool(str(ev_row["evidence_ref"] or "").strip())
+                        and cred_ok
                     )
 
                 if not ev_valid:

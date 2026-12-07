@@ -318,6 +318,20 @@ CREATE INDEX IF NOT EXISTS idx_handoffs_task ON handoffs(task_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_handoff_per_task
     ON handoffs(task_id)
     WHERE status IN ('PENDING_RECONCILE', 'READY');
+
+CREATE TABLE IF NOT EXISTS runner_stop_credentials (
+    credential_id TEXT PRIMARY KEY,
+    adapter_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    dispatch_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at REAL NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runner_stop_creds_attempt
+    ON runner_stop_credentials(attempt_id, dispatch_id);
 """
 
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (

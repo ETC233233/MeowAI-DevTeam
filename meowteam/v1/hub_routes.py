@@ -118,8 +118,6 @@ class V1AttemptStopConfirmInput(StrictModel):
     dispatch_id: str = Field(min_length=1, max_length=128)
     client_state: str = Field(min_length=1, max_length=32)
     evidence_ref: str = Field(min_length=1, max_length=500)
-    session_id: str | None = Field(default=None, max_length=64)
-    adapter_source: str = Field(default="bridge_adapter", min_length=1, max_length=64)
 
 
 class V1HandoffReconcileInput(StrictModel):
@@ -551,19 +549,26 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=status_code)
 
     async def attempt_stop_confirmation_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        if sess is not None or not bearer:
-            raise Problem(403, "停写确认入口仅接受已认证 Bridge/Adapter 令牌，禁止浏览器会话自填")
+        # Strictly require a dedicated platform-issued runner adapter credential.
+        # Normal Owner/Leader Bearer tokens, browser cookies, and worker session tokens are NEVER accepted.
+        adapter_token = r.headers.get("x-meow-adapter-token", "").strip()
+        if not adapter_token:
+            auth_hdr = r.headers.get("authorization", "").strip()
+            scheme, _, tok = auth_hdr.partition(" ")
+            if scheme.lower() == "adapter" and tok.strip():
+                adapter_token = tok.strip()
+        if not adapter_token:
+            raise Problem(
+                403,
+                "停写确认入口仅接受独立平台适配器凭据（X-Meow-Adapter-Token / Authorization: Adapter）；禁止普通 Bearer、浏览器会话或原会话令牌签发",
+            )
         body = await payload(r, V1AttemptStopConfirmInput)
-        session_token = r.headers.get("x-session-token", "").strip() or None
         res = engine.record_attempt_stop_confirmation(
             attempt_id=r.path_params["attempt_id"],
             dispatch_id=body.dispatch_id,
             client_state=body.client_state,
             evidence_ref=body.evidence_ref,
-            session_id=body.session_id,
-            session_token=session_token,
-            adapter_source=body.adapter_source,
+            adapter_token=adapter_token,
         )
         return JSONResponse(res, status_code=200)
 
