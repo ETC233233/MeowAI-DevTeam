@@ -1244,6 +1244,100 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertTrue(r_ok.json()["model_verification"]["sha_matched"])
         self.assertFalse(r_ok.json()["model_verification"]["effort_deviation"])
 
+    def test_dispatch_marker_exact_match_rejects_prefix_collision(self) -> None:
+        from meowteam.v1.qa_evidence import inspect_dispatch_execution_model
+
+        # Direct unit check: transcript contains ONLY `dispatch_id=qa-10`, never `qa-1`
+        self._write_transcript_records(
+            "conv-qa-prefix-01",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": "MeowAI QA task dispatch_id=qa-10 please inspect."},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        miss = inspect_dispatch_execution_model(
+            brain_dir=self.brain_dir,
+            conversation_id="conv-qa-prefix-01",
+            dispatch_id="qa-1",
+        )
+        self.assertFalse(miss["marker_found"])
+        self.assertFalse(miss["evidence_found"])
+        self.assertEqual(miss["observed_models"], [])
+
+        hit = inspect_dispatch_execution_model(
+            brain_dir=self.brain_dir,
+            conversation_id="conv-qa-prefix-01",
+            dispatch_id="qa-10",
+        )
+        self.assertTrue(hit["marker_found"])
+        self.assertTrue(hit["evidence_found"])
+        self.assertEqual(hit["primary_model"], "gemini-4-hydrogen-medium")
+
+        # Also check stop boundary: `qa-1` followed later by `qa-10` must NOT leak `qa-10`'s models into `qa-1`
+        self._write_transcript_records(
+            "conv-qa-prefix-02",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": "MeowAI QA task dispatch_id=qa-1"},
+                {"type": "SYSTEM_MESSAGE", "content": "MeowAI QA task dispatch_id=qa-10"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        scoped_miss = inspect_dispatch_execution_model(
+            brain_dir=self.brain_dir,
+            conversation_id="conv-qa-prefix-02",
+            dispatch_id="qa-1",
+        )
+        self.assertTrue(scoped_miss["marker_found"])
+        self.assertFalse(scoped_miss["evidence_found"])
+        self.assertEqual(scoped_miss["observed_models"], [])
+
+        # End-to-end HTTP check: dispatch_id=<att_did> must NOT match transcript containing `<att_did>0`
+        t = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Prefix collision QA gate", "repo_ref": "sample", "base_sha": self.candidate_sha},
+            headers=self._owner_headers(),
+        ).json()
+        ov = self._grant_override(t["task_id"])
+        d = self.hub.post(
+            "/api/v1/engine/qa/dispatch",
+            json={
+                "task_id": t["task_id"],
+                "target_commit_sha": self.candidate_sha,
+                "model": "gemini-hydrogen",
+                "effort": "medium",
+                "override_id": ov,
+                "conversation_id": "conv-qa-prefix-http",
+            },
+            headers=self._owner_headers("m1-qa-prefix-http"),
+        ).json()
+        att = d["attempt"]
+        sess = d["bridge_dispatch"]["session"]
+        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+
+        self._write_transcript_records(
+            "conv-qa-prefix-http",
+            [
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att['dispatch_id']}0"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+            ],
+        )
+        r_coll = self.bridge.post(
+            "/api/v1/bridge/report",
+            json={
+                "task_id": t["task_id"],
+                "attempt_id": att["attempt_id"],
+                "dispatch_id": att["dispatch_id"],
+                "report_id": "rep-prefix-coll-01",
+                "session_id": sess["session_id"],
+                "event_type": "QA_PASSED",
+                "commit_sha": self.candidate_sha,
+                "payload": {"verdict": "PASSED", "checked_sha": self.candidate_sha},
+            },
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": tok},
+        )
+        self.assertEqual(r_coll.status_code, 202, r_coll.text)
+        self.assertEqual(r_coll.json()["code"], "QA_EVIDENCE_PENDING")
+
 
 if __name__ == "__main__":
     unittest.main()

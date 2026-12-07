@@ -15,7 +15,7 @@ import re
 from typing import Any
 
 _SAFE_CONV_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
-_DISPATCH_ID_MARKER_RE = re.compile(r"dispatch_id=([A-Za-z0-9._-]+)")
+_DISPATCH_ID_MARKER_RE = re.compile(r"(?<![A-Za-z0-9_])dispatch_id=([A-Za-z0-9._-]+)")
 
 
 def default_agy_brain_dir() -> Path:
@@ -102,13 +102,15 @@ def inspect_dispatch_execution_model(
         if isinstance(obj, dict):
             records.append(obj)
 
-    # Strictly require explicit `dispatch_id=<dispatch_id>` prompt marker (`USER_INPUT` or `SYSTEM_MESSAGE`).
-    # NEVER fall back to timestamp windows when this marker is missing!
-    target_marker = f"dispatch_id={did}"
+    # Strictly require an exact `dispatch_id=<dispatch_id>` token match (`USER_INPUT` or `SYSTEM_MESSAGE`).
+    # Extract the complete ID before comparing so prefix collisions (e.g. `qa-1` vs `qa-10`) never match,
+    # and NEVER fall back to timestamp windows when the marker is missing.
     start_idx = -1
     for i, rec in enumerate(records):
-        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE") and target_marker in str(rec.get("content") or ""):
-            start_idx = i
+        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            extracted = _DISPATCH_ID_MARKER_RE.findall(str(rec.get("content") or ""))
+            if did in extracted:
+                start_idx = i
 
     if start_idx < 0:
         return empty
@@ -116,8 +118,8 @@ def inspect_dispatch_execution_model(
     scoped_models: list[str] = []
     for rec in records[start_idx + 1 :]:
         if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
-            m = _DISPATCH_ID_MARKER_RE.search(str(rec.get("content") or ""))
-            if m and m.group(1) != did:
+            extracted = _DISPATCH_ID_MARKER_RE.findall(str(rec.get("content") or ""))
+            if extracted and any(found_id != did for found_id in extracted):
                 break
         mod = rec.get("model")
         if isinstance(mod, str) and mod.strip():
