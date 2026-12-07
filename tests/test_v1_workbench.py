@@ -91,6 +91,35 @@ class V1WorkbenchTests(unittest.TestCase):
         self.assertEqual(r_legacy.status_code, 200)
         self.assertIn("text/html", r_legacy.headers.get("content-type", ""))
 
+    def test_v2_shell_has_8_nav_items_default_overview_dual_theme_and_confirm_guard(self) -> None:
+        html = self.hub.get("/").text
+        js = self.hub.get("/workbench.js").text
+        css = self.hub.get("/workbench.css").text
+
+        # Exact 8 navigation items in PRD 5.2 order
+        nav_labels = ["工作台", "项目中心", "任务中心", "团队成员", "额度中心", "审批中心", "运行与审计", "设置"]
+        positions = [html.index(f"<span>{label}</span>") for label in nav_labels]
+        self.assertEqual(positions, sorted(positions))
+
+        # No Workspace switcher or 开发组织 label
+        self.assertNotIn("开发组织", html)
+        self.assertNotIn("Workspace", html)
+
+        # Default homepage is Operations Overview, not Task Center
+        self.assertIn('id="nav-overview" type="button" class="v2-nav-item" role="tab" aria-selected="true"', html)
+        self.assertIn('<section id="view-overview" class="view-section"', html)
+        self.assertNotIn('<section id="view-overview" class="view-section" aria-label="工作台 · 团队运营总览" hidden>', html)
+        self.assertIn('<section id="v1-tasks-panel" class="view-section" aria-label="任务中心" hidden>', html)
+
+        # Dual theme tokens (porcelain + obsidian) and deep-teal sidebar + preview-confirm modal
+        self.assertIn('html[data-theme="porcelain"]', css)
+        self.assertIn('html[data-theme="obsidian"]', css)
+        self.assertIn("--sidebar-bg:", css)
+        self.assertIn('id="confirm-action-modal"', html)
+        self.assertIn("requestActionConfirm", js)
+        # Hardcoded gemini-neon dispatch removed in favor of dynamic profile picker
+        self.assertNotIn('model: "gemini-neon"', js)
+
     def test_auth_csrf_and_gate_override_audit_flow(self) -> None:
         # Unauthenticated overview / events rejected
         self.assertEqual(self.hub.get("/api/v1/engine/overview").status_code, 401)
