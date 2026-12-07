@@ -114,11 +114,21 @@ class V1HandoffRequestInput(StrictModel):
     requested_client_entrypoint: str = Field(default="", max_length=64)
 
 
+class V1StopConfirmationInput(StrictModel):
+    attempt_id: str = Field(min_length=1, max_length=64)
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    client_state: str = Field(min_length=1, max_length=32)
+    verified_by: str = Field(min_length=1, max_length=128)
+    evidence_ref: str = Field(min_length=1, max_length=500)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
 class V1HandoffReconcileInput(StrictModel):
     resolution: str = Field(default="CANCELLED_SAFE_CHECKPOINT", min_length=1, max_length=64)
     reason: ShortText = "original attempt reconciled at safe checkpoint"
     candidate_commit_sha: str = Field(default="", max_length=64)
     evidence_ref: str = Field(default="", max_length=500)
+    stop_confirmation: V1StopConfirmationInput | None = None
 
 
 class V1HandoffResumeInput(StrictModel):
@@ -552,6 +562,7 @@ def build_v1_engine_routes(
             reason=body.reason,
             candidate_commit_sha=body.candidate_commit_sha,
             evidence_ref=body.evidence_ref,
+            stop_confirmation=body.stop_confirmation.model_dump() if body.stop_confirmation is not None else None,
         )
         return JSONResponse(res, status_code=200)
 

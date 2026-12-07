@@ -325,7 +325,7 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
         self.assertEqual(early.status_code, 409)
         self.assertEqual(early.json()["code"], "HANDOFF_RECONCILE_REQUIRED")
 
-        # Reconcile original attempt at safe checkpoint -> releases lease, handoff becomes READY
+        # Reconcile original attempt with verifiable stop_confirmation bound to exact (attempt_id, dispatch_id)
         rec = self.hub.post(
             f"/api/v1/engine/handoffs/{ho['handoff_id']}/reconcile",
             json={
@@ -333,10 +333,18 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
                 "reason": "old session stopped cleanly after commit cand2222",
                 "candidate_commit_sha": "cand2222",
                 "evidence_ref": "fixture://reconcile/cand2222",
+                "stop_confirmation": {
+                    "attempt_id": att1["attempt_id"],
+                    "dispatch_id": att1["dispatch_id"],
+                    "client_state": "STOPPED",
+                    "verified_by": "antigravity_agentapi",
+                    "evidence_ref": "fixture://stop/ext-sess-old-01",
+                },
             },
             headers=self._owner_headers(),
         )
         self.assertEqual(rec.status_code, 200, rec.text)
+        self.assertEqual(rec.json()["outcome"], "RECONCILED")
         self.assertEqual(rec.json()["handoff"]["status"], "READY")
         self.assertEqual(rec.json()["from_attempt"]["status"], "CANCELLED")
         self.assertIsNone(eng.get_task(tid)["active_attempt_id"])
@@ -425,6 +433,235 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             assert_no_private_thought_fields({"verified_progress": [{"thinking": "secret"}]})
         with self.assertRaisesRegex(ValueError, "FORBIDDEN_PRIVATE_EVIDENCE"):
             assert_no_private_thought_fields({"encrypted_content": "opaque"})
+
+    def test_active_old_session_cannot_be_taken_over_via_reconcile_and_resume(self) -> None:
+        eng: V1ControlEngine = self.hub_app.state.v1_engine
+        task = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Active session takeover guard", "repo_ref": "sample", "base_sha": "base9901"},
+            headers=self._owner_headers(),
+        ).json()
+        tid = task["task_id"]
+        old_sess = eng.bind_session(
+            adapter_id="antigravity_agentapi",
+            provider_account_ref="fixture-google-pro",
+            external_session_ref="ext-active-old-01",
+            trust_level="L2",
+            requested_model="gemini-neon",
+            requested_effort="high",
+        )
+        new_sess = eng.bind_session(
+            adapter_id="antigravity_agentapi",
+            provider_account_ref="fixture-google-pro",
+            external_session_ref="ext-active-new-02",
+            trust_level="L2",
+            requested_model="gemini-neon",
+            requested_effort="high",
+        )
+        ov1 = self._grant_override(tid)
+        att1 = self.hub.post(
+            "/api/v1/engine/dispatch",
+            json={
+                "task_id": tid,
+                "model": "gemini-neon",
+                "effort": "high",
+                "workspace_path": str(self.root / "wt-guard"),
+                "override_id": ov1,
+                "session_id": old_sess["session_id"],
+            },
+            headers=self._owner_headers("ho-guard-disp-01"),
+        ).json()["attempt"]
+
+        ho = self.hub.post(
+            f"/api/v1/engine/tasks/{tid}/handoffs",
+            json={
+                "from_attempt_id": att1["attempt_id"],
+                "trigger_reason": "CONTEXT_LIMIT",
+                "next_step": "Wait for old attempt stop proof before resuming",
+            },
+            headers=self._owner_headers(),
+        ).json()["handoff"]
+        self.assertEqual(ho["status"], "PENDING_RECONCILE")
+
+        # None of these unverified/active reconcile payloads may release the lease!
+        bad_payloads = [
+            {"resolution": "CANCELLED_SAFE_CHECKPOINT", "reason": "bare caller claim without stop proof"},
+            {
+                "resolution": "CANCELLED_SAFE_CHECKPOINT",
+                "reason": "old process still active",
+                "stop_confirmation": {
+                    "attempt_id": att1["attempt_id"],
+                    "dispatch_id": att1["dispatch_id"],
+                    "client_state": "ACTIVE",
+                    "verified_by": "adapter",
+                    "evidence_ref": "fixture://probe/active",
+                },
+            },
+            {
+                "resolution": "CANCELLED_SAFE_CHECKPOINT",
+                "reason": "old process unreachable/unknown",
+                "stop_confirmation": {
+                    "attempt_id": att1["attempt_id"],
+                    "dispatch_id": att1["dispatch_id"],
+                    "client_state": "UNKNOWN",
+                    "verified_by": "adapter",
+                    "evidence_ref": "fixture://probe/unknown",
+                },
+            },
+            {
+                "resolution": "CANCELLED_SAFE_CHECKPOINT",
+                "reason": "only cancel requested",
+                "stop_confirmation": {
+                    "attempt_id": att1["attempt_id"],
+                    "dispatch_id": att1["dispatch_id"],
+                    "client_state": "CANCEL_REQUESTED",
+                    "verified_by": "adapter",
+                    "evidence_ref": "fixture://probe/cancel-requested",
+                },
+            },
+            {
+                "resolution": "CANCELLED_SAFE_CHECKPOINT",
+                "reason": "wrong dispatch_id on stop proof",
+                "stop_confirmation": {
+                    "attempt_id": att1["attempt_id"],
+                    "dispatch_id": "wrong-dispatch-id",
+                    "client_state": "STOPPED",
+                    "verified_by": "adapter",
+                    "evidence_ref": "fixture://probe/wrong-dispatch",
+                },
+            },
+        ]
+        for idx, body in enumerate(bad_payloads):
+            res = self.hub.post(
+                f"/api/v1/engine/handoffs/{ho['handoff_id']}/reconcile",
+                json=body,
+                headers=self._owner_headers(),
+            )
+            self.assertEqual(res.status_code, 409, f"case {idx}: {res.text}")
+            self.assertEqual(res.json()["code"], "SOURCE_STOP_UNCONFIRMED")
+            # Original lease & PENDING_RECONCILE MUST remain intact
+            self.assertEqual(eng.get_handoff(ho["handoff_id"])["status"], "PENDING_RECONCILE")
+            self.assertEqual(eng.get_attempt(att1["attempt_id"])["status"], "RECONCILING")
+            self.assertEqual(eng.get_task(tid)["active_attempt_id"], att1["attempt_id"])
+
+            # Resume MUST still be refused!
+            res_resume = self.hub.post(
+                f"/api/v1/engine/handoffs/{ho['handoff_id']}/resume",
+                json={"confirmed_repo_sha": "base9901", "to_session_id": new_sess["session_id"]},
+                headers=self._owner_headers(f"ho-guard-resume-{idx}"),
+            )
+            self.assertEqual(res_resume.status_code, 409)
+            self.assertEqual(res_resume.json()["code"], "HANDOFF_RECONCILE_REQUIRED")
+
+        detail = self.hub.get(f"/api/v1/engine/tasks/{tid}", headers=self._owner_headers()).json()
+        self.assertIn("handoff.reconcile_blocked", [e["event_type"] for e in detail["events"]])
+
+    def test_verified_stop_confirmation_and_engine_terminal_state_allow_idempotent_resume(self) -> None:
+        eng: V1ControlEngine = self.hub_app.state.v1_engine
+
+        # Path A: Adapter stop confirmation bound to exact (attempt_id, dispatch_id) -> idempotent reconcile & resume
+        t1 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Stop confirmation idempotent resume", "repo_ref": "sample", "base_sha": "shaA111"},
+            headers=self._owner_headers(),
+        ).json()
+        ov_a1 = self._grant_override(t1["task_id"])
+        att_a1 = self.hub.post(
+            "/api/v1/engine/dispatch",
+            json={"task_id": t1["task_id"], "model": "gemini-neon", "effort": "high", "override_id": ov_a1},
+            headers=self._owner_headers("ho-idem-a1"),
+        ).json()["attempt"]
+        ho_a = self.hub.post(
+            f"/api/v1/engine/tasks/{t1['task_id']}/handoffs",
+            json={"from_attempt_id": att_a1["attempt_id"], "trigger_reason": "PHASE_COMPLETED", "next_step": "Continue phase 2"},
+            headers=self._owner_headers(),
+        ).json()["handoff"]
+
+        stop_body = {
+            "resolution": "CANCELLED_SAFE_CHECKPOINT",
+            "reason": "adapter verified process exit 0",
+            "stop_confirmation": {
+                "attempt_id": att_a1["attempt_id"],
+                "dispatch_id": att_a1["dispatch_id"],
+                "client_state": "STOPPED",
+                "verified_by": "codex_cli_adapter",
+                "evidence_ref": "fixture://pid-exit/0",
+            },
+        }
+        rec1 = self.hub.post(f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/reconcile", json=stop_body, headers=self._owner_headers())
+        self.assertEqual(rec1.status_code, 200, rec1.text)
+        self.assertEqual(rec1.json()["outcome"], "RECONCILED")
+        self.assertEqual(rec1.json()["handoff"]["status"], "READY")
+
+        # Idempotent retry of reconcile returns ALREADY_READY
+        rec2 = self.hub.post(f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/reconcile", json=stop_body, headers=self._owner_headers())
+        self.assertEqual(rec2.status_code, 200, rec2.text)
+        self.assertEqual(rec2.json()["outcome"], "ALREADY_READY")
+
+        ov_a2 = self._grant_override(t1["task_id"])
+        res1 = self.hub.post(
+            f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/resume",
+            json={"confirmed_repo_sha": "shaA111", "override_id": ov_a2, "to_external_session_ref": "new-sess-a2"},
+            headers=self._owner_headers("ho-idem-resume-a"),
+        )
+        self.assertEqual(res1.status_code, 201, res1.text)
+        self.assertEqual(res1.json()["outcome"], "ACCEPTED")
+
+        # Idempotent retry of resume returns ALREADY_ACCEPTED with exact same attempt_id
+        res2 = self.hub.post(
+            f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/resume",
+            json={"confirmed_repo_sha": "shaA111", "override_id": ov_a2, "to_external_session_ref": "new-sess-a2"},
+            headers=self._owner_headers("ho-idem-resume-a"),
+        )
+        self.assertEqual(res2.status_code, 200, res2.text)
+        self.assertEqual(res2.json()["outcome"], "ALREADY_ACCEPTED")
+        self.assertEqual(res2.json()["attempt"]["attempt_id"], res1.json()["attempt"]["attempt_id"])
+
+        # Release gemini's single slot from Path A before running Path B
+        eng.fail_attempt(
+            attempt_id=res1.json()["attempt"]["attempt_id"],
+            dispatch_id=res1.json()["attempt"]["dispatch_id"],
+            reason="path A completed in fixture",
+            source="fixture",
+        )
+
+        # Path B: Engine already recorded trusted terminal CANCELLED via client report -> reconcile succeeds without extra stop_confirmation
+        t2 = self.hub.post(
+            "/api/v1/engine/tasks",
+            json={"objective": "Engine terminal state handoff", "repo_ref": "sample", "base_sha": "shaB222"},
+            headers=self._owner_headers(),
+        ).json()
+        ov_b1 = self._grant_override(t2["task_id"])
+        att_b1 = self.hub.post(
+            "/api/v1/engine/dispatch",
+            json={"task_id": t2["task_id"], "model": "gemini-neon", "effort": "high", "override_id": ov_b1},
+            headers=self._owner_headers("ho-idem-b1"),
+        ).json()["attempt"]
+        ho_b = self.hub.post(
+            f"/api/v1/engine/tasks/{t2['task_id']}/handoffs",
+            json={"from_attempt_id": att_b1["attempt_id"], "trigger_reason": "CONSECUTIVE_FAILURES", "next_step": "Retry in clean session"},
+            headers=self._owner_headers(),
+        ).json()["handoff"]
+        self.assertEqual(ho_b["status"], "PENDING_RECONCILE")
+
+        # Client reports confirmed CANCELLED -> engine records trusted terminal state & clears active_attempt_id
+        eng.receive_client_report(
+            task_id=t2["task_id"],
+            attempt_id=att_b1["attempt_id"],
+            dispatch_id=att_b1["dispatch_id"],
+            report_id="rep-cancel-confirmed-b1",
+            event_type="CANCELLED",
+            payload={"reason": "client confirmed stop"},
+            source="bridge_client",
+        )
+        rec_b = self.hub.post(
+            f"/api/v1/engine/handoffs/{ho_b['handoff_id']}/reconcile",
+            json={"resolution": "CANCELLED_SAFE_CHECKPOINT", "reason": "engine already holds terminal CANCELLED"},
+            headers=self._owner_headers(),
+        )
+        self.assertEqual(rec_b.status_code, 200, rec_b.text)
+        self.assertEqual(rec_b.json()["handoff"]["status"], "READY")
+        self.assertEqual(rec_b.json()["handoff"]["packet"]["stop_confirmation"]["basis"], "engine_terminal_state")
 
 
 if __name__ == "__main__":

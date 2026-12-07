@@ -2278,8 +2278,9 @@ class V1ControlEngine:
         reason: str = "original attempt reconciled at safe checkpoint",
         candidate_commit_sha: str = "",
         evidence_ref: str = "",
+        stop_confirmation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Confirm old attempt reached a safe terminal state, release its lease, and mark handoff READY."""
+        """Mark handoff READY ONLY after engine already holds a trusted terminal state OR adapter proves exact attempt/dispatch stopped."""
         if actor not in ("owner", "leader", "scheduler"):
             raise EngineError(403, "AUTH_FAILED", "无权对账交接原 Attempt")
         clean_res = (resolution or "").strip().upper()
@@ -2289,73 +2290,152 @@ class V1ControlEngine:
         clean_reason = _clean_text(reason, "reason", max_len=500)
         now_iso = self._now_iso()
 
+        blocked_info: tuple[int, str, str, str, str] | None = None
         with self._tx() as conn:
             ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
             if ho is None:
                 raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
-            if ho["status"] != "PENDING_RECONCILE":
-                raise EngineError(409, "INVALID_STATE", f"handoff status is {ho['status']}, not PENDING_RECONCILE")
 
             from_att_id = str(ho["from_attempt_id"])
             att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_att_id,)).fetchone()
             if att is None:
                 raise EngineError(404, "NOT_FOUND", "source attempt missing")
 
-            new_sha = (candidate_commit_sha or str(ho["candidate_commit_sha"] or "") or str(att["commit_sha"] or "")).strip()
-            new_ev = (evidence_ref or str(att["evidence_ref"] or "")).strip()
-            if att["status"] not in TERMINAL_ATTEMPT_STATUSES:
+            if ho["status"] == "READY" and att["status"] in TERMINAL_ATTEMPT_STATUSES:
+                return {
+                    "outcome": "ALREADY_READY",
+                    "handoff": self._handoff_dict(ho),
+                    "from_attempt": self._attempt_dict(att),
+                }
+            if ho["status"] != "PENDING_RECONCILE":
+                raise EngineError(409, "INVALID_STATE", f"handoff status is {ho['status']}, not PENDING_RECONCILE")
+
+            # STRICT STOP-PROOF GUARD:
+            # Never clear active_attempt_id or mark an in-flight attempt terminal solely from caller's `resolution`!
+            verified_stop: dict[str, Any] | None = None
+            if att["status"] in TERMINAL_ATTEMPT_STATUSES:
+                verified_stop = {
+                    "basis": "engine_terminal_state",
+                    "attempt_id": from_att_id,
+                    "dispatch_id": str(att["dispatch_id"]),
+                    "client_state": "STOPPED",
+                    "terminal_status": str(att["status"]),
+                }
+            else:
+                conf = stop_confirmation if isinstance(stop_confirmation, dict) else None
+                conf_state = str((conf or {}).get("client_state") or "").strip().upper()
+                conf_att = str((conf or {}).get("attempt_id") or "").strip()
+                conf_did = str((conf or {}).get("dispatch_id") or "").strip()
+                conf_by = str((conf or {}).get("verified_by") or "").strip()
+                conf_ev = str((conf or {}).get("evidence_ref") or "").strip()
+                conf_sess = str((conf or {}).get("session_id") or "").strip()
+
+                if (
+                    conf is None
+                    or conf_state != "STOPPED"
+                    or conf_att != from_att_id
+                    or conf_did != str(att["dispatch_id"])
+                    or not conf_by
+                    or not conf_ev
+                    or (conf_sess and att["session_id"] and conf_sess != str(att["session_id"]))
+                ):
+                    detail = (
+                        f"原 Attempt {from_att_id} 尚未达到可信终态（当前 {att['status']}），"
+                        f"且未提供绑定原 (attempt_id, dispatch_id) 的可核对停写确认"
+                        f"（client_state={conf_state or 'MISSING'}）；保持 PENDING_RECONCILE 并保留原写租约，拒绝释放。"
+                    )
+                    self._append_event(
+                        conn,
+                        event_type="handoff.reconcile_blocked",
+                        source=actor,
+                        task_id=ho["task_id"],
+                        attempt_id=from_att_id,
+                        session_id=ho["from_session_id"],
+                        dispatch_id=str(att["dispatch_id"]),
+                        payload_summary={
+                            "handoff_id": handoff_id,
+                            "code": "SOURCE_STOP_UNCONFIRMED",
+                            "attempt_status": str(att["status"]),
+                            "client_state": conf_state or "MISSING",
+                            "lease_preserved": True,
+                        },
+                    )
+                    blocked_info = (409, "SOURCE_STOP_UNCONFIRMED", detail, str(ho["task_id"]), str(att["dispatch_id"]))
+                else:
+                    verified_stop = {
+                        "basis": "adapter_stop_confirmation",
+                        "attempt_id": conf_att,
+                        "dispatch_id": conf_did,
+                        "client_state": "STOPPED",
+                        "verified_by": conf_by[:128],
+                        "evidence_ref": conf_ev[:500],
+                    }
+
+            if blocked_info is None:
+                new_sha = (candidate_commit_sha or str(ho["candidate_commit_sha"] or "") or str(att["commit_sha"] or "")).strip()
+                stop_ev = (verified_stop or {}).get("evidence_ref", "")
+                new_ev = (evidence_ref or stop_ev or str(att["evidence_ref"] or "")).strip()
+                if att["status"] not in TERMINAL_ATTEMPT_STATUSES:
+                    conn.execute(
+                        """
+                        UPDATE attempts
+                        SET status=?, failure_reason=?, commit_sha=COALESCE(NULLIF(?, ''), commit_sha),
+                            evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref), updated_at=?
+                        WHERE attempt_id=?
+                        """,
+                        (target_att_status, clean_reason, new_sha, new_ev, now_iso, from_att_id),
+                    )
+                conn.execute(
+                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                    (now_iso, ho["task_id"], from_att_id),
+                )
+
+                packet = json.loads(ho["packet_json"] or "{}")
+                if new_sha:
+                    packet["candidate_commit_sha"] = new_sha
+                if new_ev and new_ev not in packet.get("evidence_refs", []):
+                    packet.setdefault("evidence_refs", []).append(new_ev)
+                packet["reconciled_resolution"] = clean_res
+                packet["stop_confirmation"] = verified_stop
+                packet_sha = _canonical_hash(packet)
+
                 conn.execute(
                     """
-                    UPDATE attempts
-                    SET status=?, failure_reason=?, commit_sha=COALESCE(NULLIF(?, ''), commit_sha),
-                        evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref), updated_at=?
-                    WHERE attempt_id=?
+                    UPDATE handoffs
+                    SET status='READY', candidate_commit_sha=?, packet_json=?, packet_sha256=?, updated_at=?
+                    WHERE handoff_id=?
                     """,
-                    (target_att_status, clean_reason, new_sha, new_ev, now_iso, from_att_id),
+                    (new_sha, json.dumps(packet, ensure_ascii=False), packet_sha, now_iso, handoff_id),
                 )
-            conn.execute(
-                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                (now_iso, ho["task_id"], from_att_id),
-            )
+                self._append_event(
+                    conn,
+                    event_type="handoff.reconciled",
+                    source=actor,
+                    task_id=ho["task_id"],
+                    attempt_id=from_att_id,
+                    session_id=ho["from_session_id"],
+                    dispatch_id=str(att["dispatch_id"]),
+                    evidence_ref=new_ev or None,
+                    payload_summary={
+                        "handoff_id": handoff_id,
+                        "resolution": clean_res,
+                        "from_attempt_terminal_status": target_att_status if att["status"] not in TERMINAL_ATTEMPT_STATUSES else str(att["status"]),
+                        "stop_verification": verified_stop,
+                        "candidate_commit_sha": new_sha,
+                        "packet_sha256": packet_sha,
+                    },
+                )
+                updated_ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+                updated_att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_att_id,)).fetchone()
+                return {
+                    "outcome": "RECONCILED",
+                    "handoff": self._handoff_dict(updated_ho),
+                    "from_attempt": self._attempt_dict(updated_att),
+                }
 
-            packet = json.loads(ho["packet_json"] or "{}")
-            if new_sha:
-                packet["candidate_commit_sha"] = new_sha
-            if new_ev and new_ev not in packet.get("evidence_refs", []):
-                packet.setdefault("evidence_refs", []).append(new_ev)
-            packet["reconciled_resolution"] = clean_res
-            packet_sha = _canonical_hash(packet)
-
-            conn.execute(
-                """
-                UPDATE handoffs
-                SET status='READY', candidate_commit_sha=?, packet_json=?, packet_sha256=?, updated_at=?
-                WHERE handoff_id=?
-                """,
-                (new_sha, json.dumps(packet, ensure_ascii=False), packet_sha, now_iso, handoff_id),
-            )
-            self._append_event(
-                conn,
-                event_type="handoff.reconciled",
-                source=actor,
-                task_id=ho["task_id"],
-                attempt_id=from_att_id,
-                session_id=ho["from_session_id"],
-                evidence_ref=new_ev or None,
-                payload_summary={
-                    "handoff_id": handoff_id,
-                    "resolution": clean_res,
-                    "from_attempt_terminal_status": target_att_status,
-                    "candidate_commit_sha": new_sha,
-                    "packet_sha256": packet_sha,
-                },
-            )
-            updated_ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
-            updated_att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_att_id,)).fetchone()
-        return {
-            "handoff": self._handoff_dict(updated_ho),
-            "from_attempt": self._attempt_dict(updated_att),
-        }
+        st, cd, dt, tid_audit, did_audit = blocked_info
+        self._audit_rejection(code=cd, detail=dt, source=actor, task_id=tid_audit, dispatch_id=did_audit)
+        raise EngineError(st, cd, dt)
 
     def resume_handoff(
         self,
