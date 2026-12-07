@@ -17,6 +17,13 @@ import time
 from typing import Any, Callable
 from uuid import uuid4
 
+from .client_capabilities import list_client_capabilities, validate_client_entrypoint
+from .handoff import (
+    HANDOFF_TRIGGER_REASONS,
+    assert_no_private_thought_fields,
+    build_handoff_packet,
+    evaluate_param_verification,
+)
 from .migrations import apply_migrations
 from .profiles import ModelProfilesRegistry, load_model_profiles
 from .qa_evidence import (
@@ -206,6 +213,15 @@ class V1ControlEngine:
         d = dict(row)
         d["cancel_requested"] = bool(d["cancel_requested"])
         return d
+
+    @staticmethod
+    def _handoff_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["packet"] = json.loads(d.pop("packet_json") or "{}")
+        return d
+
+    def get_client_capabilities(self) -> dict[str, Any]:
+        return list_client_capabilities()
 
     # ------------------------------------------------------------------ Tasks
 
@@ -556,6 +572,7 @@ class V1ControlEngine:
         lease_seconds: float = 300.0,
         override_id: str | None = None,
         session_id: str | None = None,
+        client_entrypoint: str = "",
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader", "scheduler"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
@@ -573,12 +590,32 @@ class V1ControlEngine:
             self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
             raise EngineError(status, code, msg) from exc
 
+        clean_entrypoint = _clean_text(client_entrypoint, "client_entrypoint", required=False, max_len=64)
+        if clean_entrypoint:
+            req_caps: tuple[str, ...] = ("active_wake", "select_model")
+            if effort is not None and effort.strip():
+                req_caps = (*req_caps, "select_effort")
+            try:
+                validate_client_entrypoint(
+                    clean_entrypoint,
+                    required_capabilities=req_caps,
+                    model_id=profile.model_id,
+                    effort=resolved_effort if (effort is not None and effort.strip()) else None,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0]
+                status = 403 if code == "CAPABILITY_UNSUPPORTED" else 422
+                self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+                raise EngineError(status, code, msg) from exc
+
         req_hash = _canonical_hash(
             {
                 "task_id": task_id,
                 "model_id": profile.model_id,
                 "effort": resolved_effort,
                 "workspace_path": workspace_path or "",
+                "client_entrypoint": clean_entrypoint,
             }
         )
 
@@ -652,8 +689,8 @@ class V1ControlEngine:
                                 attempt_id, task_id, session_id, dispatch_id, request_hash,
                                 pool_id, model_id, effort, status, cancel_requested,
                                 workspace_path, lease_expires_at, infra_heartbeat_at,
-                                override_id, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?)
+                                override_id, client_entrypoint, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 attempt_id,
@@ -668,6 +705,7 @@ class V1ControlEngine:
                                 now + float(lease_seconds),
                                 now,
                                 used_override_id,
+                                clean_entrypoint,
                                 now_iso,
                                 now_iso,
                             ),
@@ -1351,15 +1389,19 @@ class V1ControlEngine:
                                             "family_matched": True,
                                             "effort_deviation": effort_deviation,
                                         }
+                                        param_st = "DEVIATED" if effort_deviation else "MATCHED"
+                                        obs_m_val = str(obs.get("primary_model") or "UNKNOWN")
+                                        obs_e_val = str(obs.get("primary_effort") or "UNKNOWN")
                                         if ev_type == "QA_PASSED":
                                             conn.execute(
                                                 """
                                                 UPDATE attempts
                                                 SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
+                                                    observed_model=?, observed_effort=?, param_verification_status=?,
                                                     task_progress_at=?, updated_at=?
                                                 WHERE attempt_id=?
                                                 """,
-                                                (reported_sha, evidence_ref, now, now_iso, attempt_id),
+                                                (reported_sha, evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
                                             )
                                             conn.execute(
                                                 "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
@@ -1371,10 +1413,12 @@ class V1ControlEngine:
                                                 """
                                                 UPDATE attempts
                                                 SET status='FAILED', commit_sha=?, failure_reason=?,
-                                                    evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=?
+                                                    evidence_ref=COALESCE(?, evidence_ref),
+                                                    observed_model=?, observed_effort=?, param_verification_status=?,
+                                                    task_progress_at=?, updated_at=?
                                                 WHERE attempt_id=?
                                                 """,
-                                                (reported_sha, reason[:500], evidence_ref, now, now_iso, attempt_id),
+                                                (reported_sha, reason[:500], evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
                                             )
                                             conn.execute(
                                                 "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
@@ -1908,3 +1952,702 @@ class V1ControlEngine:
             )
             updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         return self._task_dict(updated)
+
+    # --------------------------------------- Parameter Audit & Shared Handoffs
+
+    def record_attempt_param_evidence(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        observed_model: str | None = None,
+        observed_effort: str | None = None,
+        observed_provider: str = "",
+        evidence_ref: str = "",
+        source: str = "client_evidence",
+    ) -> dict[str, Any]:
+        """Record trusted client-observed model/effort for a dispatch (unverifiable fields stay UNKNOWN)."""
+        clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        clean_prov = _clean_text(observed_provider, "observed_provider", required=False, max_len=128)
+        clean_ref = _clean_text(evidence_ref, "evidence_ref", required=False, max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, clean_did),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+            verdict = evaluate_param_verification(
+                requested_model=str(att["model_id"]),
+                requested_effort=str(att["effort"]),
+                observed_model=observed_model,
+                observed_effort=observed_effort,
+            )
+            conn.execute(
+                """
+                UPDATE attempts
+                SET observed_model=?, observed_effort=?, observed_provider=?,
+                    param_verification_status=?, param_evidence_ref=?, updated_at=?
+                WHERE attempt_id=?
+                """,
+                (
+                    verdict["observed_model"],
+                    verdict["observed_effort"],
+                    clean_prov,
+                    verdict["status"],
+                    clean_ref,
+                    now_iso,
+                    attempt_id,
+                ),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.params_verified",
+                source=source,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=clean_did,
+                evidence_ref=clean_ref or None,
+                payload_summary={
+                    "client_entrypoint": att["client_entrypoint"],
+                    "observed_provider": clean_prov,
+                    **verdict,
+                },
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return {"attempt": self._attempt_dict(updated), "param_verification": verdict}
+
+    def get_handoff(self, handoff_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+        if row is None:
+            raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
+        return self._handoff_dict(row)
+
+    def list_handoffs(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = "SELECT * FROM handoffs"
+        params: list[Any] = []
+        if task_id is not None:
+            query += " WHERE task_id = ?"
+            params.append(task_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 200)))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._handoff_dict(r) for r in rows]
+
+    def request_handoff(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        from_attempt_id: str,
+        trigger_reason: str,
+        next_step: str,
+        trigger_detail: str = "",
+        verified_progress: list[str] | None = None,
+        evidence_refs: list[str] | None = None,
+        todos: list[str] | None = None,
+        constraints: list[str] | None = None,
+        workspace_path: str = "",
+        candidate_commit_sha: str = "",
+        requested_model: str = "",
+        requested_effort: str | None = None,
+        requested_client_entrypoint: str = "",
+    ) -> dict[str, Any]:
+        """Initiate a verifiable session handoff with safe-checkpoint & single-writer lease guard."""
+        if actor not in ("owner", "leader", "scheduler"):
+            self._audit_rejection(code="AUTH_FAILED", detail="unauthorized handoff requester", source=actor, task_id=task_id)
+            raise EngineError(403, "AUTH_FAILED", "无权发起新会话交接")
+
+        try:
+            assert_no_private_thought_fields(
+                {
+                    "trigger_detail": trigger_detail,
+                    "verified_progress": verified_progress or [],
+                    "evidence_refs": evidence_refs or [],
+                    "todos": todos or [],
+                    "constraints": constraints or [],
+                    "next_step": next_step,
+                }
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = msg.split(":", 1)[0]
+            self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, attempt_id=from_attempt_id)
+            raise EngineError(422, code, msg) from exc
+
+        clean_reason = (trigger_reason or "").strip().upper()
+        if clean_reason not in HANDOFF_TRIGGER_REASONS:
+            raise EngineError(422, "INVALID_HANDOFF_REASON", f"不支持的交接触发原因：{trigger_reason}")
+
+        clean_req_model = _clean_text(requested_model, "requested_model", required=False, max_len=64)
+        clean_req_effort = _clean_text(requested_effort, "requested_effort", required=False, max_len=32) if requested_effort else ""
+        clean_entrypoint = _clean_text(requested_client_entrypoint, "requested_client_entrypoint", required=False, max_len=64)
+
+        resolved_model_id = ""
+        resolved_effort = ""
+        if clean_req_model:
+            prof = self.profiles.get(clean_req_model)
+            if prof is None:
+                raise EngineError(422, "MODEL_UNKNOWN", f"未知模型：{clean_req_model}")
+            if prof.status == "PAUSED":
+                raise EngineError(403, "MODEL_PAUSED", f"模型 {prof.model_id} 处于 PAUSED 状态，禁止交接至此模型")
+            resolved_model_id = prof.model_id
+            resolved_effort = (clean_req_effort or prof.default_effort).strip().lower()
+            if resolved_effort not in prof.supported_efforts:
+                raise EngineError(
+                    422,
+                    "UNSUPPORTED_EFFORT",
+                    f"模型 {prof.model_id} 不支持档位 {resolved_effort}（允许：{list(prof.supported_efforts)}）",
+                )
+
+        if clean_entrypoint:
+            req_caps: tuple[str, ...] = ("new_session",)
+            if resolved_model_id:
+                req_caps = (*req_caps, "select_model")
+            if clean_req_effort:
+                req_caps = (*req_caps, "select_effort")
+            try:
+                validate_client_entrypoint(
+                    clean_entrypoint,
+                    required_capabilities=req_caps,
+                    model_id=resolved_model_id or None,
+                    effort=resolved_effort if clean_req_effort else None,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0]
+                status = 403 if code == "CAPABILITY_UNSUPPORTED" else 422
+                self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, attempt_id=from_attempt_id)
+                raise EngineError(status, code, msg) from exc
+
+        now_iso = self._now_iso()
+        handoff_id = f"ho-{uuid4().hex[:24]}"
+        with self._tx() as conn:
+            task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task_row is None:
+                raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+            if task_row["status"] in ("MERGED", "CLOSED"):
+                raise EngineError(409, "INVALID_STATE", f"task is terminal ({task_row['status']}), cannot handoff")
+            from_att_row = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND task_id=?",
+                (from_attempt_id, task_id),
+            ).fetchone()
+            if from_att_row is None:
+                raise EngineError(404, "NOT_FOUND", f"from_attempt not found for task: {from_attempt_id}")
+
+            existing_open = conn.execute(
+                "SELECT handoff_id, status FROM handoffs WHERE task_id=? AND status IN ('PENDING_RECONCILE', 'READY')",
+                (task_id,),
+            ).fetchone()
+            if existing_open is not None:
+                raise EngineError(
+                    409,
+                    "HANDOFF_ALREADY_OPEN",
+                    f"task already has an open handoff ({existing_open['handoff_id']} / {existing_open['status']})",
+                )
+
+            from_ext_ref = ""
+            if from_att_row["session_id"]:
+                srow = conn.execute(
+                    "SELECT external_session_ref FROM sessions WHERE session_id=?",
+                    (from_att_row["session_id"],),
+                ).fetchone()
+                if srow is not None:
+                    from_ext_ref = str(srow["external_session_ref"] or "")
+
+            pub_events = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT seq, event_id, event_type, created_at, evidence_ref
+                    FROM events WHERE task_id=? ORDER BY seq ASC LIMIT 50
+                    """,
+                    (task_id,),
+                ).fetchall()
+            ]
+            task_dict = self._task_dict(task_row)
+            from_att_dict = self._attempt_dict(from_att_row)
+
+            eff_model = resolved_model_id or str(from_att_row["model_id"])
+            eff_effort = resolved_effort or str(from_att_row["effort"])
+            eff_workspace = (workspace_path or str(from_att_row["workspace_path"] or "")).strip()
+            eff_candidate = (
+                candidate_commit_sha
+                or str(from_att_row["commit_sha"] or "")
+                or str(task_row["verified_commit_sha"] or "")
+            ).strip()
+
+            try:
+                packet, packet_sha = build_handoff_packet(
+                    task=task_dict,
+                    from_attempt=from_att_dict,
+                    from_external_session_ref=from_ext_ref,
+                    trigger_reason=clean_reason,
+                    trigger_detail=trigger_detail,
+                    workspace_path=eff_workspace,
+                    candidate_commit_sha=eff_candidate,
+                    verified_progress=verified_progress,
+                    evidence_refs=evidence_refs,
+                    public_event_refs=pub_events,
+                    todos=todos,
+                    constraints=constraints,
+                    next_step=next_step,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                code = msg.split(":", 1)[0]
+                raise EngineError(422, code, msg) from exc
+
+            in_flight = from_att_row["status"] in ACTIVE_ATTEMPT_STATUSES or task_row["active_attempt_id"] == from_attempt_id
+            if in_flight:
+                if from_att_row["status"] in ("QUEUED", "DISPATCHING", "RUNNING"):
+                    conn.execute(
+                        "UPDATE attempts SET status='RECONCILING', cancel_requested=1, updated_at=? WHERE attempt_id=?",
+                        (now_iso, from_attempt_id),
+                    )
+                handoff_status = "PENDING_RECONCILE"
+                event_type = "handoff.pending_reconcile"
+            else:
+                handoff_status = "READY"
+                event_type = "handoff.ready"
+
+            conn.execute(
+                """
+                INSERT INTO handoffs(
+                    handoff_id, task_id, from_attempt_id, from_session_id, from_external_session_ref,
+                    trigger_reason, status, requested_model, requested_effort, requested_client_entrypoint,
+                    workspace_path, candidate_commit_sha, packet_json, packet_sha256,
+                    created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    handoff_id,
+                    task_id,
+                    from_attempt_id,
+                    from_att_row["session_id"],
+                    from_ext_ref,
+                    clean_reason,
+                    handoff_status,
+                    eff_model,
+                    eff_effort,
+                    clean_entrypoint,
+                    eff_workspace,
+                    eff_candidate,
+                    json.dumps(packet, ensure_ascii=False),
+                    packet_sha,
+                    actor,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            self._append_event(
+                conn,
+                event_type=event_type,
+                source=actor,
+                task_id=task_id,
+                attempt_id=from_attempt_id,
+                session_id=from_att_row["session_id"],
+                payload_summary={
+                    "handoff_id": handoff_id,
+                    "status": handoff_status,
+                    "trigger_reason": clean_reason,
+                    "requested_model": eff_model,
+                    "requested_effort": eff_effort,
+                    "requested_client_entrypoint": clean_entrypoint,
+                    "packet_sha256": packet_sha,
+                    "lease_held_until_reconciled": in_flight,
+                },
+            )
+            created = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+            att_after = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_attempt_id,)).fetchone()
+        return {
+            "handoff": self._handoff_dict(created),
+            "from_attempt": self._attempt_dict(att_after),
+        }
+
+    def reconcile_handoff_source(
+        self,
+        *,
+        actor: str,
+        handoff_id: str,
+        resolution: str = "CANCELLED_SAFE_CHECKPOINT",
+        reason: str = "original attempt reconciled at safe checkpoint",
+        candidate_commit_sha: str = "",
+        evidence_ref: str = "",
+    ) -> dict[str, Any]:
+        """Confirm old attempt reached a safe terminal state, release its lease, and mark handoff READY."""
+        if actor not in ("owner", "leader", "scheduler"):
+            raise EngineError(403, "AUTH_FAILED", "无权对账交接原 Attempt")
+        clean_res = (resolution or "").strip().upper()
+        if clean_res not in ("CANCELLED_SAFE_CHECKPOINT", "TERMINATED_FAILED"):
+            raise EngineError(422, "INVALID_REQUEST", f"不支持的对账结论：{resolution}")
+        target_att_status = "FAILED" if clean_res == "TERMINATED_FAILED" else "CANCELLED"
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+
+        with self._tx() as conn:
+            ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+            if ho is None:
+                raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
+            if ho["status"] != "PENDING_RECONCILE":
+                raise EngineError(409, "INVALID_STATE", f"handoff status is {ho['status']}, not PENDING_RECONCILE")
+
+            from_att_id = str(ho["from_attempt_id"])
+            att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_att_id,)).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "source attempt missing")
+
+            new_sha = (candidate_commit_sha or str(ho["candidate_commit_sha"] or "") or str(att["commit_sha"] or "")).strip()
+            new_ev = (evidence_ref or str(att["evidence_ref"] or "")).strip()
+            if att["status"] not in TERMINAL_ATTEMPT_STATUSES:
+                conn.execute(
+                    """
+                    UPDATE attempts
+                    SET status=?, failure_reason=?, commit_sha=COALESCE(NULLIF(?, ''), commit_sha),
+                        evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref), updated_at=?
+                    WHERE attempt_id=?
+                    """,
+                    (target_att_status, clean_reason, new_sha, new_ev, now_iso, from_att_id),
+                )
+            conn.execute(
+                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                (now_iso, ho["task_id"], from_att_id),
+            )
+
+            packet = json.loads(ho["packet_json"] or "{}")
+            if new_sha:
+                packet["candidate_commit_sha"] = new_sha
+            if new_ev and new_ev not in packet.get("evidence_refs", []):
+                packet.setdefault("evidence_refs", []).append(new_ev)
+            packet["reconciled_resolution"] = clean_res
+            packet_sha = _canonical_hash(packet)
+
+            conn.execute(
+                """
+                UPDATE handoffs
+                SET status='READY', candidate_commit_sha=?, packet_json=?, packet_sha256=?, updated_at=?
+                WHERE handoff_id=?
+                """,
+                (new_sha, json.dumps(packet, ensure_ascii=False), packet_sha, now_iso, handoff_id),
+            )
+            self._append_event(
+                conn,
+                event_type="handoff.reconciled",
+                source=actor,
+                task_id=ho["task_id"],
+                attempt_id=from_att_id,
+                session_id=ho["from_session_id"],
+                evidence_ref=new_ev or None,
+                payload_summary={
+                    "handoff_id": handoff_id,
+                    "resolution": clean_res,
+                    "from_attempt_terminal_status": target_att_status,
+                    "candidate_commit_sha": new_sha,
+                    "packet_sha256": packet_sha,
+                },
+            )
+            updated_ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+            updated_att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (from_att_id,)).fetchone()
+        return {
+            "handoff": self._handoff_dict(updated_ho),
+            "from_attempt": self._attempt_dict(updated_att),
+        }
+
+    def resume_handoff(
+        self,
+        *,
+        actor: str,
+        handoff_id: str,
+        dispatch_id: str,
+        confirmed_repo_sha: str,
+        model: str | None = None,
+        effort: str | None = None,
+        client_entrypoint: str | None = None,
+        workspace_path: str | None = None,
+        lease_seconds: float = 300.0,
+        override_id: str | None = None,
+        to_session_id: str | None = None,
+        to_external_session_ref: str = "",
+        require_new_session: bool = True,
+        allow_standby_model: bool = False,
+    ) -> dict[str, Any]:
+        """Resume a READY handoff into a new session/attempt after re-checking gates and repo SHA."""
+        if actor not in ("owner", "leader", "scheduler"):
+            self._audit_rejection(code="AUTH_FAILED", detail="unauthorized handoff resumer", source=actor, dispatch_id=dispatch_id)
+            raise EngineError(403, "AUTH_FAILED", "无权恢复交接会话")
+
+        clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        clean_confirmed_sha = _clean_text(confirmed_repo_sha, "confirmed_repo_sha", max_len=64)
+        if lease_seconds <= 0:
+            raise EngineError(422, "INVALID_REQUEST", "lease_seconds must be positive")
+
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        reject_info: tuple[int, str, str] | None = None
+        task_id_for_audit: str | None = None
+
+        with self._tx() as conn:
+            ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+            if ho is None:
+                raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
+            task_id = str(ho["task_id"])
+            task_id_for_audit = task_id
+            task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task_row is None:
+                raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+
+            target_model_raw = (model or str(ho["requested_model"] or "")).strip()
+            target_effort_raw = (effort if effort is not None else str(ho["requested_effort"] or "")).strip() or None
+            target_ep = (client_entrypoint if client_entrypoint is not None else str(ho["requested_client_entrypoint"] or "")).strip()
+            eff_workspace = (workspace_path or str(ho["workspace_path"] or "")).strip() or None
+
+            prof = self.profiles.get(target_model_raw)
+            if prof is None:
+                reject_info = (422, "MODEL_UNKNOWN", f"未知模型：{target_model_raw}")
+            elif prof.status == "PAUSED":
+                reject_info = (403, "MODEL_PAUSED", f"模型 {prof.model_id} 处于 PAUSED 状态，禁止切换或恢复")
+            elif not allow_standby_model and (prof.model_id not in self.profiles.active_route_models or prof.status != "ACTIVE"):
+                reject_info = (403, "ROUTE_NOT_ENABLED_IN_STAGE_1", f"模型 {prof.model_id} 当前未启用自动派单")
+            else:
+                resolved_effort = (target_effort_raw or prof.default_effort).strip().lower()
+                if resolved_effort not in prof.supported_efforts:
+                    reject_info = (
+                        422,
+                        "UNSUPPORTED_EFFORT",
+                        f"模型 {prof.model_id} 不支持档位 {resolved_effort}（禁止静默降档）",
+                    )
+
+            if reject_info is None and target_ep:
+                req_caps: tuple[str, ...] = ("new_session", "select_model")
+                if target_effort_raw:
+                    req_caps = (*req_caps, "select_effort")
+                try:
+                    validate_client_entrypoint(
+                        target_ep,
+                        required_capabilities=req_caps,
+                        model_id=prof.model_id,
+                        effort=resolved_effort if target_effort_raw else None,
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    code = msg.split(":", 1)[0]
+                    reject_info = (403 if code == "CAPABILITY_UNSUPPORTED" else 422, code, msg)
+
+            if reject_info is None:
+                req_hash = _canonical_hash(
+                    {
+                        "handoff_id": handoff_id,
+                        "task_id": task_id,
+                        "model_id": prof.model_id,
+                        "effort": resolved_effort,
+                        "client_entrypoint": target_ep,
+                        "workspace_path": eff_workspace or "",
+                        "confirmed_repo_sha": clean_confirmed_sha,
+                    }
+                )
+                existing_att = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_did,)).fetchone()
+                if existing_att is not None:
+                    if existing_att["request_hash"] == req_hash:
+                        return {
+                            "outcome": "ALREADY_ACCEPTED",
+                            "handoff": self._handoff_dict(ho),
+                            "attempt": self._attempt_dict(existing_att),
+                        }
+                    reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different handoff resume payload")
+
+            if reject_info is None:
+                if ho["status"] == "PENDING_RECONCILE":
+                    reject_info = (
+                        409,
+                        "HANDOFF_RECONCILE_REQUIRED",
+                        "原 Attempt 尚未完成对账并释放写租约，禁止启动新会话并发写同一任务",
+                    )
+                elif ho["status"] != "READY":
+                    reject_info = (409, "INVALID_STATE", f"handoff status is {ho['status']}, cannot resume")
+                elif task_row["status"] != "OPEN":
+                    reject_info = (409, "TASK_NOT_OPEN", f"task status is {task_row['status']}, cannot resume handoff")
+                elif int(task_row["dispatch_frozen"]) == 1:
+                    reject_info = (409, "DISPATCH_FROZEN", task_row["freeze_reason"] or "task dispatch is frozen")
+                elif task_row["active_attempt_id"] is not None:
+                    reject_info = (409, "ATTEMPT_IN_FLIGHT", "task still holds an active attempt lease; dual-session write forbidden")
+
+            if reject_info is None:
+                expected_sha = str(ho["candidate_commit_sha"] or "").strip() or str(task_row["base_sha"] or "").strip()
+                if expected_sha and clean_confirmed_sha != expected_sha:
+                    reject_info = (
+                        409,
+                        "HANDOFF_REPO_MISMATCH",
+                        f"新会话确认的仓库 SHA ({clean_confirmed_sha}) 与交接包期望 ({expected_sha}) 不一致，拒绝继续",
+                    )
+
+            resolved_to_ext = (to_external_session_ref or "").strip()
+            if reject_info is None and to_session_id is not None:
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (to_session_id,)).fetchone()
+                if srow is None or srow["status"] != "ACTIVE":
+                    reject_info = (403, "SESSION_MISMATCH", "target session missing or not ACTIVE")
+                elif not resolved_to_ext:
+                    resolved_to_ext = str(srow["external_session_ref"] or "")
+            if reject_info is None and require_new_session:
+                from_ext = str(ho["from_external_session_ref"] or "").strip()
+                if from_ext and resolved_to_ext and resolved_to_ext == from_ext:
+                    reject_info = (409, "HANDOFF_SAME_SESSION_FORBIDDEN", "新会话交接必须使用全新会话，禁止复用原会话")
+                elif ho["from_session_id"] and to_session_id and to_session_id == ho["from_session_id"]:
+                    reject_info = (409, "HANDOFF_SAME_SESSION_FORBIDDEN", "新会话交接必须绑定新 session_id")
+
+            used_override_id: str | None = None
+            if reject_info is None:
+                pool = self._effective_pool_state(conn, prof.pool, now)
+                eff_avail = pool["effective_availability"]
+                if eff_avail == "COOLDOWN":
+                    reject_info = (409, "QUOTA_COOLDOWN", f"pool {prof.pool} is in COOLDOWN")
+                elif eff_avail == "EXHAUSTED":
+                    reject_info = (409, "QUOTA_EXHAUSTED", f"pool {prof.pool} is EXHAUSTED")
+                elif eff_avail == "UNKNOWN":
+                    if not override_id:
+                        code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
+                        reject_info = (403, code, f"pool {prof.pool} is {code}; Owner audit override required")
+                    else:
+                        ov = conn.execute("SELECT * FROM audit_overrides WHERE override_id=?", (override_id,)).fetchone()
+                        if (
+                            ov is None
+                            or ov["consumed_at"] is not None
+                            or ov["pool_id"] != prof.pool
+                            or ov["task_id"] != task_id
+                            or float(ov["expires_at"]) <= now
+                        ):
+                            reject_info = (403, "OVERRIDE_INVALID", "audit override missing, expired, mismatched, or already consumed")
+                        else:
+                            used_override_id = ov["override_id"]
+                if reject_info is None and pool["in_use_slots"] >= pool["max_slots"]:
+                    reject_info = (
+                        409,
+                        "SLOT_OCCUPIED",
+                        f"pool {prof.pool} concurrency slots full ({pool['in_use_slots']}/{pool['max_slots']})",
+                    )
+
+            if reject_info is None:
+                new_attempt_id = uuid4().hex
+                conn.execute(
+                    """
+                    INSERT INTO attempts(
+                        attempt_id, task_id, session_id, dispatch_id, request_hash,
+                        pool_id, model_id, effort, status, cancel_requested,
+                        workspace_path, lease_expires_at, infra_heartbeat_at,
+                        override_id, client_entrypoint, handoff_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_attempt_id,
+                        task_id,
+                        to_session_id,
+                        clean_did,
+                        req_hash,
+                        prof.pool,
+                        prof.model_id,
+                        resolved_effort,
+                        eff_workspace,
+                        now + float(lease_seconds),
+                        now,
+                        used_override_id,
+                        target_ep,
+                        handoff_id,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE tasks SET active_attempt_id=?, updated_at=? WHERE task_id=?",
+                    (new_attempt_id, now_iso, task_id),
+                )
+                if used_override_id is not None:
+                    conn.execute(
+                        "UPDATE audit_overrides SET consumed_at=?, consumed_attempt_id=? WHERE override_id=?",
+                        (now_iso, new_attempt_id, used_override_id),
+                    )
+                conn.execute(
+                    """
+                    UPDATE handoffs
+                    SET status='RESUMED', to_attempt_id=?, to_session_id=?, to_external_session_ref=?,
+                        requested_model=?, requested_effort=?, requested_client_entrypoint=?,
+                        workspace_path=?, repo_confirmed_sha=?, repo_confirmed_at=?, updated_at=?
+                    WHERE handoff_id=?
+                    """,
+                    (
+                        new_attempt_id,
+                        to_session_id,
+                        resolved_to_ext,
+                        prof.model_id,
+                        resolved_effort,
+                        target_ep,
+                        eff_workspace or "",
+                        clean_confirmed_sha,
+                        now_iso,
+                        now_iso,
+                        handoff_id,
+                    ),
+                )
+                self._append_event(
+                    conn,
+                    event_type="handoff.resumed",
+                    source=actor,
+                    task_id=task_id,
+                    attempt_id=new_attempt_id,
+                    session_id=to_session_id,
+                    dispatch_id=clean_did,
+                    payload_summary={
+                        "handoff_id": handoff_id,
+                        "from_attempt_id": ho["from_attempt_id"],
+                        "from_external_session_ref": ho["from_external_session_ref"],
+                        "to_attempt_id": new_attempt_id,
+                        "to_external_session_ref": resolved_to_ext,
+                        "pool_id": prof.pool,
+                        "model_id": prof.model_id,
+                        "effort": resolved_effort,
+                        "client_entrypoint": target_ep,
+                        "workspace_path": eff_workspace or "",
+                        "repo_confirmed_sha": clean_confirmed_sha,
+                        "packet_sha256": ho["packet_sha256"],
+                        "override_id": used_override_id,
+                    },
+                )
+                resumed_ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+                created_att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (new_attempt_id,)).fetchone()
+                return {
+                    "outcome": "ACCEPTED",
+                    "handoff": self._handoff_dict(resumed_ho),
+                    "attempt": self._attempt_dict(created_att),
+                }
+
+        st, cd, dt = reject_info
+        self._audit_rejection(code=cd, detail=dt, source=actor, task_id=task_id_for_audit, dispatch_id=clean_did)
+        raise EngineError(st, cd, dt)
+
+    def cancel_handoff(self, *, actor: str, handoff_id: str, reason: str) -> dict[str, Any]:
+        if actor not in ("owner", "leader", "scheduler"):
+            raise EngineError(403, "AUTH_FAILED", "无权取消交接")
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+            if ho is None:
+                raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
+            if ho["status"] not in ("PENDING_RECONCILE", "READY"):
+                raise EngineError(409, "INVALID_STATE", f"cannot cancel handoff in status {ho['status']}")
+            conn.execute(
+                "UPDATE handoffs SET status='CANCELLED', updated_at=? WHERE handoff_id=?",
+                (now_iso, handoff_id),
+            )
+            self._append_event(
+                conn,
+                event_type="handoff.cancelled",
+                source=actor,
+                task_id=ho["task_id"],
+                attempt_id=ho["from_attempt_id"],
+                payload_summary={"handoff_id": handoff_id, "reason": clean_reason},
+            )
+            updated = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+        return self._handoff_dict(updated)

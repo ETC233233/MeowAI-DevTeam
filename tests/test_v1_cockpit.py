@@ -667,7 +667,7 @@ class CockpitClosureTests(unittest.TestCase):
         eng = V1ControlEngine(db_path)
         self.addCleanup(eng.close)
         self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
-        self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
+        self.assertEqual(CURRENT_SCHEMA_VERSION, 6)
 
         msg_cols = {
             row["name"]

@@ -38,6 +38,7 @@ class V1DispatchInput(StrictModel):
     session_id: str | None = Field(default=None, max_length=64)
     conversation_id: str | None = Field(default=None, max_length=128)
     session_token: str | None = Field(default=None, max_length=256)
+    client_entrypoint: str = Field(default="", max_length=64)
 
 
 class V1QaDispatchInput(StrictModel):
@@ -89,6 +90,50 @@ class V1ReasonInput(StrictModel):
     reason: ShortText
 
 
+class V1ParamEvidenceInput(StrictModel):
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    observed_model: str | None = Field(default=None, max_length=128)
+    observed_effort: str | None = Field(default=None, max_length=64)
+    observed_provider: str = Field(default="", max_length=128)
+    evidence_ref: str = Field(default="", max_length=500)
+
+
+class V1HandoffRequestInput(StrictModel):
+    from_attempt_id: str = Field(min_length=1, max_length=64)
+    trigger_reason: str = Field(min_length=1, max_length=64)
+    next_step: ShortText
+    trigger_detail: str = Field(default="", max_length=500)
+    verified_progress: list[ShortText] = Field(default_factory=list, max_length=20)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=30)
+    todos: list[ShortText] = Field(default_factory=list, max_length=20)
+    constraints: list[ShortText] = Field(default_factory=list, max_length=20)
+    workspace_path: str = Field(default="", max_length=500)
+    candidate_commit_sha: str = Field(default="", max_length=64)
+    requested_model: str = Field(default="", max_length=64)
+    requested_effort: str | None = Field(default=None, max_length=32)
+    requested_client_entrypoint: str = Field(default="", max_length=64)
+
+
+class V1HandoffReconcileInput(StrictModel):
+    resolution: str = Field(default="CANCELLED_SAFE_CHECKPOINT", min_length=1, max_length=64)
+    reason: ShortText = "original attempt reconciled at safe checkpoint"
+    candidate_commit_sha: str = Field(default="", max_length=64)
+    evidence_ref: str = Field(default="", max_length=500)
+
+
+class V1HandoffResumeInput(StrictModel):
+    confirmed_repo_sha: str = Field(min_length=1, max_length=64)
+    model: str | None = Field(default=None, max_length=64)
+    effort: str | None = Field(default=None, max_length=32)
+    client_entrypoint: str | None = Field(default=None, max_length=64)
+    workspace_path: str | None = Field(default=None, max_length=500)
+    lease_seconds: float = Field(default=300.0, gt=0, le=86400)
+    override_id: str | None = Field(default=None, max_length=64)
+    to_session_id: str | None = Field(default=None, max_length=64)
+    to_external_session_ref: str = Field(default="", max_length=256)
+    require_new_session: bool = True
+
+
 def build_v1_engine_routes(
     engine: V1ControlEngine,
     *,
@@ -124,6 +169,7 @@ def build_v1_engine_routes(
                     "qa_route_models": list(engine.profiles.qa_route_models),
                     "models": engine.profiles.list_profiles(),
                 },
+                "client_capabilities": engine.get_client_capabilities(),
             }
         )
 
@@ -158,6 +204,7 @@ def build_v1_engine_routes(
             s.pop("session_token_hash", None)
             sessions.append(s)
         approvals = engine.list_approvals(task_id=tid)
+        handoffs = engine.list_handoffs(task_id=tid)
         events = engine.list_events(task_id=tid)
         return JSONResponse(
             {
@@ -165,6 +212,7 @@ def build_v1_engine_routes(
                 "attempts": attempts,
                 "sessions": sessions,
                 "approvals": approvals,
+                "handoffs": handoffs,
                 "events": events,
             }
         )
@@ -186,6 +234,7 @@ def build_v1_engine_routes(
             lease_seconds=body.lease_seconds,
             override_id=body.override_id,
             session_id=body.session_id,
+            client_entrypoint=body.client_entrypoint,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return JSONResponse(result, status_code=200)
@@ -446,6 +495,102 @@ def build_v1_engine_routes(
             }
         )
 
+    async def client_capabilities_endpoint(r: Request):
+        resolve_auth(r)
+        return JSONResponse(engine.get_client_capabilities())
+
+    async def param_evidence_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        body = await payload(r, V1ParamEvidenceInput)
+        source = "bridge_client" if (sess is None and bearer) else (sess.role if sess is not None else "owner")
+        res = engine.record_attempt_param_evidence(
+            attempt_id=r.path_params["attempt_id"],
+            dispatch_id=body.dispatch_id,
+            observed_model=body.observed_model,
+            observed_effort=body.observed_effort,
+            observed_provider=body.observed_provider,
+            evidence_ref=body.evidence_ref,
+            source=source,
+        )
+        return JSONResponse(res, status_code=200)
+
+    async def task_handoffs_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        tid = r.path_params["task_id"]
+        if r.method == "GET":
+            return JSONResponse({"handoffs": engine.list_handoffs(task_id=tid)})
+        body = await payload(r, V1HandoffRequestInput)
+        actor = sess.role if sess is not None else "owner"
+        res = engine.request_handoff(
+            actor=actor,
+            task_id=tid,
+            from_attempt_id=body.from_attempt_id,
+            trigger_reason=body.trigger_reason,
+            next_step=body.next_step,
+            trigger_detail=body.trigger_detail,
+            verified_progress=body.verified_progress,
+            evidence_refs=body.evidence_refs,
+            todos=body.todos,
+            constraints=body.constraints,
+            workspace_path=body.workspace_path,
+            candidate_commit_sha=body.candidate_commit_sha,
+            requested_model=body.requested_model,
+            requested_effort=body.requested_effort,
+            requested_client_entrypoint=body.requested_client_entrypoint,
+        )
+        status_code = 202 if res["handoff"]["status"] == "PENDING_RECONCILE" else 201
+        return JSONResponse(res, status_code=status_code)
+
+    async def handoff_reconcile_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        body = await payload(r, V1HandoffReconcileInput)
+        actor = sess.role if sess is not None else "owner"
+        res = engine.reconcile_handoff_source(
+            actor=actor,
+            handoff_id=r.path_params["handoff_id"],
+            resolution=body.resolution,
+            reason=body.reason,
+            candidate_commit_sha=body.candidate_commit_sha,
+            evidence_ref=body.evidence_ref,
+        )
+        return JSONResponse(res, status_code=200)
+
+    async def handoff_resume_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        idem_key = r.headers.get("idempotency-key", "")
+        if not idem_key or not idem_regex.fullmatch(idem_key):
+            raise Problem(422, "handoff resume 必须提供有效的 Idempotency-Key")
+        body = await payload(r, V1HandoffResumeInput)
+        actor = sess.role if sess is not None else "owner"
+        res = engine.resume_handoff(
+            actor=actor,
+            handoff_id=r.path_params["handoff_id"],
+            dispatch_id=idem_key,
+            confirmed_repo_sha=body.confirmed_repo_sha,
+            model=body.model,
+            effort=body.effort,
+            client_entrypoint=body.client_entrypoint,
+            workspace_path=body.workspace_path,
+            lease_seconds=body.lease_seconds,
+            override_id=body.override_id,
+            to_session_id=body.to_session_id,
+            to_external_session_ref=body.to_external_session_ref,
+            require_new_session=body.require_new_session,
+        )
+        status_code = 200 if res.get("outcome") == "ALREADY_ACCEPTED" else 201
+        return JSONResponse(res, status_code=status_code)
+
+    async def handoff_cancel_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        body = await payload(r, V1ReasonInput)
+        actor = sess.role if sess is not None else "owner"
+        res = engine.cancel_handoff(
+            actor=actor,
+            handoff_id=r.path_params["handoff_id"],
+            reason=body.reason,
+        )
+        return JSONResponse(res, status_code=200)
+
     return [
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
         Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
@@ -462,4 +607,10 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/tasks/{task_id}/reopen", reopen_task_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reconcile-timeouts", reconcile_endpoint, methods=["POST"]),
         Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/client-capabilities", client_capabilities_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/attempts/{attempt_id}/param-evidence", param_evidence_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/tasks/{task_id}/handoffs", task_handoffs_endpoint, methods=["GET", "POST"]),
+        Route("/api/v1/engine/handoffs/{handoff_id}/reconcile", handoff_reconcile_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/handoffs/{handoff_id}/resume", handoff_resume_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/handoffs/{handoff_id}/cancel", handoff_cancel_endpoint, methods=["POST"]),
     ]
