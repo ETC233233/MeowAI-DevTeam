@@ -182,12 +182,23 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
     def test_trigger_dedup_crash_reconcile_param_evidence_and_effort_switch_handoff(self) -> None:
         self._enable_deepseek_pool_in_fixture()
         run_cmds: list[list[str]] = []
+        observed_child_envs: list[dict] = []
+        creds_during_spawn: list[int] = []
 
         def fake_runner(cmd, **kwargs):
             run_cmds.append(list(cmd))
+            observed_child_envs.append(dict(kwargs.get("env") or {}))
+            # Verify NO runner stop credential has been issued yet or passed into child cmd/env/patch!
+            with self.engine._lock:
+                cred_count = self.engine._conn.execute("SELECT COUNT(*) FROM runner_stop_credentials").fetchone()[0]
+            creds_during_spawn.append(int(cred_count))
             # Inspect the generated --patch overlay YAML before returning
             patch_idx = cmd.index("--patch") + 1
-            patch_data = json.loads(Path(cmd[patch_idx]).read_text(encoding="utf-8"))
+            patch_raw = Path(cmd[patch_idx]).read_text(encoding="utf-8")
+            self.assertNotIn("meow_adapter_", " ".join(str(x) for x in cmd))
+            self.assertNotIn("meow_adapter_", patch_raw)
+            self.assertNotIn("meow_adapter_", json.dumps(kwargs.get("env") or {}))
+            patch_data = json.loads(patch_raw)
             eff = patch_data[0]["config"]["reasoningEffort"]
             sid = f"session-dsh-fix-{len(run_cmds)}"
             sess_file = self.sessions_dir / "ws-test" / sid / "session.v4.jsonl.zstd"
@@ -244,6 +255,11 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(r1["param_evidence"]["observed_model"], "deepseek-flash")
         self.assertEqual(r1["param_evidence"]["observed_effort"], "low")
         self.assertNotIn("PRIVATE_DSH_THOUGHT_NEVER_EXTRACTED", json.dumps(r1))
+        # Runner stop credential is NOT issued before child exit and NEVER enters child cmd/env/patch or return payload
+        self.assertEqual(creds_during_spawn[0], 0)
+        self.assertNotIn("meow_adapter_", json.dumps(r1))
+        self.assertEqual(r1["stop_confirmation"]["verified_by"], "deepseek_harness_adapter")
+        self.assertTrue(r1["stop_confirmation"]["credential_id"].startswith("rsc-"))
 
         # 2. Duplicate trigger for same (task_id, attempt_id) is suppressed (persistent at-most-once guard!)
         dup = adapter.trigger_attempt(
