@@ -79,7 +79,7 @@ def extract_deepseek_param_evidence(
     sessions_dir: Path | str | None = None,
     session_id: str,
 ) -> dict[str, Any]:
-    """Read ONLY `model/selection` metadata from a DeepSeek `session.v4.jsonl.zstd` log (ZERO raw reasoning)."""
+    """Read ONLY `model/selection` and optional trusted cost metadata from `session.v4.jsonl.zstd` (ZERO raw reasoning)."""
     sid = (session_id or "").strip()
     empty = {
         "evidence_found": False,
@@ -87,6 +87,7 @@ def extract_deepseek_param_evidence(
         "observed_provider": "",
         "observed_model": "UNKNOWN",
         "observed_effort": "UNKNOWN",
+        "observed_cost_cny": None,
         "evidence_ref": "",
     }
     if not sid or not _SAFE_ID.fullmatch(sid) or sid in (".", ".."):
@@ -128,6 +129,7 @@ def extract_deepseek_param_evidence(
     last_model = ""
     last_effort = ""
     last_seq = 0
+    observed_cost_cny: float | None = None
     for decompressed, _ in frames:
         for ln in decompressed.decode("utf-8", errors="replace").splitlines():
             ln = ln.strip()
@@ -137,26 +139,37 @@ def extract_deepseek_param_evidence(
                 ev = json.loads(ln)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(ev, dict) or ev.get("type") != "model/selection":
+            if not isinstance(ev, dict):
                 continue
+            ev_type = str(ev.get("type") or "")
             data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
-            prov = str(data.get("provider") or "").strip()
-            mod = str(data.get("model") or "").strip()
-            eff = str(data.get("reasoningEffort") or data.get("reasoning_effort") or "").strip().lower()
-            if mod:
-                last_provider = prov
-                last_model = mod
-                last_effort = eff
-                last_seq = int(ev.get("seq") or 0)
+            if ev_type == "model/selection":
+                prov = str(data.get("provider") or "").strip()
+                mod = str(data.get("model") or "").strip()
+                eff = str(data.get("reasoningEffort") or data.get("reasoning_effort") or "").strip().lower()
+                if mod:
+                    last_provider = prov
+                    last_model = mod
+                    last_effort = eff
+                    last_seq = int(ev.get("seq") or 0)
+            elif ev_type in ("usage", "billing", "model/usage", "turn/usage", "session/cost"):
+                raw_cost = data.get("cost_cny")
+                if raw_cost is None:
+                    raw_cost = data.get("costCny")
+                if raw_cost is None:
+                    raw_cost = data.get("total_cost_cny")
+                if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)) and float(raw_cost) >= 0.0:
+                    observed_cost_cny = float(raw_cost)
 
     if not last_model:
-        return empty
+        return {**empty, "observed_cost_cny": observed_cost_cny}
     return {
         "evidence_found": True,
         "session_id": sid,
         "observed_provider": last_provider,
         "observed_model": last_model,
         "observed_effort": last_effort or "UNKNOWN",
+        "observed_cost_cny": observed_cost_cny,
         "evidence_ref": f"dsh-session://{sid}#seq={last_seq}",
     }
 
@@ -195,11 +208,12 @@ class DeepSeekWakeStore:
                         launch_key TEXT PRIMARY KEY,
                         task_id TEXT NOT NULL,
                         attempt_id TEXT NOT NULL,
-                        dispatch_id TEXT NOT NULL,
+                        dispatch_id TEXT NOT NULL UNIQUE,
                         entrypoint TEXT NOT NULL,
                         requested_model TEXT NOT NULL,
                         requested_effort TEXT NOT NULL,
                         state TEXT NOT NULL,
+                        reservation_id TEXT NOT NULL DEFAULT '',
                         external_session_id TEXT NOT NULL DEFAULT '',
                         exit_code INTEGER,
                         detail TEXT NOT NULL DEFAULT '',
@@ -210,7 +224,7 @@ class DeepSeekWakeStore:
                 )
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -228,19 +242,37 @@ class DeepSeekWakeStore:
         now_iso = _utc_now_iso()
         with closing(self._connect()) as conn:
             conn.execute("PRAGMA synchronous=FULL")
-            with conn:
-                cur = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM dsh_launches WHERE launch_key=? OR dispatch_id=? LIMIT 1",
+                    (key, dispatch_id),
+                ).fetchone()
+                if existing is not None:
+                    conn.commit()
+                    return False, dict(existing)
+                conn.execute(
                     """
                     INSERT INTO dsh_launches(
                         launch_key, task_id, attempt_id, dispatch_id, entrypoint,
                         requested_model, requested_effort, state, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'launching', ?, ?)
-                    ON CONFLICT(launch_key) DO NOTHING
                     """,
                     (key, task_id, attempt_id, dispatch_id, entrypoint, requested_model, requested_effort, now_iso, now_iso),
                 )
                 row = conn.execute("SELECT * FROM dsh_launches WHERE launch_key=?", (key,)).fetchone()
-        return cur.rowcount == 1, dict(row)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return True, dict(row)
+
+    def delete_unlaunched(self, *, task_id: str, attempt_id: str) -> None:
+        key = f"{task_id}:{attempt_id}"
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            with conn:
+                conn.execute("DELETE FROM dsh_launches WHERE launch_key=? AND state='launching'", (key,))
 
     def update(
         self,
@@ -248,6 +280,7 @@ class DeepSeekWakeStore:
         task_id: str,
         attempt_id: str,
         state: str,
+        reservation_id: str = "",
         external_session_id: str = "",
         exit_code: int | None = None,
         detail: str = "",
@@ -261,13 +294,14 @@ class DeepSeekWakeStore:
                     """
                     UPDATE dsh_launches
                     SET state=?,
+                        reservation_id=CASE WHEN ? <> '' THEN ? ELSE reservation_id END,
                         external_session_id=CASE WHEN ? <> '' THEN ? ELSE external_session_id END,
                         exit_code=COALESCE(?, exit_code),
                         detail=?,
                         updated_at=?
                     WHERE launch_key=?
                     """,
-                    (state, external_session_id, external_session_id, exit_code, detail[:500], now_iso, key),
+                    (state, reservation_id, reservation_id, external_session_id, external_session_id, exit_code, detail[:500], now_iso, key),
                 )
                 row = conn.execute("SELECT * FROM dsh_launches WHERE launch_key=?", (key,)).fetchone()
         return dict(row)
@@ -278,10 +312,15 @@ class DeepSeekWakeStore:
             row = conn.execute("SELECT * FROM dsh_launches WHERE launch_key=?", (key,)).fetchone()
         return dict(row) if row is not None else None
 
+    def get_by_dispatch(self, *, dispatch_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM dsh_launches WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def list_incomplete(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM dsh_launches WHERE state IN ('launching', 'interrupted', 'uncertain') ORDER BY created_at ASC"
+                "SELECT * FROM dsh_launches WHERE state IN ('launching', 'interrupted', 'uncertain', 'triggered_webhook') ORDER BY created_at ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -306,27 +345,14 @@ class DeepSeekHarnessAdapter:
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
         self._runner = runner or subprocess.run
 
-    def check_cash_pool_gate(
+    def _check_v1_pool_only(
         self,
         *,
         task_id: str,
-        execution_id: str,
         attempt_id: str | None = None,
         allow_v1_override_id: str | None = None,
     ) -> dict[str, Any]:
-        """Verify BOTH V1 pool_states['deepseek'] and optional BudgetGate cash pool (fail-closed, never bypass)."""
         v1_pool = self.engine.get_pool_state("deepseek")
-        if self.budget_gate is not None:
-            pref = self.budget_gate.preflight(assignee="deepseek", model="deepseek-v4.1-flash-1017", execution_id=execution_id)
-            if not pref.get("allow"):
-                return {
-                    "allowed": False,
-                    "gate": "budget_gate",
-                    "code": str(pref.get("code") or "QUOTA_UNKNOWN"),
-                    "reason": str(pref.get("reason") or "DeepSeek cash-pool budget gate denied"),
-                    "v1_pool": v1_pool,
-                    "budget_preflight": pref,
-                }
         eff = v1_pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {
@@ -336,30 +362,55 @@ class DeepSeekHarnessAdapter:
                 "reason": f"DeepSeek pool is {eff}",
                 "v1_pool": v1_pool,
             }
-        if eff == "UNKNOWN" and not allow_v1_override_id:
-            code = "QUOTA_EXPIRED" if v1_pool.get("expired") else "QUOTA_UNKNOWN"
-            return {
-                "allowed": False,
-                "gate": "v1_pool_state",
-                "code": code,
-                "reason": f"DeepSeek pool is {code}; refusing to bypass cash-pool gate without verified balance or Owner override",
-                "v1_pool": v1_pool,
-            }
-        max_slots = int(v1_pool.get("max_slots") or 0)
-        in_use = int(v1_pool.get("in_use_slots") or 0)
-        already_counted = False
+        att: dict[str, Any] | None = None
         if attempt_id:
             try:
                 att = self.engine.get_attempt(attempt_id)
-                already_counted = att.get("pool_id") == "deepseek" and att.get("status") in (
-                    "QUEUED",
-                    "DISPATCHING",
-                    "RUNNING",
-                    "RECONCILING",
-                    "SUBMITTED",
-                )
             except EngineError:
-                already_counted = False
+                att = None
+        if eff == "UNKNOWN":
+            eff_ov = (allow_v1_override_id or (att.get("override_id") if att else "") or "").strip()
+            if not eff_ov:
+                code = "QUOTA_EXPIRED" if v1_pool.get("expired") else "QUOTA_UNKNOWN"
+                return {
+                    "allowed": False,
+                    "gate": "v1_pool_state",
+                    "code": code,
+                    "reason": f"DeepSeek pool is {code}; refusing to bypass cash-pool gate without verified balance",
+                    "v1_pool": v1_pool,
+                }
+            # Verify override against engine audit_overrides without re-consuming
+            now = self.engine._now()
+            with self.engine._lock:
+                ov = self.engine._conn.execute(
+                    "SELECT * FROM audit_overrides WHERE override_id=?",
+                    (eff_ov,),
+                ).fetchone()
+            ov_valid = (
+                ov is not None
+                and str(ov["pool_id"] or "") == "deepseek"
+                and str(ov["task_id"] or "") == task_id
+                and float(ov["expires_at"]) > now
+                and (
+                    (ov["consumed_at"] is not None and str(ov["consumed_attempt_id"] or "") == (attempt_id or "") and att is not None and str(att.get("override_id") or "") == eff_ov)
+                    or (ov["consumed_at"] is None and str(ov["target_attempt_id"] or "") == (attempt_id or ""))
+                )
+            )
+            if not ov_valid:
+                return {
+                    "allowed": False,
+                    "gate": "v1_pool_state",
+                    "code": "OVERRIDE_INVALID",
+                    "reason": f"audit override {eff_ov} missing, expired, or not authorized for this DeepSeek attempt",
+                    "v1_pool": v1_pool,
+                }
+        max_slots = int(v1_pool.get("max_slots") or 0)
+        in_use = int(v1_pool.get("in_use_slots") or 0)
+        already_counted = bool(
+            att is not None
+            and att.get("pool_id") == "deepseek"
+            and att.get("status") in ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
+        )
         effective_other_slots = max(0, in_use - (1 if already_counted else 0))
         if max_slots <= 0 or effective_other_slots >= max_slots:
             return {
@@ -369,7 +420,57 @@ class DeepSeekHarnessAdapter:
                 "reason": f"DeepSeek pool has no available slot ({in_use}/{max_slots})",
                 "v1_pool": v1_pool,
             }
-        return {"allowed": True, "gate": "passed", "code": "OK", "reason": "cash-pool gate passed", "v1_pool": v1_pool}
+        return {"allowed": True, "gate": "v1_pool_state", "code": "OK", "reason": "v1 pool state passed", "v1_pool": v1_pool}
+
+    def check_cash_pool_gate(
+        self,
+        *,
+        task_id: str,
+        execution_id: str,
+        attempt_id: str | None = None,
+        allow_v1_override_id: str | None = None,
+        estimated_cost: float | None = None,
+    ) -> dict[str, Any]:
+        """Check-only preflight across mandatory BudgetGate cash pool AND V1 pool_states['deepseek'] (never bypasses)."""
+        v1_pool = self.engine.get_pool_state("deepseek")
+        if self.budget_gate is None:
+            return {
+                "allowed": False,
+                "gate": "budget_gate",
+                "code": "BUDGET_GATE_REQUIRED",
+                "reason": "DeepSeek cash-pool BudgetGate is missing; fail-closed blocking dispatch",
+                "v1_pool": v1_pool,
+            }
+        pref = self.budget_gate.preflight(
+            assignee="deepseek",
+            model="deepseek-v4.1-flash-1017",
+            execution_id=execution_id,
+            estimated_cost=estimated_cost,
+        )
+        if not pref.get("allow"):
+            return {
+                "allowed": False,
+                "gate": "budget_gate",
+                "code": str(pref.get("code") or "QUOTA_UNKNOWN"),
+                "reason": str(pref.get("reason") or "DeepSeek cash-pool budget gate denied"),
+                "v1_pool": v1_pool,
+                "budget_preflight": pref,
+            }
+        v1_check = self._check_v1_pool_only(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            allow_v1_override_id=allow_v1_override_id,
+        )
+        if not v1_check["allowed"]:
+            return v1_check
+        return {
+            "allowed": True,
+            "gate": "passed",
+            "code": "OK",
+            "reason": "cash-pool preflight passed",
+            "v1_pool": v1_pool,
+            "budget_preflight": pref,
+        }
 
     def trigger_attempt(
         self,
@@ -385,10 +486,11 @@ class DeepSeekHarnessAdapter:
         resume_session_id: str = "",
         permission_mode: str = "read-only",
         override_id: str | None = None,
+        estimated_cost: float | None = None,
         webhook_trigger_file: Path | None = None,
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
-        """Gate-checked, persistently deduplicated DeepSeek Harness trigger."""
+        """Mandatory cash-pool atomic reservation + dispatch_id dedup DeepSeek Harness trigger."""
         req_caps: list[str] = ["active_wake", "select_model"]
         if resume_session_id.strip():
             req_caps.append("resume_session")
@@ -409,26 +511,43 @@ class DeepSeekHarnessAdapter:
             code = msg.split(":", 1)[0]
             raise EngineError(403 if code == "CAPABILITY_UNSUPPORTED" else 422, code, msg) from exc
 
-        # 1. Enforce cash-pool / quota gate BEFORE reserving or launching!
-        gate = self.check_cash_pool_gate(
-            task_id=task_id,
-            execution_id=dispatch_id,
-            attempt_id=attempt_id,
-            allow_v1_override_id=override_id,
-        )
-        if not gate["allowed"]:
+        # 1. Fail-closed if mandatory cash-pool BudgetGate is missing!
+        if self.budget_gate is None:
+            v1_pool = self.engine.get_pool_state("deepseek")
             return {
                 "outcome": "GATE_BLOCKED",
                 "dispatched": False,
-                "gate": gate,
+                "gate": {
+                    "allowed": False,
+                    "gate": "budget_gate",
+                    "code": "BUDGET_GATE_REQUIRED",
+                    "reason": "DeepSeek cash-pool BudgetGate is required before every launch (headless & webhook)",
+                    "v1_pool": v1_pool,
+                },
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+            }
+
+        # 2. Check V1 pool state (slots/availability) before reserving
+        v1_check = self._check_v1_pool_only(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            allow_v1_override_id=override_id,
+        )
+        if not v1_check["allowed"]:
+            return {
+                "outcome": "GATE_BLOCKED",
+                "dispatched": False,
+                "gate": v1_check,
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "dispatch_id": dispatch_id,
             }
 
         resolved_effort = (effort or "low").strip().lower()
-        # 2. Persistent at-most-once reservation keyed by (task_id, attempt_id)
-        reserved, existing_rec = self.store.reserve(
+        # 3. Persistent at-most-once local launch reservation keyed by (task_id, attempt_id) AND dispatch_id
+        reserved_local, existing_rec = self.store.reserve(
             task_id=task_id,
             attempt_id=attempt_id,
             dispatch_id=dispatch_id,
@@ -436,22 +555,79 @@ class DeepSeekHarnessAdapter:
             requested_model=model_id,
             requested_effort=resolved_effort,
         )
-        if not reserved:
+        if not reserved_local:
             return {
                 "outcome": "SUPPRESSED_DUPLICATE",
                 "dispatched": False,
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "dispatch_id": dispatch_id,
+                "reservation_id": existing_rec.get("reservation_id") or None,
                 "existing_launch": existing_rec,
             }
 
+        # 4. Transactional atomic cash-pool budget reservation keyed by dispatch_id (BOTH headless & webhook!)
+        resv = self.budget_gate.reserve(
+            assignee="deepseek",
+            model=model_id,
+            execution_id=dispatch_id,
+            estimated_cost=estimated_cost,
+        )
+        if not resv.get("allow"):
+            self.store.delete_unlaunched(task_id=task_id, attempt_id=attempt_id)
+            return {
+                "outcome": "GATE_BLOCKED",
+                "dispatched": False,
+                "gate": {
+                    "allowed": False,
+                    "gate": "budget_gate",
+                    "code": str(resv.get("code") or "QUOTA_UNKNOWN"),
+                    "reason": str(resv.get("reason") or "DeepSeek cash-pool atomic reservation denied"),
+                    "v1_pool": v1_check["v1_pool"],
+                    "budget_reservation": resv,
+                },
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+            }
+
+        reservation_id = str(resv["reservation_id"])
+        # If another process/store already reserved or committed this exact dispatch_id in BudgetGate,
+        # suppress duplicate launch and NEVER release that pre-existing reservation!
+        if resv.get("reason") == "reservation already exists for this execution":
+            self.store.delete_unlaunched(task_id=task_id, attempt_id=attempt_id)
+            return {
+                "outcome": "SUPPRESSED_DUPLICATE",
+                "dispatched": False,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+                "reservation_id": reservation_id,
+                "budget_reservation": resv,
+            }
+
+        # Persist reservation_id in local wake store BEFORE touching webhook or spawning dsh
+        self.store.update(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            state="launching",
+            reservation_id=reservation_id,
+            detail="cash-pool budget reserved",
+        )
+
         provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), ("deepseek-account", model_id.strip().lower()))
 
-        # 3A. Webhook path (reuses wake-readiness-probe.mjs trigger file; no effort/resume allowed here)
+        # 5A. Webhook path (reuses wake-readiness-probe.mjs trigger file; no effort/resume allowed here)
         if entrypoint == "deepseek_harness_webhook":
             if webhook_trigger_file is None:
-                self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed", detail="missing webhook_trigger_file")
+                self.budget_gate.release(reservation_id, reason="missing_webhook_trigger_file")
+                self.store.update(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    state="failed_not_started",
+                    reservation_id=reservation_id,
+                    detail="missing webhook_trigger_file; budget reservation released",
+                )
                 raise EngineError(422, "INVALID_REQUEST", "deepseek_harness_webhook requires webhook_trigger_file")
             trigger_payload = {
                 "task_id": task_id,
@@ -463,21 +639,50 @@ class DeepSeekHarnessAdapter:
                 "provider": provider,
                 "model": dsh_model,
             }
-            webhook_trigger_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = webhook_trigger_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(trigger_payload, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(webhook_trigger_file)
-            rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="triggered_webhook", detail="written to probe trigger file")
+            try:
+                webhook_trigger_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = webhook_trigger_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(trigger_payload, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(webhook_trigger_file)
+            except OSError as exc:
+                # Explicitly failed before webhook trigger file became visible -> safe to release reservation
+                self.budget_gate.release(reservation_id, reason=f"webhook_write_failed:{type(exc).__name__}")
+                self.store.update(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    state="failed_not_started",
+                    reservation_id=reservation_id,
+                    detail=f"webhook trigger write failed before launch: {exc}",
+                )
+                raise EngineError(500, "WEBHOOK_TRIGGER_FAILED", f"写入 DeepSeek Webhook 触发文件失败：{exc}") from exc
+
+            # Trigger written asynchronously: remote execution outcome/cost is not yet confirmed -> KEEP reservation!
+            rec = self.store.update(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                state="triggered_webhook",
+                reservation_id=reservation_id,
+                detail="written to probe trigger file; budget reservation kept pending reconciliation",
+            )
             return {
                 "outcome": "TRIGGERED_WEBHOOK",
                 "dispatched": True,
                 "entrypoint": entrypoint,
+                "reservation_id": reservation_id,
+                "budget_state": "reserved",
                 "launch": rec,
             }
 
-        # 3B. Headless CLI path (`dsh --profile headless --patch <overlay> --json ...`)
+        # 5B. Headless CLI path (`dsh --profile headless --patch <overlay> --json ...`)
         if not self.dsh_bin:
-            self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed", detail="dsh binary not found")
+            self.budget_gate.release(reservation_id, reason="dsh_binary_not_found")
+            self.store.update(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                state="failed_not_started",
+                reservation_id=reservation_id,
+                detail="dsh binary not found; budget reservation released",
+            )
             raise EngineError(503, "CLIENT_UNAVAILABLE", "本机未找到 DeepSeek Harness (dsh) 可执行文件")
 
         patch_yaml = build_dsh_model_patch_yaml(provider=provider, model=dsh_model, reasoning_effort=resolved_effort)
@@ -513,12 +718,39 @@ class DeepSeekHarnessAdapter:
                     timeout=timeout_seconds,
                     check=False,
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain", detail=str(exc))
+            except OSError as exc:
+                # Subprocess explicitly failed to spawn -> safe to release reservation!
+                self.budget_gate.release(reservation_id, reason=f"spawn_failed:{type(exc).__name__}")
+                rec = self.store.update(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    state="failed_not_started",
+                    reservation_id=reservation_id,
+                    detail=f"subprocess failed before start ({exc}); budget reservation released",
+                )
+                return {
+                    "outcome": "FAILED_NOT_STARTED",
+                    "dispatched": False,
+                    "entrypoint": entrypoint,
+                    "reservation_id": reservation_id,
+                    "budget_state": "released",
+                    "launch": rec,
+                }
+            except subprocess.TimeoutExpired as exc:
+                # Process WAS started and timed out -> actual spend/state UNKNOWN -> KEEP reservation for reconciliation!
+                rec = self.store.update(
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    state="uncertain",
+                    reservation_id=reservation_id,
+                    detail=f"timeout ({exc}); budget reservation preserved for reconciliation",
+                )
                 return {
                     "outcome": "UNCERTAIN",
                     "dispatched": True,
                     "entrypoint": entrypoint,
+                    "reservation_id": reservation_id,
+                    "budget_state": "reserved",
                     "launch": rec,
                 }
         finally:
@@ -544,12 +776,13 @@ class DeepSeekHarnessAdapter:
             task_id=task_id,
             attempt_id=attempt_id,
             state=final_state,
+            reservation_id=reservation_id,
             external_session_id=observed_session_id,
             exit_code=proc.returncode,
             detail=(proc.stderr or "").strip()[:300],
         )
 
-        # 4. Extract trusted parameter evidence from session.v4.jsonl.zstd (or UNKNOWN if absent)
+        # 6. Extract trusted parameter & cost evidence from session.v4.jsonl.zstd (or UNKNOWN if absent)
         ev = extract_deepseek_param_evidence(sessions_dir=self.sessions_dir, session_id=observed_session_id)
         param_res = self.engine.record_attempt_param_evidence(
             attempt_id=attempt_id,
@@ -560,10 +793,16 @@ class DeepSeekHarnessAdapter:
             evidence_ref=ev["evidence_ref"],
             source="deepseek_harness_adapter",
         )
-        # 5. Platform-controlled runner issues a scoped credential (never exposed to child process)
-        #    and records stop confirmation ONLY after observing managed subprocess exit (rc=0)
+
+        # 7. Budget settlement & platform-controlled stop confirmation:
+        #    - Clean success (rc=0): settle using trusted observed cost if present (else conservative estimate)
+        #    - Non-zero exit (uncertain): KEEP reservation for reconciliation (NEVER release!)
         stop_conf: dict[str, Any] | None = None
+        budget_commit: dict[str, Any] | None = None
+        budget_state = "reserved"
         if proc.returncode == 0:
+            budget_commit = self.budget_gate.commit(reservation_id, actual_cost=ev["observed_cost_cny"])
+            budget_state = "committed" if budget_commit.get("committed") else "reserved"
             stop_cred = self.engine.issue_runner_stop_credential(
                 adapter_id="deepseek_harness_adapter",
                 task_id=task_id,
@@ -583,6 +822,9 @@ class DeepSeekHarnessAdapter:
             "entrypoint": entrypoint,
             "external_session_id": observed_session_id,
             "exit_code": proc.returncode,
+            "reservation_id": reservation_id,
+            "budget_state": budget_state,
+            "budget_commit": budget_commit,
             "launch": rec,
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],
@@ -590,16 +832,23 @@ class DeepSeekHarnessAdapter:
         }
 
     def reconcile_after_restart(self) -> list[dict[str, Any]]:
-        """Reconcile any interrupted/uncertain local launch against V1ControlEngine (never auto-relaunch!)."""
+        """Reconcile any interrupted/uncertain local launch against V1ControlEngine (never auto-relaunch or drop reservations!)."""
         reconciled: list[dict[str, Any]] = []
         for rec in self.store.list_incomplete():
             tid = rec["task_id"]
             aid = rec["attempt_id"]
+            resv_id = str(rec.get("reservation_id") or "")
             try:
                 att = self.engine.get_attempt(aid)
             except EngineError:
                 updated = self.store.update(task_id=tid, attempt_id=aid, state="orphaned", detail="attempt not found in V1 DB")
-                reconciled.append({"launch": updated, "action": "marked_orphaned", "relaunched": False})
+                reconciled.append({
+                    "launch": updated,
+                    "action": "marked_orphaned",
+                    "relaunched": False,
+                    "reservation_id": resv_id or None,
+                    "budget_reservation_preserved": bool(resv_id),
+                })
                 continue
 
             att_status = att["status"]
@@ -610,9 +859,16 @@ class DeepSeekHarnessAdapter:
                     state=f"reconciled_{att_status.lower()}",
                     detail=f"platform attempt already {att_status}; duplicate launch suppressed",
                 )
-                reconciled.append({"launch": updated, "attempt_status": att_status, "action": "reconciled_from_platform", "relaunched": False})
+                reconciled.append({
+                    "launch": updated,
+                    "attempt_status": att_status,
+                    "action": "reconciled_from_platform",
+                    "relaunched": False,
+                    "reservation_id": resv_id or None,
+                    "budget_reservation_preserved": bool(resv_id),
+                })
             else:
-                # Still active/unknown in engine -> move attempt to RECONCILING via engine, NEVER relaunch!
+                # Still active/unknown in engine -> move attempt to RECONCILING via engine, NEVER relaunch & NEVER release budget!
                 with self.engine._tx() as conn:
                     conn.execute(
                         "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=? AND status IN ('QUEUED', 'DISPATCHING', 'RUNNING')",
@@ -622,7 +878,14 @@ class DeepSeekHarnessAdapter:
                     task_id=tid,
                     attempt_id=aid,
                     state="reconciling_held",
-                    detail="attempt moved to RECONCILING on restart; single-writer lease preserved, relaunch suppressed",
+                    detail="attempt moved to RECONCILING on restart; single-writer lease & budget reservation preserved",
                 )
-                reconciled.append({"launch": updated, "attempt_status": "RECONCILING", "action": "held_reconciling", "relaunched": False})
+                reconciled.append({
+                    "launch": updated,
+                    "attempt_status": "RECONCILING",
+                    "action": "held_reconciling",
+                    "relaunched": False,
+                    "reservation_id": resv_id or None,
+                    "budget_reservation_preserved": bool(resv_id),
+                })
         return reconciled

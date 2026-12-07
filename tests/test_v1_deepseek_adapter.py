@@ -1,13 +1,16 @@
 """Fixture tests for DeepSeek Harness thin adapter, wake probe, cash-pool gate, and handoff."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from meowteam.budget import BudgetGate
+from meowteam.quota_center import write_signed_observations
 from meowteam.v1.cockpit import zstd_decompression_available
 from meowteam.v1.deepseek_adapter import (
     DeepSeekHarnessAdapter,
@@ -17,6 +20,8 @@ from meowteam.v1.deepseek_adapter import (
     extract_deepseek_param_evidence,
 )
 from meowteam.v1.engine import EngineError, V1ControlEngine
+
+TEST_COLLECTOR_SECRET = b"dsh-adapter-fixture-secret-0123456789"
 
 
 def _compress_zstd_events(*events: dict) -> bytes:
@@ -42,14 +47,32 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.sessions_dir = self.root / "dsh-sessions"
         (self.sessions_dir / "ws-test").mkdir(parents=True)
 
-    def _enable_deepseek_pool_in_fixture(self) -> None:
+    def _enable_deepseek_pool_in_fixture(self, *, max_slots: int = 1) -> None:
         self.engine.set_pool_state(
             pool_id="deepseek",
             availability="AVAILABLE",
-            max_slots=1,
+            max_slots=max_slots,
             source="fixture_balance_ok",
             ttl_seconds=300,
         )
+
+    def _make_funded_budget_gate(self, *, balance_cny: float = 5.0, name: str = "budget_funded") -> BudgetGate:
+        obs_path = self.root / f"{name}_obs.json"
+        write_signed_observations(
+            obs_path,
+            {
+                "deepseek": {
+                    "source": "collector:deepseek_wallet",
+                    "balance_cny": balance_cny,
+                    "today_cny": 0.0,
+                    "checked_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            TEST_COLLECTOR_SECRET,
+        )
+        gate = BudgetGate(self.root / f"{name}.sqlite3", obs_path, collector_secret=TEST_COLLECTOR_SECRET)
+        self.addCleanup(gate.close)
+        return gate
 
     def _create_open_attempt(self, *, effort: str = "low", dispatch_id: str = "dsh-disp-01") -> tuple[dict, dict]:
         task = self.engine.create_task(
@@ -124,11 +147,254 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(res["gate"]["code"], "QUOTA_UNKNOWN")
         self.assertEqual(len(called), 0)
 
-    def test_unsupported_entrypoint_and_effort_combinations_rejected_without_silent_downgrade(self) -> None:
+        # Also blocked when BudgetGate itself is missing (BOTH headless & webhook!)
         self._enable_deepseek_pool_in_fixture()
+        adapter_no_gate = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=None,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=fake_runner,
+        )
+        r_missing_headless = adapter_no_gate.trigger_attempt(
+            task_id=task["task_id"],
+            attempt_id=att["attempt_id"],
+            dispatch_id=att["dispatch_id"],
+            prompt="missing gate headless",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_headless",
+            model_id="deepseek-v4.1-flash-1017",
+            effort="low",
+        )
+        self.assertEqual(r_missing_headless["outcome"], "GATE_BLOCKED")
+        self.assertEqual(r_missing_headless["gate"]["code"], "BUDGET_GATE_REQUIRED")
+        self.assertFalse(r_missing_headless["dispatched"])
+
+        wh_file = self.root / "wh-blocked.trigger"
+        r_missing_wh = adapter_no_gate.trigger_attempt(
+            task_id=task["task_id"],
+            attempt_id=att["attempt_id"],
+            dispatch_id=att["dispatch_id"],
+            prompt="missing gate webhook",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_webhook",
+            model_id="deepseek-v4.1-flash-1017",
+            effort=None,
+            webhook_trigger_file=wh_file,
+        )
+        self.assertEqual(r_missing_wh["outcome"], "GATE_BLOCKED")
+        self.assertEqual(r_missing_wh["gate"]["code"], "BUDGET_GATE_REQUIRED")
+        self.assertFalse(wh_file.exists())
+        self.assertEqual(len(called), 0)
+
+    def test_concurrent_reservation_duplicate_dispatch_and_uncertain_never_releases_budget(self) -> None:
+        # 1. Concurrent atomic reservations: balance 0.06 CNY only covers ONE 0.05 CNY run even with 2 V1 slots!
+        self._enable_deepseek_pool_in_fixture(max_slots=2)
+        tight_gate = self._make_funded_budget_gate(balance_cny=0.06, name="budget_tight")
+        t1, a1 = self._create_open_attempt(dispatch_id="dsh-conc-01")
+        t2, a2 = self._create_open_attempt(dispatch_id="dsh-conc-02")
+
+        barrier = threading.Barrier(2)
+        started: list[str] = []
+        started_lock = threading.Lock()
+
+        def slow_runner(cmd, **kwargs):
+            with started_lock:
+                started.append(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"sessionId": "session-conc-1"}) + "\n", stderr="")
+
         adapter = DeepSeekHarnessAdapter(
             engine=self.engine,
             state_store=self.store,
+            budget_gate=tight_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=slow_runner,
+        )
+        results: list[dict] = []
+
+        def worker(task_d, att_d, label):
+            barrier.wait()
+            r = adapter.trigger_attempt(
+                task_id=task_d["task_id"],
+                attempt_id=att_d["attempt_id"],
+                dispatch_id=att_d["dispatch_id"],
+                prompt=f"concurrent {label}",
+                workspace_path=str(self.root),
+                entrypoint="deepseek_harness_headless",
+                model_id="deepseek-v4.1-flash-1017",
+                effort="low",
+                estimated_cost=0.05,
+            )
+            results.append(r)
+
+        th1 = threading.Thread(target=worker, args=(t1, a1, "1"))
+        th2 = threading.Thread(target=worker, args=(t2, a2, "2"))
+        th1.start()
+        th2.start()
+        th1.join(timeout=10)
+        th2.join(timeout=10)
+
+        outcomes = sorted(r["outcome"] for r in results)
+        self.assertEqual(outcomes, ["COMPLETED", "GATE_BLOCKED"])
+        blocked = next(r for r in results if r["outcome"] == "GATE_BLOCKED")
+        self.assertEqual(blocked["gate"]["code"], "QUOTA_EXHAUSTED")
+        self.assertEqual(len(started), 1)
+
+        # 2. Webhook atomic reservation + duplicate dispatch_id dedup (across same AND separate store!)
+        self.engine.fail_attempt(attempt_id=a1["attempt_id"], dispatch_id=a1["dispatch_id"], reason="cleanup", source="fixture")
+        self.engine.fail_attempt(attempt_id=a2["attempt_id"], dispatch_id=a2["dispatch_id"], reason="cleanup", source="fixture")
+        funded_gate = self._make_funded_budget_gate(balance_cny=5.0, name="budget_wh_uncertain")
+        t_wh, a_wh = self._create_open_attempt(dispatch_id="dsh-wh-01")
+        wh_file = self.root / "wh.trigger"
+        adapter_wh = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=funded_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
+        )
+        r_wh = adapter_wh.trigger_attempt(
+            task_id=t_wh["task_id"],
+            attempt_id=a_wh["attempt_id"],
+            dispatch_id=a_wh["dispatch_id"],
+            prompt="webhook work",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_webhook",
+            model_id="deepseek-v4.1-flash-1017",
+            effort=None,
+            webhook_trigger_file=wh_file,
+        )
+        self.assertEqual(r_wh["outcome"], "TRIGGERED_WEBHOOK")
+        self.assertEqual(r_wh["budget_state"], "reserved")
+        self.assertTrue(wh_file.is_file())
+        active_ids = {x["reservation_id"] for x in funded_gate.list_active_reservations()}
+        self.assertIn(r_wh["reservation_id"], active_ids)
+
+        # Duplicate dispatch_id on a DIFFERENT store sharing the same BudgetGate is suppressed & keeps reservation!
+        other_store = DeepSeekWakeStore(self.root / "dsh_wake_other.sqlite3")
+        adapter_other = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=other_store,
+            budget_gate=funded_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
+        )
+        t_wh2, a_wh2 = self._create_open_attempt(dispatch_id="dsh-wh-dup-att")
+        r_wh_dup = adapter_other.trigger_attempt(
+            task_id=t_wh2["task_id"],
+            attempt_id=a_wh2["attempt_id"],
+            dispatch_id="dsh-wh-01",  # exact same dispatch_id!
+            prompt="duplicate dispatch_id",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_webhook",
+            model_id="deepseek-v4.1-flash-1017",
+            effort=None,
+            webhook_trigger_file=wh_file,
+        )
+        self.assertEqual(r_wh_dup["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertFalse(r_wh_dup["dispatched"])
+        self.assertIn(r_wh["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
+        self.engine.fail_attempt(attempt_id=a_wh["attempt_id"], dispatch_id=a_wh["dispatch_id"], reason="cleanup", source="fixture")
+        self.engine.fail_attempt(attempt_id=a_wh2["attempt_id"], dispatch_id=a_wh2["dispatch_id"], reason="cleanup", source="fixture")
+
+        # 3. Explicit pre-launch failure (OSError spawn failure) RELEASES reservation!
+        t_spawn, a_spawn = self._create_open_attempt(dispatch_id="dsh-spawn-fail-01")
+        def fail_spawn(*args, **kwargs):
+            raise FileNotFoundError("dsh not found at exec time")
+
+        adapter_spawn = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=funded_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=fail_spawn,
+        )
+        r_spawn = adapter_spawn.trigger_attempt(
+            task_id=t_spawn["task_id"],
+            attempt_id=a_spawn["attempt_id"],
+            dispatch_id=a_spawn["dispatch_id"],
+            prompt="spawn fail",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_headless",
+            model_id="deepseek-v4.1-flash-1017",
+            effort="low",
+        )
+        self.assertEqual(r_spawn["outcome"], "FAILED_NOT_STARTED")
+        self.assertEqual(r_spawn["budget_state"], "released")
+        self.assertNotIn(r_spawn["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
+        self.engine.fail_attempt(attempt_id=a_spawn["attempt_id"], dispatch_id=a_spawn["dispatch_id"], reason="cleanup", source="fixture")
+
+        # 4. Uncertain state (TimeoutExpired & non-zero exit) KEEPS reservation (NEVER mis-releases!)
+        t_to, a_to = self._create_open_attempt(dispatch_id="dsh-timeout-01")
+        def timeout_runner(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+
+        adapter_to = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=funded_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=timeout_runner,
+        )
+        r_to = adapter_to.trigger_attempt(
+            task_id=t_to["task_id"],
+            attempt_id=a_to["attempt_id"],
+            dispatch_id=a_to["dispatch_id"],
+            prompt="timeout run",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_headless",
+            model_id="deepseek-v4.1-flash-1017",
+            effort="low",
+        )
+        self.assertEqual(r_to["outcome"], "UNCERTAIN")
+        self.assertEqual(r_to["budget_state"], "reserved")
+        self.assertIn(r_to["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
+
+        # Restart reconciliation also preserves the uncertain reservation without releasing or relaunching
+        reconciled = adapter_to.reconcile_after_restart()
+        to_rec = next(x for x in reconciled if x["launch"]["attempt_id"] == a_to["attempt_id"])
+        self.assertFalse(to_rec["relaunched"])
+        self.assertTrue(to_rec["budget_reservation_preserved"])
+        self.assertIn(r_to["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
+        self.engine.fail_attempt(attempt_id=a_to["attempt_id"], dispatch_id=a_to["dispatch_id"], reason="cleanup", source="fixture")
+
+        # 5. Non-zero exit (rc=1) is also uncertain and MUST keep reservation (never mis-release!)
+        t_nz, a_nz = self._create_open_attempt(dispatch_id="dsh-nonzero-01")
+        adapter_nz = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=funded_gate,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.sessions_dir,
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient error"),
+        )
+        r_nz = adapter_nz.trigger_attempt(
+            task_id=t_nz["task_id"],
+            attempt_id=a_nz["attempt_id"],
+            dispatch_id=a_nz["dispatch_id"],
+            prompt="nonzero exit",
+            workspace_path=str(self.root),
+            entrypoint="deepseek_harness_headless",
+            model_id="deepseek-v4.1-flash-1017",
+            effort="low",
+        )
+        self.assertEqual(r_nz["outcome"], "UNCERTAIN")
+        self.assertEqual(r_nz["budget_state"], "reserved")
+        self.assertIn(r_nz["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
+
+    def test_unsupported_entrypoint_and_effort_combinations_rejected_without_silent_downgrade(self) -> None:
+        self._enable_deepseek_pool_in_fixture()
+        funded_gate = self._make_funded_budget_gate(balance_cny=5.0, name="budget_unsup")
+        adapter = DeepSeekHarnessAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            budget_gate=funded_gate,
             dsh_bin="dsh.cmd",
             sessions_dir=self.sessions_dir,
             runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="", stderr=""),
@@ -212,8 +478,14 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                         "data": {"provider": "deepseek-account", "model": "deepseek-flash", "reasoningEffort": eff},
                     },
                     {
-                        "type": "assistant/message",
+                        "type": "model/usage",
                         "seq": 11,
+                        "time": 1796600000500,
+                        "data": {"cost_cny": 0.023},
+                    },
+                    {
+                        "type": "assistant/message",
+                        "seq": 12,
                         "time": 1796600001000,
                         "data": {
                             "message": {
@@ -229,9 +501,11 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"sessionId": sid}) + "\n", stderr="")
 
+        funded_gate = self._make_funded_budget_gate(balance_cny=5.0, name="budget_handoff")
         adapter = DeepSeekHarnessAdapter(
             engine=self.engine,
             state_store=self.store,
+            budget_gate=funded_gate,
             dsh_bin="dsh.cmd",
             sessions_dir=self.sessions_dir,
             runner=fake_runner,
@@ -254,6 +528,8 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(r1["param_verification"]["status"], "MATCHED")
         self.assertEqual(r1["param_evidence"]["observed_model"], "deepseek-flash")
         self.assertEqual(r1["param_evidence"]["observed_effort"], "low")
+        self.assertEqual(r1["budget_state"], "committed")
+        self.assertAlmostEqual(r1["budget_commit"]["actual_cost"], 0.023, places=6)
         self.assertNotIn("PRIVATE_DSH_THOUGHT_NEVER_EXTRACTED", json.dumps(r1))
         # Runner stop credential is NOT issued before child exit and NEVER enters child cmd/env/patch or return payload
         self.assertEqual(creds_during_spawn[0], 0)
