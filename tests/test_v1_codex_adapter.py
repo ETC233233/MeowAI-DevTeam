@@ -362,8 +362,12 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         )
         task, att = self._create_codex_attempt(dispatch_id="codex-state-guard-01")
 
-        # 1. Nonexistent attempt / wrong task_id / wrong dispatch_id under AVAILABLE green quota
+        # 1. Empty, whitespace-only, nonexistent attempt / wrong task_id / wrong dispatch_id under AVAILABLE green quota
         for tid_arg, aid_arg, did_arg in (
+            (task["task_id"], "", "codex-state-guard-01"),
+            (task["task_id"], "   ", "codex-state-guard-01"),
+            ("", att["attempt_id"], att["dispatch_id"]),
+            (task["task_id"], att["attempt_id"], "  "),
             (task["task_id"], "att-does-not-exist", "codex-state-guard-01"),
             ("wrong-task-id", att["attempt_id"], att["dispatch_id"]),
             (task["task_id"], att["attempt_id"], "wrong-dispatch-id"),
