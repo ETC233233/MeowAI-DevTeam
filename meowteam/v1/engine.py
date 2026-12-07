@@ -28,14 +28,18 @@ FORBIDDEN_CLIENT_STATUSES = frozenset({"VERIFIED", "MERGED", "CLOSED", "DONE"})
 
 
 class EngineError(Exception):
-    def __init__(self, status: int, code: str, detail: str) -> None:
+    def __init__(self, status: int, code: str, detail: str, *, extra: dict[str, Any] | None = None) -> None:
         super().__init__(detail)
         self.status = int(status)
         self.code = str(code)
         self.detail = str(detail)
+        self.extra = dict(extra) if extra else {}
 
     def to_dict(self) -> dict[str, Any]:
-        return {"code": self.code, "detail": self.detail}
+        out: dict[str, Any] = {"code": self.code, "detail": self.detail}
+        if self.extra:
+            out.update(self.extra)
+        return out
 
 
 def _iso_from_ts(ts: float) -> str:

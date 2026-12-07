@@ -21,6 +21,16 @@ class CockpitSendInput(StrictModel):
     content: LongText
     conversation_id: str = Field(default="", max_length=128)
     session_id: str = Field(default="", max_length=128)
+    source_model_id: str = Field(default="", max_length=64)
+    source_conversation_id: str = Field(default="", max_length=128)
+    sender: str = Field(default="", max_length=64)
+    reply_to_message_id: str = Field(default="", max_length=128)
+
+
+class CockpitReplyToSourceInput(StrictModel):
+    reply_to_message_id: str = Field(min_length=4, max_length=128)
+    content: LongText
+    sender: str = Field(default="", max_length=64)
 
 
 class CockpitNewSessionInput(StrictModel):
@@ -89,6 +99,15 @@ class McpAckInput(StrictModel):
     session_id: str | None = Field(default=None, max_length=128)
 
 
+class McpReplyToSourceInput(StrictModel):
+    reply_to_message_id: str = Field(min_length=4, max_length=128)
+    content: LongText
+    sender: str = Field(default="", max_length=64)
+    model_id: str | None = Field(default=None, max_length=64)
+    client_app: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=128)
+
+
 def build_cockpit_routes(
     cockpit: CockpitService,
     *,
@@ -140,6 +159,21 @@ def build_cockpit_routes(
             content=body.content,
             conversation_id=body.conversation_id,
             session_id=body.session_id,
+            source_model_id=body.source_model_id,
+            source_conversation_id=body.source_conversation_id,
+            sender=body.sender,
+            reply_to_message_id=body.reply_to_message_id,
+        )
+        return JSONResponse(res, status_code=201)
+
+    async def reply_to_source(r: Request):
+        require_owner_or_session(r)
+        body = await payload(r, CockpitReplyToSourceInput)
+        res = await asyncio.to_thread(
+            cockpit.reply_to_source,
+            reply_to_message_id=body.reply_to_message_id,
+            content=body.content,
+            sender=body.sender,
         )
         return JSONResponse(res, status_code=201)
 
@@ -290,10 +324,26 @@ def build_cockpit_routes(
         )
         return JSONResponse(res, status_code=201)
 
+    async def mcp_reply_to_source(r: Request):
+        binding = resolve_scoped_mcp_binding(r)
+        body = await payload(r, McpReplyToSourceInput)
+        res = await asyncio.to_thread(
+            cockpit.reply_to_source,
+            reply_to_message_id=body.reply_to_message_id,
+            content=body.content,
+            binding=binding,
+            sender=body.sender,
+            client_app=body.client_app,
+            model_id=body.model_id,
+            session_id=body.session_id,
+        )
+        return JSONResponse(res, status_code=201)
+
     return [
         Route("/api/v1/cockpit/overview", overview, methods=["GET"]),
         Route("/api/v1/cockpit/messages", messages, methods=["GET"]),
         Route("/api/v1/cockpit/send", send, methods=["POST"]),
+        Route("/api/v1/cockpit/reply-to-source", reply_to_source, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/new", new_session, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/select", select_session, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/{conversation_id}/progress-summary", toggle_progress_summary, methods=["POST"]),
@@ -305,4 +355,5 @@ def build_cockpit_routes(
         Route("/api/v1/cockpit/mcp/poll", mcp_poll, methods=["POST"]),
         Route("/api/v1/cockpit/mcp/ack", mcp_ack, methods=["POST"]),
         Route("/api/v1/cockpit/mcp/message", mcp_message, methods=["POST"]),
+        Route("/api/v1/cockpit/mcp/reply-to-source", mcp_reply_to_source, methods=["POST"]),
     ]

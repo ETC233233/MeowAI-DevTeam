@@ -400,16 +400,37 @@ def build_hub(
         used_file = otp_dir / f"{code_hash}.used"
         try:
             otp_file.rename(used_file)
-        except FileNotFoundError as exc:
-            raise Problem(401, "引导码无效或已使用") from exc
+        except FileNotFoundError:
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "code": "BOOTSTRAP_EXPIRED_OR_USED",
+                    "detail": "引导码无效或已使用，请从当前运行实例重新打开最新一次性登录链接",
+                },
+                status_code=401,
+            )
         try:
             record = json.loads(used_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise Problem(401, "引导码无效") from exc
+        except (OSError, ValueError):
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "code": "BOOTSTRAP_EXPIRED_OR_USED",
+                    "detail": "引导码无效，请从当前运行实例重新打开最新一次性登录链接",
+                },
+                status_code=401,
+            )
         finally:
             used_file.unlink(missing_ok=True)
         if not isinstance(record, dict) or float(record.get("expires_at", 0)) <= time.time():
-            raise Problem(401, "引导码已过期")
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "code": "BOOTSTRAP_EXPIRED_OR_USED",
+                    "detail": "引导码已过期，请从当前运行实例重新打开最新一次性登录链接",
+                },
+                status_code=401,
+            )
         if record.get("role") != "leader":
             raise Problem(403, "本机引导仅允许签发 leader 会话")
         sid = secrets.token_urlsafe(32)
@@ -420,9 +441,38 @@ def build_hub(
         return res
 
     async def session_info(r: Request):
+        sid = r.cookies.get(COOKIE_NAME)
+        if not r.headers.get("authorization") and not sid:
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "code": "NO_BROWSER_SESSION",
+                    "detail": "当前浏览器尚未建立本机工作台会话，请从当前运行实例的一次性登录链接进入",
+                },
+                status_code=401,
+            )
+        if not r.headers.get("authorization") and sid:
+            sess_obj = sessions.get(sid)
+            if not sess_obj or sess_obj.expires_at <= time.time():
+                sessions.pop(sid, None)
+                return JSONResponse(
+                    {
+                        "authenticated": False,
+                        "code": "SESSION_EXPIRED",
+                        "detail": "本机浏览器会话已过期，请从当前运行实例重新打开一次性登录链接",
+                    },
+                    status_code=401,
+                )
         _, sess = resolve_auth(r)
         if sess is None:
-            raise Problem(401, "当前未使用本机会话")
+            return JSONResponse(
+                {
+                    "authenticated": False,
+                    "code": "NO_BROWSER_SESSION",
+                    "detail": "当前未使用本机会话",
+                },
+                status_code=401,
+            )
         return JSONResponse(
             {
                 "authenticated": True,

@@ -79,7 +79,7 @@ function takeBootstrapCode() {
   return (params.get("bootstrap") || params.get("code") || "").trim() || null;
 }
 
-async function api(path, { method = "GET", body, headers = {} } = {}) {
+async function api(path, { method = "GET", body, headers = {}, suppressLockOn401 = false } = {}) {
   const hdrs = { ...headers };
   if (method !== "GET" && csrfToken) hdrs["X-CSRF-Token"] = csrfToken;
   const opts = { method, credentials: "same-origin", headers: hdrs };
@@ -98,14 +98,29 @@ async function api(path, { method = "GET", body, headers = {} } = {}) {
   let data = {};
   try { data = await res.json(); } catch (_) {}
   if (res.status === 401) {
-    showLocked("本机授权会话已失效或尚未建立，请通过 Start-MeowAI.cmd 重新打开工作台。");
-    const err = new Error(typeof data.detail === "string" ? data.detail : "需要重新解锁本机工作台");
+    const code = typeof data.code === "string" ? data.code : "";
+    const detail = typeof data.detail === "string" ? data.detail : "需要重新解锁本机工作台";
+    if (!suppressLockOn401) {
+      const kind = code === "BOOTSTRAP_EXPIRED_OR_USED"
+        ? "expired"
+        : code === "SESSION_EXPIRED"
+          ? "session_expired"
+          : code === "NO_BROWSER_SESSION"
+            ? "no_session"
+            : "no_session";
+      showLocked(detail, kind);
+    }
+    const err = new Error(detail);
     err.status = 401;
+    err.code = code;
+    err.data = data;
     throw err;
   }
   if (!res.ok) {
     const err = new Error(typeof data.detail === "string" ? data.detail : `请求失败（HTTP ${res.status}）`);
     err.status = res.status;
+    err.code = typeof data.code === "string" ? data.code : "";
+    err.data = data;
     err.uncertain = res.status >= 500;
     throw err;
   }
@@ -120,12 +135,40 @@ function setConnStatus(label, cls) {
   else if (chip) chip.textContent = label;
 }
 
-function showLocked(reason) {
+const UNLOCK_MODES = {
+  expired: {
+    badge: "引导链接已过期/已使用",
+    badgeCls: "pill st-bad",
+    title: "一次性登录链接已过期或已使用",
+    fallback: "你打开的一次性引导链接已过期或已被使用，请勿刷新旧链接，请从当前运行实例重新打开最新引导链接。",
+  },
+  session_expired: {
+    badge: "浏览器会话已过期",
+    badgeCls: "pill st-warn",
+    title: "本机浏览器会话已过期",
+    fallback: "之前的本机浏览器会话已到期，请从当前运行实例重新打开新的一次性登录链接。",
+  },
+  no_session: {
+    badge: "尚未建立浏览器会话",
+    badgeCls: "pill st-warn",
+    title: "尚未建立本机浏览器会话",
+    fallback: "直接打开 http://127.0.0.1:8770 时浏览器尚无授权会话，请通过当前运行实例生成的一次性登录链接进入。",
+  },
+};
+
+function showLocked(reason, mode = "no_session") {
   renderTeamOverview([], true);
   authed = false;
   csrfToken = "";
-  setConnStatus("未解锁", "st-warn");
-  if (byId("unlock-reason")) byId("unlock-reason").textContent = reason;
+  const cfg = UNLOCK_MODES[mode] || UNLOCK_MODES.no_session;
+  setConnStatus(mode === "expired" ? "链接已失效" : "未解锁", mode === "expired" ? "st-bad" : "st-warn");
+  const badge = byId("unlock-badge");
+  if (badge) {
+    badge.textContent = cfg.badge;
+    badge.className = cfg.badgeCls;
+  }
+  if (byId("unlock-title")) byId("unlock-title").textContent = cfg.title;
+  if (byId("unlock-reason")) byId("unlock-reason").textContent = reason || cfg.fallback;
   if (byId("unlock-card")) byId("unlock-card").hidden = false;
   if (byId("workbench")) byId("workbench").hidden = true;
 }
@@ -338,21 +381,28 @@ async function boot() {
   try {
     const code = takeBootstrapCode();
     if (code) {
-      const ex = await api("/api/hub/session/exchange", { method: "POST", body: { code } });
+      const ex = await api("/api/hub/session/exchange", { method: "POST", body: { code }, suppressLockOn401: true });
       showReady(ex);
       await refresh();
       return;
     }
-    const info = await api("/api/hub/session");
+    const info = await api("/api/hub/session", { suppressLockOn401: true });
     if (!info || info.authenticated === false) {
-      showLocked("尚未建立本机授权会话，请通过 Start-MeowAI.cmd 重新打开工作台。");
+      showLocked(UNLOCK_MODES.no_session.fallback, "no_session");
       return;
     }
     showReady(info);
     await refresh();
   } catch (err) {
-    if (err.status !== 401) {
-      showLocked(`无法建立工作台会话（${err.message}）。请确认服务已启动并通过 Start-MeowAI.cmd 打开。`);
+    if (err.status === 401) {
+      const mode = err.code === "BOOTSTRAP_EXPIRED_OR_USED"
+        ? "expired"
+        : err.code === "SESSION_EXPIRED"
+          ? "session_expired"
+          : "no_session";
+      showLocked(err.message || UNLOCK_MODES[mode].fallback, mode);
+    } else {
+      showLocked(`无法建立工作台会话（${err.message}）。请确认本机服务正在运行并从当前实例打开引导链接。`, "no_session");
     }
   }
 }
@@ -1355,18 +1405,28 @@ const COCKPIT_STATUS_META = {
 };
 
 const DELIVERY_LABELS = {
-  MIRRORED: "选定会话镜像",
-  SENT: "已发送至客户端",
-  LEASED: "租约处理中 · 待确认",
-  DELIVERED: "已确认送达",
-  QUEUED: "待 MCP 租约领取",
+  MIRRORED: "本地会话镜像",
+  QUEUED: "已写入本地（待对方领取）",
+  LEASED: "已发往目标会话（待对方确认）",
+  SENT: "已发往目标会话（无对方回执）",
+  DELIVERED: "对方已确认",
   FAILED: "发送失败",
+};
+
+const DELIVERY_PILL_CLASSES = {
+  DELIVERED: "st-ok",
+  SENT: "st-run",
+  LEASED: "st-run",
+  QUEUED: "st-wait",
+  FAILED: "st-bad",
+  MIRRORED: "",
 };
 
 let cockpitModels = [];
 let cockpitSelectedSessions = [];
 let cockpitActiveModelId = "gemini-neon";
 let cockpitActiveConvId = "";
+let cockpitReplyContext = null; // { message_id, sender, preview, reply_target }
 let cockpitMcpConfigs = null;
 let cockpitMcpTab = "antigravity";
 let cockpitEventSource = null;
@@ -1427,6 +1487,7 @@ function renderCockpitRoster() {
       btn.addEventListener("click", () => {
         cockpitActiveModelId = m.model_id;
         cockpitActiveConvId = m.active_conversation_id || "";
+        cockpitReplyContext = null;
         cockpitLastEventSource = "";
         cockpitLastUpdated = "";
         cockpitDecompressionMissing = false;
@@ -1526,9 +1587,88 @@ function renderCockpitHeader() {
     input.disabled = isPaused;
     input.placeholder = isPaused
       ? `${m.display_name} 本周暂停中（仅支持历史选定会话只读）`
-      : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
+      : cockpitReplyContext
+        ? `输入回复内容，将直接发回 ${cockpitReplyContext.reply_target.display_name} 原会话（Ctrl+Enter 发送）…`
+        : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
   }
   if (sendBtn) sendBtn.disabled = isPaused;
+  renderCockpitRecipientBar();
+}
+
+async function bindSuggestedTargetSession(rt) {
+  if (!rt || !rt.model_id || !rt.conversation_id) return;
+  if (rt.client_app === "antigravity" && rt.can_bind_local) {
+    try {
+      cockpitNotice(`正在绑定 ${rt.display_name} 会话（${rt.conversation_id.slice(0, 8)}）…`);
+      await api("/api/v1/cockpit/sessions/select", {
+        method: "POST",
+        body: { model_id: rt.model_id, conversation_id: rt.conversation_id },
+      });
+      if (cockpitReplyContext && cockpitReplyContext.reply_target?.conversation_id === rt.conversation_id) {
+        cockpitReplyContext.reply_target.bound = true;
+      }
+      cockpitNotice(`已直接绑定原会话 ${rt.display_name}（${rt.conversation_id.slice(0, 8)}），现在可直接回复原会话。`);
+      await loadCockpitOverview();
+      await loadCockpitMessages();
+      renderCockpitRecipientBar();
+    } catch (err) {
+      cockpitNotice(`绑定原会话失败：${err.message}`, "err");
+    }
+    return;
+  }
+  void openMcpModal(rt.client_app || "chatgpt");
+}
+
+function renderCockpitRecipientBar() {
+  const bar = byId("cockpit-recipient-bar");
+  const badge = byId("cockpit-recipient-badge");
+  const textEl = byId("cockpit-recipient-text");
+  const actions = byId("cockpit-recipient-actions");
+  if (!bar || !badge || !textEl || !actions) return;
+
+  const m = getActiveCockpitModel();
+  actions.replaceChildren();
+  bar.classList.remove("is-reply", "is-unbound");
+
+  if (cockpitReplyContext && cockpitReplyContext.reply_target) {
+    const rt = cockpitReplyContext.reply_target;
+    bar.classList.add("is-reply");
+    if (!rt.bound) bar.classList.add("is-unbound");
+    badge.textContent = rt.bound ? "回复原会话" : "原会话未绑定";
+    badge.className = `pill ${rt.bound ? "st-run" : "st-warn"}`;
+    const shortCid = rt.conversation_id ? rt.conversation_id.slice(0, 12) : "";
+    textEl.textContent = `收件人：${rt.display_name}（会话 ${shortCid}）` + (rt.bound ? "" : " · 请先绑定后再发送");
+
+    if (!rt.bound) {
+      const bindBtn = el("button", rt.can_bind_local ? "一键绑定原会话" : "去绑定目标会话", "btn-primary btn-xs");
+      bindBtn.type = "button";
+      bindBtn.addEventListener("click", () => void bindSuggestedTargetSession(rt));
+      actions.append(bindBtn);
+    }
+    const cancelBtn = el("button", "取消回复原会话", "btn-subtle btn-xs");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      cockpitReplyContext = null;
+      renderCockpitHeader();
+    });
+    actions.append(cancelBtn);
+    return;
+  }
+
+  badge.textContent = "收件人";
+  badge.className = "pill";
+  if (!m) {
+    textEl.textContent = "未选择模型";
+    return;
+  }
+  const convLabel = cockpitActiveConvId
+    ? `会话 ${cockpitActiveConvId.slice(0, 12)}`
+    : m.client_app === "antigravity"
+      ? "将新建 Antigravity 会话"
+      : m.bound_session_id
+        ? `绑定会话 ${m.bound_session_id.slice(0, 12)}`
+        : "尚未绑定 MCP 会话";
+  textEl.textContent = `${m.display_name}（${convLabel}）`;
 }
 
 async function loadCockpitMessages() {
@@ -1580,10 +1720,43 @@ function renderCockpitFeed(messages) {
     const wrap = el("div", "", `chat-msg role-${msg.role || "assistant"}`);
     const meta = el("div", "", "chat-meta");
     const when = msg.created_at ? new Date(msg.created_at).toLocaleTimeString() : "";
+    const dLabel = msg.delivery_label || DELIVERY_LABELS[msg.delivery_status] || msg.delivery_status || "";
+    const dCls = DELIVERY_PILL_CLASSES[msg.delivery_status] || "";
     meta.append(
       el("strong", msg.sender || (msg.role === "user" ? "你" : cockpitActiveModelId)),
-      el("span", DELIVERY_LABELS[msg.delivery_status] || msg.delivery_status || ""),
+      el("span", dLabel, `pill ${dCls}`.trim()),
     );
+    if (msg.target_recipient && msg.target_recipient.display_name) {
+      const tr = msg.target_recipient;
+      meta.append(el("span", `→ 发往 ${tr.display_name}（${(tr.conversation_id || "").slice(0, 8)}）`, "pill st-run"));
+    }
+    if (msg.reply_target && msg.reply_target.verified) {
+      const rt = msg.reply_target;
+      meta.append(el("span", `来源：${rt.display_name}（${(rt.conversation_id || "").slice(0, 8)}）`, "pill"));
+      const actWrap = el("span", "", "chat-meta-actions");
+      if (!rt.paused) {
+        const replyBtn = el("button", "回复原会话", "btn-subtle btn-xs");
+        replyBtn.type = "button";
+        replyBtn.addEventListener("click", () => {
+          cockpitReplyContext = {
+            message_id: msg.message_id,
+            sender: msg.sender || rt.display_name,
+            preview: (msg.content || "").slice(0, 48),
+            reply_target: { ...rt },
+          };
+          renderCockpitHeader();
+          byId("cockpit-input")?.focus();
+        });
+        actWrap.append(replyBtn);
+      }
+      if (!rt.bound && !rt.paused) {
+        const bindBtn = el("button", rt.can_bind_local ? "绑定目标会话" : "去绑定 MCP", "btn-subtle btn-xs");
+        bindBtn.type = "button";
+        bindBtn.addEventListener("click", () => void bindSuggestedTargetSession(rt));
+        actWrap.append(bindBtn);
+      }
+      meta.append(actWrap);
+    }
     if (when) meta.append(el("span", when));
     wrap.append(meta);
 
@@ -1722,6 +1895,24 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
   if (btn) btn.disabled = true;
   cockpitNotice("正在发送…");
   try {
+    if (cockpitReplyContext && cockpitReplyContext.message_id) {
+      const res = await api("/api/v1/cockpit/reply-to-source", {
+        method: "POST",
+        body: {
+          reply_to_message_id: cockpitReplyContext.message_id,
+          content: text,
+        },
+      });
+      input.value = "";
+      cockpitReplyContext = null;
+      const rcpt = res.recipient ? `${res.recipient.display_name}（${(res.recipient.conversation_id || "").slice(0, 8)}）` : "原会话";
+      const statusText = res.delivery_label || DELIVERY_LABELS[res.delivery_status] || res.delivery_status;
+      cockpitNotice(`已回复原会话 ${rcpt} · ${statusText}`);
+      await loadCockpitOverview();
+      await loadCockpitMessages();
+      renderCockpitHeader();
+      return;
+    }
     const res = await api("/api/v1/cockpit/send", {
       method: "POST",
       body: {
@@ -1734,12 +1925,18 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
     if (res.conversation_id) cockpitActiveConvId = res.conversation_id;
     cockpitNotice(
       res.delivery_status === "QUEUED"
-        ? "已进入 MCP 租约队列，客户端领取并确认后标为送达。"
-        : "已发送至选定的 Antigravity 会话。"
+        ? "已写入本地收件箱（待对方领取并确认）。"
+        : res.delivery_status === "SENT"
+          ? "已发往目标会话（无对方回执）。"
+          : (res.delivery_label || DELIVERY_LABELS[res.delivery_status] || "已发送。")
     );
     await loadCockpitOverview();
     await loadCockpitMessages();
   } catch (err) {
+    if (err.code === "TARGET_SESSION_NOT_BOUND" && err.data?.suggested_bind && cockpitReplyContext) {
+      cockpitReplyContext.reply_target = { ...cockpitReplyContext.reply_target, ...err.data.suggested_bind, bound: false };
+      renderCockpitRecipientBar();
+    }
     cockpitNotice(`发送未完成：${err.message}`, "err");
   } finally {
     if (btn && !m.read_only) btn.disabled = false;

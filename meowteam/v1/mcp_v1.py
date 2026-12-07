@@ -77,9 +77,10 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         log_level="WARNING",
         instructions=(
             "Scoped MeowAI 8770 Live Cockpit MCP bridge. "
-            "Poll inbox messages with cockpit_poll_inbox (returns LEASED messages with lease_id), "
+            "Poll inbox messages with cockpit_poll_inbox (returns LEASED messages with lease_id and any verified reply_target), "
             "confirm delivery via cockpit_ack_message(message_id, lease_id), "
-            "and push visible replies/tool events via cockpit_push_message. Never send raw chain-of-thought."
+            "reply directly back to a message's verified source session via cockpit_reply_to_source(reply_to_message_id, content), "
+            "and push visible own-session replies/tool events via cockpit_push_message. Never send raw chain-of-thought."
         ),
     )
 
@@ -164,6 +165,25 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
                 "sender": hub.default_model,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
+            },
+        )
+
+    @mcp.tool(annotations=WRITE)
+    async def cockpit_reply_to_source(
+        reply_to_message_id: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """Reply directly back to the server-verified source session of an inbox message (no manual conversation ID needed)."""
+        return await hub.request(
+            "cockpit/mcp/reply-to-source",
+            method="POST",
+            body={
+                "client_app": hub.client_app,
+                "model_id": hub.default_model,
+                "session_id": hub.session_id,
+                "reply_to_message_id": reply_to_message_id,
+                "content": content,
+                "sender": hub.default_model,
             },
         )
 
