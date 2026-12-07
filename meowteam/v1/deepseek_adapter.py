@@ -387,8 +387,6 @@ class DeepSeekHarnessAdapter:
         override_id: str | None = None,
         webhook_trigger_file: Path | None = None,
         timeout_seconds: float = 120.0,
-        session_id: str | None = None,
-        session_token: str | None = None,
     ) -> dict[str, Any]:
         """Gate-checked, persistently deduplicated DeepSeek Harness trigger."""
         req_caps: list[str] = ["active_wake", "select_model"]
@@ -562,17 +560,22 @@ class DeepSeekHarnessAdapter:
             evidence_ref=ev["evidence_ref"],
             source="deepseek_harness_adapter",
         )
-        # 5. Record server-trusted adapter stop confirmation ONLY when subprocess cleanly exited (rc=0)
+        # 5. Platform-controlled runner issues a scoped credential (never exposed to child process)
+        #    and records stop confirmation ONLY after observing managed subprocess exit (rc=0)
         stop_conf: dict[str, Any] | None = None
         if proc.returncode == 0:
+            stop_cred = self.engine.issue_runner_stop_credential(
+                adapter_id="deepseek_harness_adapter",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
             stop_conf = self.engine.record_attempt_stop_confirmation(
                 attempt_id=attempt_id,
                 dispatch_id=dispatch_id,
                 client_state="STOPPED",
                 evidence_ref=f"dsh-exit://{observed_session_id or attempt_id}#rc={proc.returncode}",
-                session_id=session_id,
-                session_token=session_token,
-                adapter_source="deepseek_harness_adapter",
+                adapter_token=stop_cred["adapter_token"],
             )
         return {
             "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
