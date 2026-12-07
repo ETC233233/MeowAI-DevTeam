@@ -305,6 +305,13 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
             resolution="CANCELLED_SAFE_CHECKPOINT",
             reason="phase 1 checkpoint confirmed",
             candidate_commit_sha="base1111",
+            stop_confirmation={
+                "attempt_id": att1["attempt_id"],
+                "dispatch_id": att1["dispatch_id"],
+                "client_state": "STOPPED",
+                "verified_by": "deepseek_harness_adapter",
+                "evidence_ref": f"dsh-exit://{r1['external_session_id']}#rc={r1['exit_code']}",
+            },
         )
         resumed = self.engine.resume_handoff(
             actor="owner",
