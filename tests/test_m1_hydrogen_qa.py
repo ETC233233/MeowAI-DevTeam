@@ -528,10 +528,13 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         att3 = d3["attempt"]
         sess3 = d3["bridge_dispatch"]["session"]
         tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        # agentapi send-message logs dispatch prompts as SYSTEM_MESSAGE
         self._write_transcript_records(
             "conv-qa-exact-03",
             [
-                {"type": "USER_INPUT", "content": f"dispatch_id={att3['dispatch_id']}"},
+                {"type": "USER_INPUT", "content": "initial stand-by prompt"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att3['dispatch_id']}"},
                 {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
             ],
         )
@@ -551,6 +554,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         )
         self.assertEqual(rep_ok.status_code, 200, rep_ok.text)
         mv3 = rep_ok.json()["model_verification"]
+        self.assertEqual(mv3["scope_matched_by"], "dispatch_id_marker")
         self.assertTrue(mv3["family_matched"])
         self.assertFalse(mv3["effort_deviation"])
         self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")
@@ -758,10 +762,13 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         att3 = d3["attempt"]
         sess3 = d3["bridge_dispatch"]["session"]
         tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        # agentapi send-message logs dispatch prompts as SYSTEM_MESSAGE
         self._write_transcript_records(
             "conv-qa-exact-03",
             [
-                {"type": "USER_INPUT", "content": f"dispatch_id={att3['dispatch_id']}"},
+                {"type": "USER_INPUT", "content": "initial stand-by prompt"},
+                {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+                {"type": "SYSTEM_MESSAGE", "content": f"dispatch_id={att3['dispatch_id']}"},
                 {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
             ],
         )
@@ -781,6 +788,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         )
         self.assertEqual(rep_ok.status_code, 200, rep_ok.text)
         mv3 = rep_ok.json()["model_verification"]
+        self.assertEqual(mv3["scope_matched_by"], "dispatch_id_marker")
         self.assertTrue(mv3["family_matched"])
         self.assertFalse(mv3["effort_deviation"])
         self.assertEqual(mv3["observed_model"], "gemini-4-hydrogen-medium")

@@ -108,17 +108,18 @@ def inspect_dispatch_execution_model(
         if isinstance(obj, dict):
             records.append(obj)
 
-    # Locate the exact USER_INPUT step containing `dispatch_id=<dispatch_id>`
+    # Locate the exact USER_INPUT / SYSTEM_MESSAGE step containing `dispatch_id=<dispatch_id>`
+    # (`agentapi send-message` without `--as-user` logs dispatch prompts as `SYSTEM_MESSAGE`).
     target_marker = f"dispatch_id={dispatch_id}"
     start_idx = -1
     for i, rec in enumerate(records):
-        if rec.get("type") == "USER_INPUT" and target_marker in str(rec.get("content") or ""):
+        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE") and target_marker in str(rec.get("content") or ""):
             start_idx = i
 
     scoped_models: list[str] = []
     if start_idx >= 0:
         for rec in records[start_idx + 1 :]:
-            if rec.get("type") == "USER_INPUT":
+            if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
                 m = _DISPATCH_ID_MARKER_RE.search(str(rec.get("content") or ""))
                 if m and m.group(1) != dispatch_id:
                     break
