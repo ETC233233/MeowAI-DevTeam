@@ -337,34 +337,134 @@ class CodexCliAdapter:
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
         self._runner = runner or subprocess.run
 
+    def _verify_engine_override(
+        self,
+        *,
+        override_id: str,
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        attempt_row: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """Verify an audit_overrides record against V1ControlEngine without re-consuming it."""
+        ov_id = (override_id or "").strip()
+        if not ov_id:
+            return False, "missing override_id"
+        now = self.engine._now()
+        with self.engine._lock:
+            ov = self.engine._conn.execute(
+                "SELECT * FROM audit_overrides WHERE override_id=?",
+                (ov_id,),
+            ).fetchone()
+        if ov is None:
+            return False, f"audit override not found: {ov_id}"
+        if str(ov["pool_id"] or "") != "work_codex":
+            return False, f"audit override pool mismatch: {ov['pool_id']} != work_codex"
+        if str(ov["task_id"] or "") != task_id:
+            return False, f"audit override task mismatch: {ov['task_id']} != {task_id}"
+        if float(ov["expires_at"]) <= now:
+            return False, f"audit override expired: {ov_id}"
+
+        att_ov = str(attempt_row.get("override_id") or "").strip()
+        if att_ov and att_ov != ov_id:
+            return False, f"attempt bound to different override_id: {att_ov} != {ov_id}"
+
+        consumed_at = ov["consumed_at"]
+        consumed_att = str(ov["consumed_attempt_id"] or "").strip()
+        target_att = str(ov["target_attempt_id"] or "").strip()
+
+        if consumed_at is not None:
+            # Already consumed by engine: valid ONLY for the exact attempt & dispatch it authorized (never re-consumed).
+            if consumed_att != attempt_id or att_ov != ov_id:
+                return False, f"audit override {ov_id} already consumed for another attempt ({consumed_att or 'unknown'})"
+            return True, "verified engine-consumed override for this attempt"
+
+        # Unconsumed override: must explicitly authorize this specific attempt (never re-consumed by adapter).
+        if target_att and target_att == attempt_id:
+            return True, "verified unconsumed attempt-scoped override"
+        return False, f"audit override {ov_id} is not authorized for attempt {attempt_id} / dispatch {dispatch_id}"
+
     def check_quota_gate(
         self,
         *,
+        task_id: str = "",
         attempt_id: str | None = None,
+        dispatch_id: str = "",
         allow_v1_override_id: str | None = None,
     ) -> dict[str, Any]:
         pool = self.engine.get_pool_state("work_codex")
         eff = pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {"allowed": False, "code": f"QUOTA_{eff}", "reason": f"work_codex pool is {eff}", "v1_pool": pool}
-        if eff == "UNKNOWN" and not allow_v1_override_id:
-            code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"
-            return {"allowed": False, "code": code, "reason": f"work_codex pool is {code}; override or valid quota required", "v1_pool": pool}
-        max_slots = int(pool.get("max_slots") or 0)
-        in_use = int(pool.get("in_use_slots") or 0)
-        already_counted = False
+
+        att: dict[str, Any] | None = None
         if attempt_id:
             try:
                 att = self.engine.get_attempt(attempt_id)
-                already_counted = att.get("pool_id") == "work_codex" and att.get("status") in (
-                    "QUEUED",
-                    "DISPATCHING",
-                    "RUNNING",
-                    "RECONCILING",
-                    "SUBMITTED",
-                )
             except EngineError:
-                already_counted = False
+                att = None
+
+        if eff == "UNKNOWN":
+            if att is None:
+                return {
+                    "allowed": False,
+                    "code": "OVERRIDE_INVALID",
+                    "reason": "cannot verify override without a valid V1 attempt record",
+                    "v1_pool": pool,
+                }
+            if task_id and str(att.get("task_id") or "") != task_id:
+                return {
+                    "allowed": False,
+                    "code": "OVERRIDE_INVALID",
+                    "reason": "attempt task_id mismatch during override verification",
+                    "v1_pool": pool,
+                }
+            if dispatch_id and str(att.get("dispatch_id") or "") != dispatch_id:
+                return {
+                    "allowed": False,
+                    "code": "OVERRIDE_INVALID",
+                    "reason": "attempt dispatch_id mismatch during override verification",
+                    "v1_pool": pool,
+                }
+            if str(att.get("pool_id") or "") != "work_codex":
+                return {
+                    "allowed": False,
+                    "code": "OVERRIDE_INVALID",
+                    "reason": f"attempt pool_id {att.get('pool_id')} is not work_codex",
+                    "v1_pool": pool,
+                }
+
+            eff_ov_id = (allow_v1_override_id or att.get("override_id") or "").strip()
+            if not eff_ov_id:
+                code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"
+                return {
+                    "allowed": False,
+                    "code": code,
+                    "reason": f"work_codex pool is {code}; valid engine-verified audit override required",
+                    "v1_pool": pool,
+                }
+            ok_ov, ov_reason = self._verify_engine_override(
+                override_id=eff_ov_id,
+                task_id=task_id or str(att["task_id"]),
+                attempt_id=str(att["attempt_id"]),
+                dispatch_id=dispatch_id or str(att["dispatch_id"]),
+                attempt_row=att,
+            )
+            if not ok_ov:
+                return {
+                    "allowed": False,
+                    "code": "OVERRIDE_INVALID",
+                    "reason": ov_reason,
+                    "v1_pool": pool,
+                }
+
+        max_slots = int(pool.get("max_slots") or 0)
+        in_use = int(pool.get("in_use_slots") or 0)
+        already_counted = bool(
+            att is not None
+            and att.get("pool_id") == "work_codex"
+            and att.get("status") in ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
+        )
         other_slots = max(0, in_use - (1 if already_counted else 0))
         if max_slots <= 0 or other_slots >= max_slots:
             return {"allowed": False, "code": "SLOT_OCCUPIED", "reason": f"work_codex slots full ({in_use}/{max_slots})", "v1_pool": pool}
@@ -403,7 +503,12 @@ class CodexCliAdapter:
             code = msg.split(":", 1)[0]
             raise EngineError(403 if code == "CAPABILITY_UNSUPPORTED" else 422, code, msg) from exc
 
-        gate = self.check_quota_gate(attempt_id=attempt_id, allow_v1_override_id=override_id)
+        gate = self.check_quota_gate(
+            task_id=task_id,
+            attempt_id=attempt_id,
+            dispatch_id=dispatch_id,
+            allow_v1_override_id=override_id,
+        )
         if not gate["allowed"]:
             return {
                 "outcome": "GATE_BLOCKED",

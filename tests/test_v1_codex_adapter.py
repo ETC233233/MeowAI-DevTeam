@@ -138,6 +138,214 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(res["gate"]["code"], "QUOTA_UNKNOWN")
         self.assertEqual(len(called), 0)
 
+    def test_override_verification_rejects_arbitrary_expired_cross_task_and_accepts_valid_without_reconsuming(self) -> None:
+        called = []
+
+        def fake_runner(cmd, **kwargs):
+            called.append(list(cmd))
+            tid = f"01999999-aaaa-bbbb-cccc-{len(called):012d}"
+            stdout = json.dumps({"type": "thread.started", "thread_id": tid}) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        adapter = CodexCliAdapter(
+            engine=self.engine,
+            state_store=self.store,
+            codex_exe=Path(r"C:\Bundled\codex.exe"),
+            sessions_dir=self.sessions_dir,
+            runner=fake_runner,
+        )
+        # Keep work_codex in UNKNOWN/EXPIRED state by setting an already-expired snapshot
+        self.engine.set_pool_state(
+            pool_id="work_codex",
+            availability="AVAILABLE",
+            max_slots=1,
+            source="fixture_expired_codex",
+            ttl_seconds=1,
+        )
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE pool_states SET expires_at = ? WHERE pool_id = 'work_codex'", (self.engine._now() - 60,))
+
+        task_a, att_a = self._create_codex_attempt(dispatch_id="codex-ov-a-01")
+        task_b, att_b = self._create_codex_attempt(dispatch_id="codex-ov-b-01")
+        # Release att_b slot initially so att_a can test with 1 slot, then flip later
+        self.engine.fail_attempt(attempt_id=att_b["attempt_id"], dispatch_id=att_b["dispatch_id"], reason="free slot", source="fixture")
+
+        # 1. Arbitrary / nonexistent override_id rejected
+        r_fake = adapter.trigger_attempt(
+            task_id=task_a["task_id"],
+            attempt_id=att_a["attempt_id"],
+            dispatch_id=att_a["dispatch_id"],
+            prompt="fake override",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="medium",
+            override_id="arbitrary-nonexistent-ov-999",
+        )
+        self.assertEqual(r_fake["outcome"], "GATE_BLOCKED")
+        self.assertFalse(r_fake["dispatched"])
+        self.assertEqual(r_fake["gate"]["code"], "OVERRIDE_INVALID")
+        self.assertEqual(len(called), 0)
+
+        # 2. Expired override rejected
+        ov_exp = self.engine.grant_audit_override(
+            actor="owner",
+            reason="expired codex override",
+            account_ref="fixture-codex",
+            pool_id="work_codex",
+            task_id=task_a["task_id"],
+            target_attempt_id=att_a["attempt_id"],
+            ttl_seconds=60,
+        )
+        with self.engine._tx() as conn:
+            conn.execute(
+                "UPDATE audit_overrides SET expires_at = ? WHERE override_id = ?",
+                (self.engine._now() - 5, ov_exp["override_id"]),
+            )
+        r_exp = adapter.trigger_attempt(
+            task_id=task_a["task_id"],
+            attempt_id=att_a["attempt_id"],
+            dispatch_id=att_a["dispatch_id"],
+            prompt="expired override",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="medium",
+            override_id=ov_exp["override_id"],
+        )
+        self.assertEqual(r_exp["outcome"], "GATE_BLOCKED")
+        self.assertEqual(r_exp["gate"]["code"], "OVERRIDE_INVALID")
+        self.assertEqual(len(called), 0)
+
+        # 3. Cross-task valid override rejected (granted for task_b, passed to task_a)
+        ov_cross = self.engine.grant_audit_override(
+            actor="owner",
+            reason="cross-task override",
+            account_ref="fixture-codex",
+            pool_id="work_codex",
+            task_id=task_b["task_id"],
+            target_attempt_id=att_b["attempt_id"],
+            ttl_seconds=300,
+        )
+        r_cross = adapter.trigger_attempt(
+            task_id=task_a["task_id"],
+            attempt_id=att_a["attempt_id"],
+            dispatch_id=att_a["dispatch_id"],
+            prompt="cross-task override",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="medium",
+            override_id=ov_cross["override_id"],
+        )
+        self.assertEqual(r_cross["outcome"], "GATE_BLOCKED")
+        self.assertEqual(r_cross["gate"]["code"], "OVERRIDE_INVALID")
+        self.assertEqual(len(called), 0)
+
+        # 4. Valid unconsumed attempt-scoped override succeeds WITHOUT adapter consuming/mutating audit_overrides
+        ov_valid_unconsumed = self.engine.grant_audit_override(
+            actor="owner",
+            reason="valid attempt-scoped override",
+            account_ref="fixture-codex",
+            pool_id="work_codex",
+            task_id=task_a["task_id"],
+            target_attempt_id=att_a["attempt_id"],
+            ttl_seconds=300,
+        )
+        r_ok1 = adapter.trigger_attempt(
+            task_id=task_a["task_id"],
+            attempt_id=att_a["attempt_id"],
+            dispatch_id=att_a["dispatch_id"],
+            prompt="valid unconsumed override",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="medium",
+            override_id=ov_valid_unconsumed["override_id"],
+        )
+        self.assertEqual(r_ok1["outcome"], "COMPLETED")
+        self.assertEqual(len(called), 1)
+        with self.engine._lock:
+            ov_row1 = self.engine._conn.execute(
+                "SELECT consumed_at, consumed_attempt_id FROM audit_overrides WHERE override_id=?",
+                (ov_valid_unconsumed["override_id"],),
+            ).fetchone()
+        self.assertIsNone(ov_row1["consumed_at"])
+
+        # 5. Engine-consumed override via resume_handoff succeeds for that exact attempt WITHOUT re-consuming,
+        #    and CANNOT be replayed for another attempt!
+        ho = self.engine.request_handoff(
+            actor="owner",
+            task_id=task_a["task_id"],
+            from_attempt_id=att_a["attempt_id"],
+            trigger_reason="PHASE_COMPLETED",
+            next_step="Continue with engine-consumed override",
+            requested_model="gpt-6.2-sol",
+            requested_effort="high",
+            requested_client_entrypoint="codex_cli_exec",
+        )
+        self.engine.reconcile_handoff_source(
+            actor="owner",
+            handoff_id=ho["handoff"]["handoff_id"],
+            resolution="CANCELLED_SAFE_CHECKPOINT",
+            reason="phase 1 done",
+            candidate_commit_sha="base7777",
+            stop_evidence_event_id=r_ok1["stop_confirmation"]["stop_evidence_event_id"],
+        )
+        ov_engine_consumed = self.engine.grant_audit_override(
+            actor="owner",
+            reason="engine-consumed handoff override",
+            account_ref="fixture-codex",
+            pool_id="work_codex",
+            task_id=task_a["task_id"],
+            ttl_seconds=300,
+        )
+        resumed = self.engine.resume_handoff(
+            actor="owner",
+            handoff_id=ho["handoff"]["handoff_id"],
+            dispatch_id="codex-ov-resumed-02",
+            confirmed_repo_sha="base7777",
+            model="gpt-6.2-sol",
+            effort="high",
+            client_entrypoint="codex_cli_exec",
+            override_id=ov_engine_consumed["override_id"],
+            allow_standby_model=True,
+        )
+        att_a2 = resumed["attempt"]
+        with self.engine._lock:
+            ov_before = self.engine._conn.execute(
+                "SELECT consumed_at, consumed_attempt_id FROM audit_overrides WHERE override_id=?",
+                (ov_engine_consumed["override_id"],),
+            ).fetchone()
+        self.assertIsNotNone(ov_before["consumed_at"])
+        self.assertEqual(ov_before["consumed_attempt_id"], att_a2["attempt_id"])
+
+        r_ok2 = adapter.trigger_attempt(
+            task_id=task_a["task_id"],
+            attempt_id=att_a2["attempt_id"],
+            dispatch_id=att_a2["dispatch_id"],
+            prompt="valid engine-consumed override",
+            entrypoint="codex_cli_exec",
+            model_id="gpt-6.2-sol",
+            effort="high",
+            override_id=ov_engine_consumed["override_id"],
+        )
+        self.assertEqual(r_ok2["outcome"], "COMPLETED")
+        self.assertEqual(len(called), 2)
+        with self.engine._lock:
+            ov_after = self.engine._conn.execute(
+                "SELECT consumed_at, consumed_attempt_id FROM audit_overrides WHERE override_id=?",
+                (ov_engine_consumed["override_id"],),
+            ).fetchone()
+        self.assertEqual(ov_after["consumed_at"], ov_before["consumed_at"])
+        self.assertEqual(ov_after["consumed_attempt_id"], att_a2["attempt_id"])
+
+        # Replaying that engine-consumed override on a different attempt is rejected
+        replay_gate = adapter.check_quota_gate(
+            task_id=task_a["task_id"],
+            attempt_id=att_a["attempt_id"],
+            dispatch_id=att_a["dispatch_id"],
+            allow_v1_override_id=ov_engine_consumed["override_id"],
+        )
+        self.assertFalse(replay_gate["allowed"])
+        self.assertEqual(replay_gate["code"], "OVERRIDE_INVALID")
+
     def test_codex_cli_trigger_param_audit_dedup_and_handoff_effort_switch(self) -> None:
         self._enable_codex_pool_in_fixture()
         run_cmds: list[list[str]] = []
