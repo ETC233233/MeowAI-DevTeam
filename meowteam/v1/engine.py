@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import secrets
 import sqlite3
 import threading
 import time
@@ -37,6 +38,16 @@ TERMINAL_ATTEMPT_STATUSES = ("VERIFIED", "FAILED", "CANCELLED")
 SUBSCRIPTION_STATES = ("AVAILABLE", "LOW", "COOLDOWN", "EXHAUSTED", "UNKNOWN")
 TRUST_LEVELS = ("L1", "L2", "L3")
 FORBIDDEN_CLIENT_STATUSES = frozenset({"VERIFIED", "MERGED", "CLOSED", "DONE"})
+TRUSTED_STOP_SOURCES = frozenset(
+    {
+        "bridge_client",
+        "bridge_adapter",
+        "orchestrator",
+        "codex_cli_adapter",
+        "deepseek_harness_adapter",
+        "antigravity_agentapi",
+    }
+)
 
 
 class EngineError(Exception):
@@ -2269,6 +2280,102 @@ class V1ControlEngine:
             "from_attempt": self._attempt_dict(att_after),
         }
 
+    def record_attempt_stop_confirmation(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        client_state: str,
+        evidence_ref: str,
+        session_id: str | None = None,
+        session_token: str | None = None,
+        adapter_source: str = "bridge_adapter",
+    ) -> dict[str, Any]:
+        """Record a server-verified adapter stop confirmation for `(attempt_id, dispatch_id, session_id)`."""
+        clean_src = _clean_text(adapter_source, "adapter_source", max_len=64)
+        if clean_src not in TRUSTED_STOP_SOURCES:
+            self._audit_rejection(
+                code="UNTRUSTED_STOP_SOURCE",
+                detail=f"untrusted stop confirmation source: {clean_src}",
+                source=clean_src,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+            )
+            raise EngineError(403, "UNTRUSTED_STOP_SOURCE", f"来源 {clean_src} 无权写入可信停写确认")
+
+        clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        clean_state = _clean_text(client_state, "client_state", max_len=32).upper()
+        clean_ev = _clean_text(evidence_ref, "evidence_ref", max_len=500)
+        now = self._now()
+
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, clean_did),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+
+            bound_sid = str(att["session_id"] or "").strip()
+            if bound_sid:
+                if not session_id or session_id.strip() != bound_sid:
+                    raise EngineError(403, "SESSION_MISMATCH", "停止确认缺少或错配原 Attempt 绑定的 session_id")
+                srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (bound_sid,)).fetchone()
+                if srow is None:
+                    raise EngineError(403, "SESSION_MISMATCH", "原 Attempt 绑定会话不存在")
+                if srow["session_token_hash"]:
+                    supplied_tok = (session_token or "").strip()
+                    supplied_hash = hashlib.sha256(supplied_tok.encode("utf-8")).hexdigest() if supplied_tok else ""
+                    if not supplied_tok or not secrets.compare_digest(supplied_hash, str(srow["session_token_hash"])):
+                        raise EngineError(403, "SESSION_MISMATCH", "停止确认缺少有效的原会话令牌，拒绝伪造停写证据")
+                    if srow["token_expires_at"] is not None and float(srow["token_expires_at"]) <= now:
+                        raise EngineError(403, "SESSION_MISMATCH", "原会话令牌已过期")
+
+            if clean_state != "STOPPED":
+                ev_id = self._append_event(
+                    conn,
+                    event_type="attempt.stop_unconfirmed",
+                    source=clean_src,
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=clean_did,
+                    evidence_ref=clean_ev,
+                    payload_summary={"client_state": clean_state, "verified_by": clean_src},
+                )
+                return {
+                    "confirmed": False,
+                    "client_state": clean_state,
+                    "stop_evidence_event_id": None,
+                    "audit_event_id": ev_id,
+                }
+
+            ev_id = self._append_event(
+                conn,
+                event_type="attempt.stop_confirmed",
+                source=clean_src,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=clean_did,
+                evidence_ref=clean_ev,
+                payload_summary={
+                    "client_state": "STOPPED",
+                    "verified_by": clean_src,
+                    "evidence_ref": clean_ev,
+                },
+            )
+        return {
+            "confirmed": True,
+            "client_state": "STOPPED",
+            "stop_evidence_event_id": ev_id,
+            "attempt_id": attempt_id,
+            "dispatch_id": clean_did,
+            "session_id": bound_sid or None,
+            "verified_by": clean_src,
+            "evidence_ref": clean_ev,
+        }
+
     def reconcile_handoff_source(
         self,
         *,
@@ -2278,9 +2385,9 @@ class V1ControlEngine:
         reason: str = "original attempt reconciled at safe checkpoint",
         candidate_commit_sha: str = "",
         evidence_ref: str = "",
-        stop_confirmation: dict[str, Any] | None = None,
+        stop_evidence_event_id: str = "",
     ) -> dict[str, Any]:
-        """Mark handoff READY ONLY after engine already holds a trusted terminal state OR adapter proves exact attempt/dispatch stopped."""
+        """Mark handoff READY ONLY from engine terminal state OR a server-stored trusted `attempt.stop_confirmed` event."""
         if actor not in ("owner", "leader", "scheduler"):
             raise EngineError(403, "AUTH_FAILED", "无权对账交接原 Attempt")
         clean_res = (resolution or "").strip().upper()
@@ -2288,6 +2395,7 @@ class V1ControlEngine:
             raise EngineError(422, "INVALID_REQUEST", f"不支持的对账结论：{resolution}")
         target_att_status = "FAILED" if clean_res == "TERMINATED_FAILED" else "CANCELLED"
         clean_reason = _clean_text(reason, "reason", max_len=500)
+        clean_ev_id = _clean_text(stop_evidence_event_id, "stop_evidence_event_id", required=False, max_len=128)
         now_iso = self._now_iso()
 
         blocked_info: tuple[int, str, str, str, str] | None = None
@@ -2310,39 +2418,57 @@ class V1ControlEngine:
             if ho["status"] != "PENDING_RECONCILE":
                 raise EngineError(409, "INVALID_STATE", f"handoff status is {ho['status']}, not PENDING_RECONCILE")
 
-            # STRICT STOP-PROOF GUARD:
-            # Never clear active_attempt_id or mark an in-flight attempt terminal solely from caller's `resolution`!
+            # STRICT SERVER-AUTHORITATIVE STOP PROOF:
+            # Never trust caller-submitted STOPPED claims; read ONLY engine terminal state or
+            # a server-stored trusted `attempt.stop_confirmed` event matching (task, attempt, dispatch, session).
             verified_stop: dict[str, Any] | None = None
             if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                 verified_stop = {
                     "basis": "engine_terminal_state",
                     "attempt_id": from_att_id,
                     "dispatch_id": str(att["dispatch_id"]),
+                    "session_id": att["session_id"],
                     "client_state": "STOPPED",
                     "terminal_status": str(att["status"]),
                 }
             else:
-                conf = stop_confirmation if isinstance(stop_confirmation, dict) else None
-                conf_state = str((conf or {}).get("client_state") or "").strip().upper()
-                conf_att = str((conf or {}).get("attempt_id") or "").strip()
-                conf_did = str((conf or {}).get("dispatch_id") or "").strip()
-                conf_by = str((conf or {}).get("verified_by") or "").strip()
-                conf_ev = str((conf or {}).get("evidence_ref") or "").strip()
-                conf_sess = str((conf or {}).get("session_id") or "").strip()
+                if clean_ev_id:
+                    ev_row = conn.execute("SELECT * FROM events WHERE event_id=?", (clean_ev_id,)).fetchone()
+                else:
+                    ev_row = conn.execute(
+                        """
+                        SELECT * FROM events
+                        WHERE task_id=? AND attempt_id=? AND dispatch_id=? AND event_type='attempt.stop_confirmed'
+                        ORDER BY seq DESC LIMIT 1
+                        """,
+                        (ho["task_id"], from_att_id, str(att["dispatch_id"])),
+                    ).fetchone()
 
-                if (
-                    conf is None
-                    or conf_state != "STOPPED"
-                    or conf_att != from_att_id
-                    or conf_did != str(att["dispatch_id"])
-                    or not conf_by
-                    or not conf_ev
-                    or (conf_sess and att["session_id"] and conf_sess != str(att["session_id"]))
-                ):
+                ev_valid = False
+                ev_payload: dict[str, Any] = {}
+                if ev_row is not None:
+                    try:
+                        ev_payload = json.loads(ev_row["payload_summary"] or "{}")
+                    except json.JSONDecodeError:
+                        ev_payload = {}
+                    bound_sid = str(att["session_id"] or "").strip()
+                    ev_sid = str(ev_row["session_id"] or "").strip()
+                    ev_valid = (
+                        str(ev_row["event_type"]) == "attempt.stop_confirmed"
+                        and str(ev_row["source"]) in TRUSTED_STOP_SOURCES
+                        and str(ev_row["task_id"] or "") == str(ho["task_id"])
+                        and str(ev_row["attempt_id"] or "") == from_att_id
+                        and str(ev_row["dispatch_id"] or "") == str(att["dispatch_id"])
+                        and (not bound_sid or ev_sid == bound_sid)
+                        and str(ev_payload.get("client_state") or "").upper() == "STOPPED"
+                        and bool(str(ev_row["evidence_ref"] or "").strip())
+                    )
+
+                if not ev_valid:
                     detail = (
                         f"原 Attempt {from_att_id} 尚未达到可信终态（当前 {att['status']}），"
-                        f"且未提供绑定原 (attempt_id, dispatch_id) 的可核对停写确认"
-                        f"（client_state={conf_state or 'MISSING'}）；保持 PENDING_RECONCILE 并保留原写租约，拒绝释放。"
+                        f"且服务端事件表中无匹配原 (attempt_id, dispatch_id, session_id) 的可信停写确认事件"
+                        f"（stop_evidence_event_id={clean_ev_id or 'NONE'}）；保持 PENDING_RECONCILE 与原写租约，拒绝释放。"
                     )
                     self._append_event(
                         conn,
@@ -2356,19 +2482,21 @@ class V1ControlEngine:
                             "handoff_id": handoff_id,
                             "code": "SOURCE_STOP_UNCONFIRMED",
                             "attempt_status": str(att["status"]),
-                            "client_state": conf_state or "MISSING",
+                            "stop_evidence_event_id": clean_ev_id or None,
                             "lease_preserved": True,
                         },
                     )
                     blocked_info = (409, "SOURCE_STOP_UNCONFIRMED", detail, str(ho["task_id"]), str(att["dispatch_id"]))
                 else:
                     verified_stop = {
-                        "basis": "adapter_stop_confirmation",
-                        "attempt_id": conf_att,
-                        "dispatch_id": conf_did,
+                        "basis": "trusted_adapter_stop_event",
+                        "stop_evidence_event_id": str(ev_row["event_id"]),
+                        "attempt_id": from_att_id,
+                        "dispatch_id": str(att["dispatch_id"]),
+                        "session_id": att["session_id"],
                         "client_state": "STOPPED",
-                        "verified_by": conf_by[:128],
-                        "evidence_ref": conf_ev[:500],
+                        "verified_by": str(ev_row["source"]),
+                        "evidence_ref": str(ev_row["evidence_ref"]),
                     }
 
             if blocked_info is None:

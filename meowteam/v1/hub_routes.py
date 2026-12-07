@@ -114,13 +114,12 @@ class V1HandoffRequestInput(StrictModel):
     requested_client_entrypoint: str = Field(default="", max_length=64)
 
 
-class V1StopConfirmationInput(StrictModel):
-    attempt_id: str = Field(min_length=1, max_length=64)
+class V1AttemptStopConfirmInput(StrictModel):
     dispatch_id: str = Field(min_length=1, max_length=128)
     client_state: str = Field(min_length=1, max_length=32)
-    verified_by: str = Field(min_length=1, max_length=128)
     evidence_ref: str = Field(min_length=1, max_length=500)
     session_id: str | None = Field(default=None, max_length=64)
+    adapter_source: str = Field(default="bridge_adapter", min_length=1, max_length=64)
 
 
 class V1HandoffReconcileInput(StrictModel):
@@ -128,7 +127,7 @@ class V1HandoffReconcileInput(StrictModel):
     reason: ShortText = "original attempt reconciled at safe checkpoint"
     candidate_commit_sha: str = Field(default="", max_length=64)
     evidence_ref: str = Field(default="", max_length=500)
-    stop_confirmation: V1StopConfirmationInput | None = None
+    stop_evidence_event_id: str = Field(default="", max_length=128)
 
 
 class V1HandoffResumeInput(StrictModel):
@@ -551,6 +550,23 @@ def build_v1_engine_routes(
         status_code = 202 if res["handoff"]["status"] == "PENDING_RECONCILE" else 201
         return JSONResponse(res, status_code=status_code)
 
+    async def attempt_stop_confirmation_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        if sess is not None or not bearer:
+            raise Problem(403, "停写确认入口仅接受已认证 Bridge/Adapter 令牌，禁止浏览器会话自填")
+        body = await payload(r, V1AttemptStopConfirmInput)
+        session_token = r.headers.get("x-session-token", "").strip() or None
+        res = engine.record_attempt_stop_confirmation(
+            attempt_id=r.path_params["attempt_id"],
+            dispatch_id=body.dispatch_id,
+            client_state=body.client_state,
+            evidence_ref=body.evidence_ref,
+            session_id=body.session_id,
+            session_token=session_token,
+            adapter_source=body.adapter_source,
+        )
+        return JSONResponse(res, status_code=200)
+
     async def handoff_reconcile_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
         body = await payload(r, V1HandoffReconcileInput)
@@ -562,7 +578,7 @@ def build_v1_engine_routes(
             reason=body.reason,
             candidate_commit_sha=body.candidate_commit_sha,
             evidence_ref=body.evidence_ref,
-            stop_confirmation=body.stop_confirmation.model_dump() if body.stop_confirmation is not None else None,
+            stop_evidence_event_id=body.stop_evidence_event_id,
         )
         return JSONResponse(res, status_code=200)
 
@@ -620,6 +636,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
         Route("/api/v1/engine/client-capabilities", client_capabilities_endpoint, methods=["GET"]),
         Route("/api/v1/engine/attempts/{attempt_id}/param-evidence", param_evidence_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/attempts/{attempt_id}/stop-confirmation", attempt_stop_confirmation_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/handoffs", task_handoffs_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/handoffs/{handoff_id}/reconcile", handoff_reconcile_endpoint, methods=["POST"]),
         Route("/api/v1/engine/handoffs/{handoff_id}/resume", handoff_resume_endpoint, methods=["POST"]),
