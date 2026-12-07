@@ -35,6 +35,8 @@ class BridgeDispatchInput(StrictModel):
     session_token: str = Field(min_length=16, max_length=256)
     report_url: str = Field(default="http://127.0.0.1:8766/api/v1/bridge/report", max_length=500)
     session_token_file: str = Field(default="", max_length=500)
+    dispatch_mode: str = Field(default="dev", max_length=32)
+    target_commit_sha: str = Field(default="", max_length=64)
 
 
 class BridgeCancelInput(StrictModel):
@@ -102,6 +104,8 @@ def build_bridge_v1_routes(
             session_token=body.session_token,
             report_url=body.report_url,
             session_token_file=body.session_token_file,
+            dispatch_mode=body.dispatch_mode,
+            target_commit_sha=body.target_commit_sha,
         )
         code = 201 if res["status"] == "ACCEPTED" else 200
         return JSONResponse(res, status_code=code)
@@ -109,7 +113,7 @@ def build_bridge_v1_routes(
     async def status(request: Request):
         require_bridge_mode()
         role = require_control_actor(request)
-        if role not in ("owner", "leader", "gemini-neon"):
+        if role not in ("owner", "leader", "gemini-neon", "gemini-hydrogen"):
             raise Problem(403, "无权查询 8766 派单状态")
         dispatch_id = request.query_params.get("dispatch_id", "").strip()
         if not dispatch_id:

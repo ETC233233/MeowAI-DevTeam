@@ -173,9 +173,13 @@ class V1EngineTests(unittest.TestCase):
     def test_model_profiles_strict_validation_and_paused_claude(self) -> None:
         reg = load_model_profiles()
         self.assertEqual(reg.schema_version, "1")
-        self.assertEqual(reg.active_route_models, ("gemini-neon",))
+        self.assertEqual(reg.active_route_models, ("gemini-neon", "gemini-hydrogen"))
+        self.assertEqual(reg.qa_route_models, ("gemini-hydrogen",))
         prof, effort = reg.resolve_for_dispatch("gemini-neon")
         self.assertEqual((prof.model_id, effort), ("gemini-neon", "high"))
+        qa_prof, qa_eff = reg.resolve_for_qa_dispatch("gemini-hydrogen")
+        self.assertEqual((qa_prof.model_id, qa_eff), ("gemini-hydrogen", "medium"))
+        self.assertIsNone(qa_prof.escalation)
 
         task = self._new_task()
         self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
@@ -185,7 +189,7 @@ class V1EngineTests(unittest.TestCase):
             ("claude-sonnet-5.5", None, "MODEL_PAUSED"),
             ("claude-opus-5.5", None, "MODEL_PAUSED"),
             ("deepseek-v4.1-flash-1017", None, "ROUTE_NOT_ENABLED_IN_STAGE_1"),
-            ("gemini-hydrogen", None, "ROUTE_NOT_ENABLED_IN_STAGE_1"),
+            ("gpt-6.2-sol", None, "ROUTE_NOT_ENABLED_IN_STAGE_1"),
             ("gemini-neon", "ultra-invalid", "UNSUPPORTED_EFFORT"),
         ):
             with self.subTest(model=model, eff=eff):

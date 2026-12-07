@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import time
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from .engine import EngineError, V1ControlEngine
 
@@ -143,6 +144,46 @@ def build_neon_dispatch_prompt(
     )
 
 
+def build_hydrogen_qa_prompt(
+    *,
+    task_id: str,
+    attempt_id: str,
+    dispatch_id: str,
+    objective: str,
+    workspace_ref: str,
+    base_sha: str,
+    target_commit_sha: str,
+    session_id: str,
+    report_url: str,
+    session_token_file: str = "",
+) -> str:
+    tok_part = f"session_token_file={session_token_file}\n" if session_token_file else ""
+    parsed_url = urlsplit(report_url)
+    origin_hdr = f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.scheme and parsed_url.netloc else "http://127.0.0.1:8766"
+    return (
+        f"[MeowAI V1 Independent Read-Only QA Dispatch]\n"
+        f"reviewer=gemini-hydrogen\n"
+        f"mode=qa_readonly\n"
+        f"task_id={task_id}\n"
+        f"attempt_id={attempt_id}\n"
+        f"dispatch_id={dispatch_id}\n"
+        f"session_id={session_id}\n"
+        f"workspace={workspace_ref}\n"
+        f"base_sha={base_sha}\n"
+        f"target_commit_sha={target_commit_sha}\n"
+        f"report_url={report_url}\n"
+        f"{tok_part}"
+        f"objective={objective}\n"
+        f"Instructions: Perform STRICTLY READ-ONLY QA review of target_commit_sha inside workspace "
+        f"(DO NOT modify files and DO NOT git commit). Inspect git show --stat target_commit_sha, "
+        f"verify acceptance criteria and offline tests, read X-Session-Token from session_token_file "
+        f"(never print it), and POST JSON "
+        f"{{task_id, attempt_id, dispatch_id, report_id, session_id, event_type:'QA_PASSED' or 'QA_FAILED', "
+        f"commit_sha:'{target_commit_sha}', payload:{{verdict:'PASSED'|'FAILED', checked_sha:'{target_commit_sha}', "
+        f"summary:'...', findings:[...]}}}} with headers Origin: {origin_hdr} and X-Session-Token to report_url."
+    )
+
+
 @dataclass
 class _DispatchRecord:
     req_hash: str
@@ -150,10 +191,11 @@ class _DispatchRecord:
 
 
 class NeonBridgeAdapter:
-    """Stage-1 Antigravity 8766 + Neon ClientAdapter with L2+ short-lived session binding."""
+    """Antigravity 8766 Bridge ClientAdapter supporting Neon (dev) and Hydrogen (dedicated QA) with L2+ binding."""
 
     adapter_id = "antigravity-8766"
-    allowed_models = frozenset({"gemini-neon", "neon"})
+    allowed_models = frozenset({"gemini-neon", "neon", "gemini-hydrogen", "hydrogen"})
+    qa_models = frozenset({"gemini-hydrogen"})
 
     def __init__(
         self,
@@ -167,11 +209,17 @@ class NeonBridgeAdapter:
         self._clock = clock or time.time
         self._dispatches: dict[str, _DispatchRecord] = {}
 
-    def _require_neon_model(self, model: str) -> str:
+    def _resolve_antigravity_model(self, model: str) -> str:
         cleaned = (model or "").strip().lower()
-        if cleaned not in self.allowed_models:
-            raise EngineError(403, "UNSUPPORTED", f"Stage-1 8766 bridge only supports gemini-neon, rejected {model!r}")
-        return "gemini-neon"
+        if cleaned in ("gemini-neon", "neon"):
+            return "gemini-neon"
+        if cleaned in ("gemini-hydrogen", "hydrogen"):
+            return "gemini-hydrogen"
+        raise EngineError(
+            403,
+            "UNSUPPORTED",
+            f"8766 bridge only supports gemini-neon and gemini-hydrogen, rejected {model!r}",
+        )
 
     def bind_session(
         self,
@@ -182,7 +230,7 @@ class NeonBridgeAdapter:
         provider_account_ref: str = "google-ai-pro",
         ttl_seconds: float = 900.0,
     ) -> dict[str, Any]:
-        canonical_model = self._require_neon_model(requested_model)
+        canonical_model = self._resolve_antigravity_model(requested_model)
         conv_id = conversation_id.strip()
         if not conv_id:
             raise EngineError(422, "INVALID_REQUEST", "conversation_id is required")
@@ -266,11 +314,28 @@ class NeonBridgeAdapter:
         session_token: str,
         report_url: str = "http://127.0.0.1:8766/api/v1/bridge/report",
         session_token_file: str = "",
+        dispatch_mode: str = "dev",
+        target_commit_sha: str = "",
     ) -> dict[str, Any]:
-        canonical_model = self._require_neon_model(model)
+        canonical_model = self._resolve_antigravity_model(model)
+        mode = (dispatch_mode or "dev").strip().lower()
+        if mode not in ("dev", "qa_readonly"):
+            raise EngineError(422, "INVALID_REQUEST", f"unsupported dispatch_mode: {dispatch_mode!r}")
+        if mode == "qa_readonly" and canonical_model not in self.qa_models:
+            raise EngineError(
+                403,
+                "QA_ROUTE_ONLY",
+                f"dedicated QA route requires gemini-hydrogen (never falls back to {canonical_model})",
+            )
         session = self.verify_session_token(session_id, session_token)
         if session["trust_level"] not in ("L2", "L3"):
-            raise EngineError(403, "SESSION_MISMATCH", "Stage-1 bridge requires L2+ session binding")
+            raise EngineError(403, "SESSION_MISMATCH", "8766 bridge requires L2+ session binding")
+        if str(session.get("requested_model") or "").strip().lower() != canonical_model:
+            raise EngineError(
+                403,
+                "SESSION_MISMATCH",
+                f"session is bound to {session.get('requested_model')}, cannot dispatch {canonical_model}",
+            )
 
         req_hash = _canonical_hash(
             {
@@ -280,6 +345,8 @@ class NeonBridgeAdapter:
                 "objective": objective,
                 "workspace_ref": workspace_ref,
                 "base_sha": base_sha,
+                "target_commit_sha": target_commit_sha,
+                "dispatch_mode": mode,
                 "model": canonical_model,
                 "effort": effort,
                 "session_id": session_id,
@@ -303,32 +370,52 @@ class NeonBridgeAdapter:
         )
 
         # Wake real bound Antigravity conversation (never includes raw session_token in wake logs)
-        prompt = build_neon_dispatch_prompt(
-            task_id=task_id,
-            attempt_id=attempt_id,
-            dispatch_id=dispatch_id,
-            objective=objective,
-            workspace_ref=workspace_ref,
-            base_sha=base_sha,
-            session_id=session_id,
-            report_url=report_url,
-            session_token_file=session_token_file,
-        )
+        if mode == "qa_readonly":
+            prompt = build_hydrogen_qa_prompt(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                objective=objective,
+                workspace_ref=workspace_ref,
+                base_sha=base_sha,
+                target_commit_sha=target_commit_sha or base_sha,
+                session_id=session_id,
+                report_url=report_url,
+                session_token_file=session_token_file,
+            )
+            title = f"MeowAI QA {task_id[:8]}"
+        else:
+            prompt = build_neon_dispatch_prompt(
+                task_id=task_id,
+                attempt_id=attempt_id,
+                dispatch_id=dispatch_id,
+                objective=objective,
+                workspace_ref=workspace_ref,
+                base_sha=base_sha,
+                session_id=session_id,
+                report_url=report_url,
+                session_token_file=session_token_file,
+            )
+            title = f"MeowAI Task {task_id[:8]}"
         self.agentapi.send_message(
             session["external_session_ref"],
             prompt,
-            title=f"MeowAI Task {task_id[:8]}",
+            title=title,
             as_user=False,
         )
 
         response = {
             "status": "ACCEPTED",
+            "dispatch_mode": mode,
+            "model": canonical_model,
             "task_id": task_id,
             "attempt_id": attempt_id,
             "dispatch_id": dispatch_id,
             "session_id": session_id,
             "external_session_ref": session["external_session_ref"],
             "trust_level": session["trust_level"],
+            "verified_model": session.get("verified_model"),
+            "verified_effort": session.get("verified_effort"),
             "verification_basis": session["verification_basis"],
         }
         self._dispatches[dispatch_id] = _DispatchRecord(req_hash=req_hash, response=response)

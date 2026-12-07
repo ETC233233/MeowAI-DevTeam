@@ -66,10 +66,12 @@ class ModelProfilesRegistry:
         phase: str,
         active_route_models: tuple[str, ...],
         profiles: dict[str, ModelProfile],
+        qa_route_models: tuple[str, ...] = (),
     ) -> None:
         self.schema_version = schema_version
         self.phase = phase
         self.active_route_models = active_route_models
+        self.qa_route_models = qa_route_models
         self._profiles = dict(profiles)
 
     def get(self, raw_model: str) -> ModelProfile | None:
@@ -92,6 +94,30 @@ class ModelProfilesRegistry:
             raise ValueError(f"MODEL_PAUSED:{profile.model_id}")
         if profile.model_id not in self.active_route_models or profile.status != "ACTIVE":
             raise ValueError(f"ROUTE_NOT_ENABLED_IN_STAGE_1:{profile.model_id}")
+        effort = (requested_effort or profile.default_effort).strip().lower()
+        if effort not in profile.supported_efforts:
+            raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{effort}")
+        return profile, effort
+
+    def resolve_for_qa_dispatch(
+        self,
+        requested_model: str = "gemini-hydrogen",
+        requested_effort: str | None = None,
+        *,
+        executor_model_id: str | None = None,
+    ) -> tuple[ModelProfile, str]:
+        """Resolve dedicated independent QA reviewer (never falls back to original executor)."""
+        profile = self.get(requested_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{requested_model}")
+        if profile.status == "PAUSED":
+            raise ValueError(f"MODEL_PAUSED:{profile.model_id}")
+        if executor_model_id and profile.model_id == executor_model_id.strip().lower():
+            raise ValueError(f"SELF_REVIEW_FORBIDDEN:{profile.model_id}")
+        if profile.model_id not in self.qa_route_models or "qa_review" not in profile.allowed_task_types:
+            raise ValueError(f"QA_ROUTE_ONLY:{profile.model_id}")
+        if profile.status != "ACTIVE" or profile.model_id not in self.active_route_models:
+            raise ValueError(f"QA_REVIEWER_UNAVAILABLE:{profile.model_id}")
         effort = (requested_effort or profile.default_effort).strip().lower()
         if effort not in profile.supported_efforts:
             raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{effort}")
@@ -154,9 +180,11 @@ def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
             agentapi_model=str(item.get("agentapi_model") or "").strip(),
         )
     active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
+    qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
         phase=str(raw.get("phase") or "stage_1").strip(),
         active_route_models=active,
+        qa_route_models=qa_routes,
         profiles=profiles,
     )

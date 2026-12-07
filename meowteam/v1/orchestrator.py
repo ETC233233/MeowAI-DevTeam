@@ -82,11 +82,17 @@ class V1Orchestrator:
             return mapped
         return None
 
-    def prepare_worktree_for_attempt(self, *, task: dict[str, Any], attempt: dict[str, Any]) -> dict[str, Any] | None:
-        """Create an isolated detached Git Worktree if repo_ref is configured and base_sha is set."""
+    def prepare_worktree_for_attempt(
+        self,
+        *,
+        task: dict[str, Any],
+        attempt: dict[str, Any],
+        checkout_sha: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Create an isolated detached Git Worktree if repo_ref is configured and a base/target SHA is set."""
         if attempt.get("workspace_path"):
             return None
-        base_sha = str(task.get("base_sha") or "").strip()
+        base_sha = str(checkout_sha or task.get("base_sha") or "").strip()
         repo_path = self.resolve_repo_path(str(task.get("repo_ref") or ""))
         if not base_sha or repo_path is None:
             return None
@@ -136,6 +142,8 @@ class V1Orchestrator:
         conversation_id: str | None = None,
         session_id: str | None = None,
         session_token: str | None = None,
+        dispatch_mode: str = "dev",
+        target_commit_sha: str = "",
     ) -> dict[str, Any] | None:
         """Bind an L2+ session (when conversation_id is supplied) and forward dispatch to 8766 bridge."""
         conv = (conversation_id or "").strip()
@@ -202,6 +210,8 @@ class V1Orchestrator:
                         "session_token": stok,
                         "report_url": f"{self.bridge_url}/api/v1/bridge/report",
                         "session_token_file": str(token_file),
+                        "dispatch_mode": dispatch_mode,
+                        "target_commit_sha": target_commit_sha,
                     },
                 )
                 d_data = d_res.json() if d_res.content else {}

@@ -692,6 +692,269 @@ class V1ControlEngine:
         self._audit_rejection(code=err_code, detail=err_detail, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
         raise EngineError(status_code, err_code, err_detail)
 
+    def dispatch_qa_review(
+        self,
+        *,
+        actor: str,
+        task_id: str,
+        dispatch_id: str,
+        target_commit_sha: str | None = None,
+        model: str = "gemini-hydrogen",
+        effort: str | None = None,
+        workspace_path: str | None = None,
+        lease_seconds: float = 300.0,
+        override_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dedicated independent QA review route (Hydrogen only; NEVER falls back to Neon or original executor)."""
+        if actor not in ("owner", "leader", "scheduler"):
+            self._audit_rejection(code="AUTH_FAILED", detail="unauthorized QA dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
+            raise EngineError(403, "AUTH_FAILED", "无权派发独立 QA 复核")
+        clean_dispatch_id = _clean_text(dispatch_id, "dispatch_id", max_len=128)
+        if lease_seconds <= 0:
+            raise EngineError(422, "INVALID_REQUEST", "lease_seconds must be positive")
+
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        reject_info: tuple[int, str, str] | None = None
+        original_executor_model: str | None = None
+        original_executor_ext_ref: str | None = None
+
+        with self._lock:
+            t_pre = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if t_pre is not None and t_pre["verified_attempt_id"]:
+                orig_att = self._conn.execute(
+                    "SELECT model_id, session_id FROM attempts WHERE attempt_id=?",
+                    (t_pre["verified_attempt_id"],),
+                ).fetchone()
+                if orig_att is not None:
+                    original_executor_model = str(orig_att["model_id"])
+                    if orig_att["session_id"]:
+                        orig_sess = self._conn.execute(
+                            "SELECT external_session_ref FROM sessions WHERE session_id=?",
+                            (orig_att["session_id"],),
+                        ).fetchone()
+                        if orig_sess is not None:
+                            original_executor_ext_ref = str(orig_sess["external_session_ref"] or "")
+
+        try:
+            profile, resolved_effort = self.profiles.resolve_for_qa_dispatch(
+                model, effort, executor_model_id=original_executor_model
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            code = msg.split(":", 1)[0]
+            if code == "QA_REVIEWER_UNAVAILABLE":
+                self._audit_rejection(code="QA_PAUSED", detail=f"{msg} (no fallback to executor)", source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+                raise EngineError(503, "QA_PAUSED", f"独立 QA 成员不可用，已暂停复核（禁止回退给原执行者）：{msg}") from exc
+            status = 403 if code in ("MODEL_PAUSED", "QA_ROUTE_ONLY", "SELF_REVIEW_FORBIDDEN") else 422
+            self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+            raise EngineError(status, code, msg) from exc
+
+        clean_conv = (conversation_id or "").strip()
+        if clean_conv and original_executor_ext_ref and clean_conv == original_executor_ext_ref:
+            self._audit_rejection(
+                code="SELF_REVIEW_FORBIDDEN",
+                detail="QA conversation_id matches original executor session",
+                source=actor,
+                task_id=task_id,
+                dispatch_id=clean_dispatch_id,
+            )
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "独立 QA 必须使用独立会话，禁止复用原执行者会话")
+
+        resolved_target_sha = _clean_text(target_commit_sha, "target_commit_sha", required=False, max_len=64)
+        with self._tx() as conn:
+            existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_dispatch_id,)).fetchone()
+            task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task_row is None:
+                reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
+            else:
+                effective_sha = resolved_target_sha or str(task_row["verified_commit_sha"] or "").strip() or str(task_row["base_sha"] or "").strip()
+                req_hash = _canonical_hash(
+                    {
+                        "mode": "qa_readonly",
+                        "task_id": task_id,
+                        "target_commit_sha": effective_sha,
+                        "model_id": profile.model_id,
+                        "effort": resolved_effort,
+                        "workspace_path": workspace_path or "",
+                    }
+                )
+                if existing is not None:
+                    if existing["request_hash"] == req_hash:
+                        return {
+                            "outcome": "ALREADY_ACCEPTED",
+                            "dispatch_mode": "qa_readonly",
+                            "target_commit_sha": effective_sha,
+                            "attempt": self._attempt_dict(existing),
+                        }
+                    reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
+                elif not effective_sha:
+                    reject_info = (422, "INVALID_REQUEST", "QA review requires target_commit_sha (or task verified_commit_sha/base_sha)")
+                elif task_row["status"] not in ("OPEN", "VERIFIED"):
+                    reject_info = (409, "INVALID_STATE", f"task status is {task_row['status']}, cannot run QA review")
+                elif int(task_row["dispatch_frozen"]) == 1:
+                    reject_info = (409, "DISPATCH_FROZEN", task_row["freeze_reason"] or "task dispatch is frozen")
+                elif task_row["active_attempt_id"] is not None:
+                    reject_info = (409, "ATTEMPT_IN_FLIGHT", "task already has an active attempt")
+                else:
+                    pool = self._effective_pool_state(conn, profile.pool, now)
+                    eff_avail = pool["effective_availability"]
+                    used_override_id: str | None = None
+
+                    if eff_avail == "COOLDOWN":
+                        reject_info = (409, "QUOTA_COOLDOWN", f"pool {profile.pool} is in COOLDOWN")
+                    elif eff_avail == "EXHAUSTED":
+                        reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
+                    elif eff_avail == "UNKNOWN":
+                        if not override_id:
+                            code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                        else:
+                            ov = conn.execute(
+                                "SELECT * FROM audit_overrides WHERE override_id=?",
+                                (override_id,),
+                            ).fetchone()
+                            if (
+                                ov is None
+                                or ov["consumed_at"] is not None
+                                or ov["pool_id"] != profile.pool
+                                or ov["task_id"] != task_id
+                                or float(ov["expires_at"]) <= now
+                            ):
+                                reject_info = (403, "OVERRIDE_INVALID", "audit override missing, expired, mismatched, or already consumed")
+                            else:
+                                used_override_id = ov["override_id"]
+
+                    if reject_info is None and pool["in_use_slots"] >= pool["max_slots"]:
+                        reject_info = (
+                            409,
+                            "SLOT_OCCUPIED",
+                            f"pool {profile.pool} concurrency slots full ({pool['in_use_slots']}/{pool['max_slots']})",
+                        )
+
+                    if reject_info is None and session_id is not None:
+                        srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                        if srow is None or srow["status"] != "ACTIVE":
+                            reject_info = (403, "SESSION_MISMATCH", "session missing or not ACTIVE")
+                        elif str(srow["requested_model"]).strip().lower() != profile.model_id:
+                            reject_info = (403, "SESSION_MISMATCH", f"QA session must be bound to {profile.model_id}, not {srow['requested_model']}")
+                        elif original_executor_ext_ref and str(srow["external_session_ref"] or "") == original_executor_ext_ref:
+                            reject_info = (403, "SELF_REVIEW_FORBIDDEN", "QA session cannot share conversation with original executor")
+
+                    if reject_info is None:
+                        attempt_id = uuid4().hex
+                        conn.execute(
+                            """
+                            INSERT INTO attempts(
+                                attempt_id, task_id, session_id, dispatch_id, request_hash,
+                                pool_id, model_id, effort, status, cancel_requested,
+                                workspace_path, lease_expires_at, infra_heartbeat_at,
+                                commit_sha, override_id, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                attempt_id,
+                                task_id,
+                                session_id,
+                                clean_dispatch_id,
+                                req_hash,
+                                profile.pool,
+                                profile.model_id,
+                                resolved_effort,
+                                workspace_path,
+                                now + float(lease_seconds),
+                                now,
+                                effective_sha,
+                                used_override_id,
+                                now_iso,
+                                now_iso,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET active_attempt_id=?, updated_at=? WHERE task_id=?",
+                            (attempt_id, now_iso, task_id),
+                        )
+                        if used_override_id is not None:
+                            conn.execute(
+                                "UPDATE audit_overrides SET consumed_at=?, consumed_attempt_id=? WHERE override_id=?",
+                                (now_iso, attempt_id, used_override_id),
+                            )
+                        self._append_event(
+                            conn,
+                            event_type="qa.dispatched",
+                            source=actor,
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            session_id=session_id,
+                            dispatch_id=clean_dispatch_id,
+                            payload_summary={
+                                "mode": "qa_readonly",
+                                "pool_id": profile.pool,
+                                "model_id": profile.model_id,
+                                "effort": resolved_effort,
+                                "target_commit_sha": effective_sha,
+                                "original_executor_model": original_executor_model,
+                                "override_id": used_override_id,
+                            },
+                        )
+                        created = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+                        return {
+                            "outcome": "ACCEPTED",
+                            "dispatch_mode": "qa_readonly",
+                            "target_commit_sha": effective_sha,
+                            "attempt": self._attempt_dict(created),
+                        }
+
+        status_code, err_code, err_detail = reject_info
+        self._audit_rejection(code=err_code, detail=err_detail, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
+        raise EngineError(status_code, err_code, err_detail)
+
+    def pause_qa_review(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        reason: str,
+        source: str = "orchestrator",
+    ) -> dict[str, Any]:
+        """Pause an independent QA attempt when Hydrogen is unavailable (NEVER fall back to Neon)."""
+        clean_reason = _clean_text(reason, "reason", max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "QA attempt/dispatch_id not found")
+            if att["status"] not in TERMINAL_ATTEMPT_STATUSES:
+                conn.execute(
+                    "UPDATE attempts SET status='CANCELLED', failure_reason=?, updated_at=? WHERE attempt_id=?",
+                    (f"QA_PAUSED: {clean_reason}", now_iso, attempt_id),
+                )
+                conn.execute(
+                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                    (now_iso, att["task_id"], attempt_id),
+                )
+            self._append_event(
+                conn,
+                event_type="qa.paused",
+                source=source,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                dispatch_id=dispatch_id,
+                payload_summary={
+                    "reason": clean_reason,
+                    "reviewer_model": att["model_id"],
+                    "fallback_to_neon": False,
+                },
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+        return self._attempt_dict(updated)
+
     def attach_attempt_session(
         self,
         *,
@@ -873,7 +1136,7 @@ class V1ControlEngine:
             )
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "客户端最高仅可回报至 SUBMITTED，无权宣布验证通过或合并")
 
-        if ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED"):
+        if ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED", "QA_PASSED", "QA_FAILED"):
             raise EngineError(422, "INVALID_REQUEST", f"unsupported client report event_type: {ev_type}")
 
         payload_hash = _canonical_hash(
@@ -947,6 +1210,49 @@ class V1ControlEngine:
                             "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
                             (now_iso, task_id, attempt_id),
                         )
+                    elif ev_type in ("QA_PASSED", "QA_FAILED"):
+                        if str(att["model_id"]).strip().lower() not in self.profiles.qa_route_models:
+                            reject_info = (
+                                403,
+                                "FORBIDDEN_ROLE_TRANSITION",
+                                f"only dedicated QA reviewer may report {ev_type}, rejected {att['model_id']}",
+                            )
+                        elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
+                            reject_info = (409, "INVALID_STATE", f"cannot report {ev_type} from {att['status']}")
+                        else:
+                            sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64) or str(att["commit_sha"] or "")
+                            if not sha:
+                                reject_info = (422, "INVALID_REQUEST", f"{ev_type} report requires checked commit_sha")
+                            elif ev_type == "QA_PASSED":
+                                # Release slot & active_attempt_id cleanly without modifying task.status / task.verified_*
+                                conn.execute(
+                                    """
+                                    UPDATE attempts
+                                    SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
+                                        task_progress_at=?, updated_at=?
+                                    WHERE attempt_id=?
+                                    """,
+                                    (sha, evidence_ref, now, now_iso, attempt_id),
+                                )
+                                conn.execute(
+                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                    (now_iso, task_id, attempt_id),
+                                )
+                            else:
+                                reason = str(body.get("summary") or body.get("reason") or "qa_review_failed")
+                                conn.execute(
+                                    """
+                                    UPDATE attempts
+                                    SET status='FAILED', commit_sha=?, failure_reason=?,
+                                        evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=?
+                                    WHERE attempt_id=?
+                                    """,
+                                    (sha, reason[:500], evidence_ref, now, now_iso, attempt_id),
+                                )
+                                conn.execute(
+                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                    (now_iso, task_id, attempt_id),
+                                )
                     elif ev_type == "CANCELLED":
                         reason = str(body.get("reason") or "confirmed_cancelled")
                         conn.execute(
@@ -963,9 +1269,12 @@ class V1ControlEngine:
                         )
 
                 if reject_info is None:
+                    logged_event_type = (
+                        f"qa.{ev_type[3:].lower()}" if ev_type in ("QA_PASSED", "QA_FAILED") else f"client.{ev_type.lower()}"
+                    )
                     self._append_event(
                         conn,
-                        event_type=f"client.{ev_type.lower()}",
+                        event_type=logged_event_type,
                         source=source,
                         task_id=task_id,
                         attempt_id=attempt_id,
@@ -973,7 +1282,7 @@ class V1ControlEngine:
                         dispatch_id=dispatch_id,
                         report_id=clean_report_id,
                         payload_hash=payload_hash,
-                        payload_summary={"event_type": ev_type, "commit_sha": commit_sha, **body},
+                        payload_summary={"event_type": ev_type, "commit_sha": commit_sha or att["commit_sha"], **body},
                         evidence_ref=evidence_ref,
                     )
                     updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
