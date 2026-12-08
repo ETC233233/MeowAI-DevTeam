@@ -266,6 +266,9 @@ def build_hub(
     require_default_leader: bool = True,
     collector_secret: bytes | None = None,
     v1_db_path: Path | None = None,
+    v1_quota_observations_path: Path | None = None,
+    v1_expected_pool_accounts: dict[str, str] | None = None,
+    v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
     worktrees_root: Path | None = None,
@@ -314,7 +317,15 @@ def build_hub(
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
-    v1_engine = V1ControlEngine(resolved_v1_db, agy_brain_dir=cockpit_brain_dir)
+    resolved_obs_path = v1_quota_observations_path or (hub_state_dir / "quota-observations.json")
+    v1_engine = V1ControlEngine(
+        resolved_v1_db,
+        agy_brain_dir=cockpit_brain_dir,
+        quota_observations_path=resolved_obs_path if effective_collector_secret is not None else v1_quota_observations_path,
+        collector_secret=effective_collector_secret,
+        expected_pool_accounts=v1_expected_pool_accounts,
+        pool_low_policies=v1_pool_low_policies,
+    )
     neon_mount = by_id.get("neon")
     v1_orchestrator = V1Orchestrator(
         v1_engine,

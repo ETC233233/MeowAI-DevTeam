@@ -15,12 +15,23 @@ and hardened for Issue #11 + PR #12 review (B1, B3):
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
+import threading
+import time
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 GROUPS = (
     ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
@@ -106,6 +117,115 @@ def write_signed_observations(path: Path, observations: dict, secret: bytes) -> 
         else:
             signed[pool] = row
     Path(path).write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+
+
+_IN_PROCESS_LOCKS_GUARD = threading.Lock()
+_IN_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    key = os.path.normcase(str(path.resolve()))
+    with _IN_PROCESS_LOCKS_GUARD:
+        lock = _IN_PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _IN_PROCESS_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _observation_file_lock(path: Path, timeout_seconds: float = 10.0):
+    """Cross-thread + cross-process advisory lock protecting observation read-modify-write."""
+    target = Path(path)
+    thread_lock = _get_path_lock(target)
+    if not thread_lock.acquire(timeout=float(timeout_seconds)):
+        raise TimeoutError(f"timed out waiting for in-process observation lock on {target}")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(f"{target}.lock")
+        with lock_path.open("a+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fd = fh.fileno()
+            deadline = time.monotonic() + float(timeout_seconds)
+            acquired = False
+            while not acquired:
+                try:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except OSError as exc:
+                    if os.name != "nt" and exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out waiting for observation lock {lock_path}") from exc
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                try:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        thread_lock.release()
+
+
+def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> dict:
+    """Atomically sign and update a single pool entry without wiping sibling pools.
+
+    Protected by both an in-process per-path lock and an OS-level `<path>.lock` file lock
+    across the entire read -> modify -> temp-write -> os.replace cycle.
+    Raises ValueError if an existing observations file is corrupt or not a JSON object.
+    """
+    if not isinstance(row, dict):
+        raise ValueError("observation row must be a dict")
+    target = Path(path)
+    with _observation_file_lock(target):
+        if target.exists():
+            try:
+                raw_text = target.read_text(encoding="utf-8")
+                loaded = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"corrupt observations file {target}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"observations file {target} must contain a JSON object")
+            data = dict(loaded)
+        else:
+            data = {}
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        signed_row = {**row, "signature": sign_observation(pool, row, secret)}
+        data[pool] = signed_row
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False))
+                fh.flush()
+                os.fsync(fh.fileno())
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.005)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return signed_row
 
 
 def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:

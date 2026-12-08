@@ -32,6 +32,7 @@ from .qa_evidence import (
     inspect_dispatch_execution_model,
     parse_observed_antigravity_model,
 )
+from .quota_collector import read_and_validate_pool_snapshot
 
 ACTIVE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
 TERMINAL_ATTEMPT_STATUSES = ("VERIFIED", "FAILED", "CANCELLED")
@@ -99,11 +100,21 @@ class V1ControlEngine:
         profiles: ModelProfilesRegistry | None = None,
         clock: Callable[[], float] | None = None,
         agy_brain_dir: Path | str | None = None,
+        quota_observations_path: Path | str | None = None,
+        collector_secret: bytes | None = None,
+        expected_pool_accounts: dict[str, str] | None = None,
+        pool_low_policies: dict[str, dict[str, Any]] | None = None,
+        low_threshold_pct: float = 20.0,
     ) -> None:
         self.db_path = str(db_path)
         self.profiles = profiles or load_model_profiles()
         self._clock = clock or time.time
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
+        self.quota_observations_path = Path(quota_observations_path) if quota_observations_path is not None else None
+        self.collector_secret = collector_secret
+        self.expected_pool_accounts = dict(expected_pool_accounts or {})
+        self.pool_low_policies = {k: dict(v) for k, v in (pool_low_policies or {}).items()}
+        self.low_threshold_pct = float(low_threshold_pct)
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -335,13 +346,19 @@ class V1ControlEngine:
         max_slots: int | None = None,
         ttl_seconds: float | None = 900.0,
         source: str = "observation",
+        expires_at: float | None = None,
+        checked_at: str | None = None,
     ) -> dict[str, Any]:
         avail = availability.strip().upper()
         if avail not in SUBSCRIPTION_STATES:
             raise EngineError(422, "INVALID_REQUEST", f"invalid availability: {availability}")
         now = self._now()
         now_iso = _iso_from_ts(now)
-        expires_at = (now + float(ttl_seconds)) if (ttl_seconds is not None and avail in ("AVAILABLE", "LOW")) else None
+        resolved_checked_at = checked_at or now_iso
+        if expires_at is not None:
+            resolved_expires_at: float | None = float(expires_at)
+        else:
+            resolved_expires_at = (now + float(ttl_seconds)) if (ttl_seconds is not None and avail in ("AVAILABLE", "LOW")) else None
         with self._tx() as conn:
             existing = conn.execute("SELECT max_slots FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
             slots = int(max_slots) if max_slots is not None else (int(existing["max_slots"]) if existing else 1)
@@ -359,15 +376,152 @@ class V1ControlEngine:
                     source=excluded.source,
                     updated_at=excluded.updated_at
                 """,
-                (pool_id, avail, slots, now_iso, expires_at, source, now_iso),
+                (pool_id, avail, slots, resolved_checked_at, resolved_expires_at, source, now_iso),
             )
             self._append_event(
                 conn,
                 event_type="pool.state_updated",
                 source=source,
-                payload_summary={"pool_id": pool_id, "availability": avail, "max_slots": slots, "expires_at": expires_at},
+                payload_summary={
+                    "pool_id": pool_id,
+                    "availability": avail,
+                    "max_slots": slots,
+                    "checked_at": resolved_checked_at,
+                    "expires_at": resolved_expires_at,
+                },
             )
-        return self.get_pool_state(pool_id)
+        return self.get_pool_state(pool_id, auto_sync=False)
+
+    def _low_policy_for(self, pool_id: str) -> tuple[int, float]:
+        pol = self.pool_low_policies.get(pool_id) or {}
+        low_max_slots = max(1, int(pol.get("max_slots", 1)))
+        low_min_interval = max(0.0, float(pol.get("min_interval_seconds", 0.0)))
+        return low_max_slots, low_min_interval
+
+    def sync_pool_from_observations(
+        self,
+        pool_id: str = "gemini",
+        *,
+        observations_path: Path | str | None = None,
+        collector_secret: bytes | None = None,
+        expected_account_ref: str | None = None,
+        normal_max_slots: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate signed collector snapshot for `pool_id` and sync into `pool_states`.
+
+        Guarantees:
+        - Verifies HMAC signature, collector allowlist, and target subscription-pool identity.
+        - Preserves the snapshot's original `checked_at` & `expires_at` strictly (re-importing NEVER extends TTL).
+        - Fails closed to `UNKNOWN` (preserving expired timestamp when expired) on any verification failure.
+        """
+        path = Path(observations_path) if observations_path is not None else self.quota_observations_path
+        secret = collector_secret if collector_secret is not None else self.collector_secret
+        exp_acct = expected_account_ref if expected_account_ref is not None else self.expected_pool_accounts.get(pool_id)
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+
+        if path is None:
+            return {"synced": False, "code": "QUOTA_MISSING", "detail": "quota_observations_path not configured", "pool": self.get_pool_state(pool_id, auto_sync=False)}
+
+        verdict = read_and_validate_pool_snapshot(
+            path,
+            pool_id=pool_id,
+            collector_secret=secret,
+            now_ts=now,
+            expected_account_ref=exp_acct,
+            low_threshold_pct=self.low_threshold_pct,
+        )
+        low_max_slots, _ = self._low_policy_for(pool_id)
+
+        with self._tx() as conn:
+            existing = conn.execute("SELECT * FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
+            base_slots = int(normal_max_slots) if normal_max_slots is not None else (
+                max(1, int(existing["max_slots"])) if existing and int(existing["max_slots"]) > 0 else 1
+            )
+            if verdict["ok"]:
+                avail = str(verdict["availability"])
+                if avail in ("EXHAUSTED", "COOLDOWN"):
+                    slots = 0
+                elif avail == "LOW":
+                    slots = min(base_slots, low_max_slots)
+                else:
+                    slots = base_slots
+                src_label = f"{verdict['source']}:{verdict['account_ref']}"
+                snap_checked = str(verdict["checked_at"])
+                snap_expires = float(verdict["expires_at"])
+                # Avoid noisy duplicate audit events when re-importing identical unchanged snapshot
+                unchanged = bool(
+                    existing is not None
+                    and str(existing["availability"]) == avail
+                    and int(existing["max_slots"]) == slots
+                    and str(existing["checked_at"] or "") == snap_checked
+                    and existing["expires_at"] is not None
+                    and abs(float(existing["expires_at"]) - snap_expires) < 1e-6
+                    and str(existing["source"] or "") == src_label
+                )
+                conn.execute(
+                    """
+                    INSERT INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(pool_id) DO UPDATE SET
+                        availability=excluded.availability,
+                        max_slots=excluded.max_slots,
+                        checked_at=excluded.checked_at,
+                        expires_at=excluded.expires_at,
+                        source=excluded.source,
+                        updated_at=excluded.updated_at
+                    """,
+                    (pool_id, avail, slots, snap_checked, snap_expires, src_label, now_iso),
+                )
+                if not unchanged:
+                    self._append_event(
+                        conn,
+                        event_type="pool.snapshot_synced",
+                        source=src_label,
+                        payload_summary={
+                            "pool_id": pool_id,
+                            "availability": avail,
+                            "max_slots": slots,
+                            "checked_at": snap_checked,
+                            "expires_at": snap_expires,
+                            "metrics": verdict.get("metrics", {}),
+                        },
+                    )
+                pool_out = self._effective_pool_state(conn, pool_id, now)
+                return {"synced": True, "code": "OK", "unchanged": unchanged, "pool": pool_out, "metrics": verdict.get("metrics", {})}
+
+            # Verification failed or snapshot expired -> fail closed to UNKNOWN (never renew TTL!)
+            fail_code = str(verdict["code"])
+            fail_exp = float(verdict["expires_at"]) if verdict.get("expires_at") is not None else None
+            fail_checked = str(verdict.get("checked_at") or "") or None
+            fail_src = f"rejected:{fail_code}"
+            conn.execute(
+                """
+                INSERT INTO pool_states(pool_id, availability, max_slots, checked_at, expires_at, source, updated_at)
+                VALUES (?, 'UNKNOWN', ?, ?, ?, ?, ?)
+                ON CONFLICT(pool_id) DO UPDATE SET
+                    availability='UNKNOWN',
+                    max_slots=excluded.max_slots,
+                    checked_at=excluded.checked_at,
+                    expires_at=excluded.expires_at,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at
+                """,
+                (pool_id, base_slots, fail_checked, fail_exp, fail_src, now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="pool.sync_rejected",
+                source=fail_src,
+                payload_summary={
+                    "pool_id": pool_id,
+                    "code": fail_code,
+                    "detail": str(verdict.get("detail") or ""),
+                    "expires_at": fail_exp,
+                },
+            )
+            pool_out = self._effective_pool_state(conn, pool_id, now)
+            return {"synced": False, "code": fail_code, "detail": str(verdict.get("detail") or ""), "pool": pool_out}
 
     def _effective_pool_state(self, conn: sqlite3.Connection, pool_id: str, now: float) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
@@ -378,6 +532,7 @@ class V1ControlEngine:
                 "effective_availability": "UNKNOWN",
                 "expired": False,
                 "max_slots": 0,
+                "effective_max_slots": 0,
                 "in_use_slots": 0,
                 "checked_at": None,
                 "expires_at": None,
@@ -392,21 +547,38 @@ class V1ControlEngine:
         )
         raw_avail = str(row["availability"])
         expires_at = row["expires_at"]
-        expired = bool(raw_avail in ("AVAILABLE", "LOW") and expires_at is not None and float(expires_at) <= now)
+        expired = bool(
+            expires_at is not None
+            and float(expires_at) <= now
+            and raw_avail in ("AVAILABLE", "LOW", "COOLDOWN", "UNKNOWN")
+        )
         effective = "UNKNOWN" if expired else raw_avail
+        raw_slots = int(row["max_slots"])
+        low_max_slots, low_min_interval = self._low_policy_for(pool_id)
+        if effective in ("EXHAUSTED", "COOLDOWN"):
+            eff_slots = 0
+        elif effective == "LOW":
+            eff_slots = min(raw_slots, low_max_slots)
+        else:
+            eff_slots = raw_slots
         return {
             "pool_id": pool_id,
             "availability": raw_avail,
             "effective_availability": effective,
             "expired": expired,
-            "max_slots": int(row["max_slots"]),
+            "max_slots": raw_slots,
+            "effective_max_slots": eff_slots,
+            "low_min_interval_seconds": low_min_interval,
             "in_use_slots": in_use,
             "checked_at": row["checked_at"],
             "expires_at": expires_at,
             "source": row["source"],
         }
 
-    def get_pool_state(self, pool_id: str) -> dict[str, Any]:
+    def get_pool_state(self, pool_id: str, *, auto_sync: bool = True) -> dict[str, Any]:
+        if auto_sync and self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
+            if self.quota_observations_path.is_file():
+                self.sync_pool_from_observations(pool_id)
         with self._lock:
             return self._effective_pool_state(self._conn, pool_id, self._now())
 
@@ -429,12 +601,22 @@ class V1ControlEngine:
         if ttl_seconds <= 0 or ttl_seconds > 86400:
             raise EngineError(422, "INVALID_REQUEST", "ttl_seconds must be within (0, 86400]")
         now = self._now()
+        if self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
+            if self.quota_observations_path.is_file():
+                self.sync_pool_from_observations(pool_id)
         override_id = uuid4().hex
         expires_at = now + float(ttl_seconds)
         now_iso = _iso_from_ts(now)
         with self._tx() as conn:
             if not conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
                 raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+            pool = self._effective_pool_state(conn, pool_id, now)
+            if pool["effective_availability"] in ("EXHAUSTED", "COOLDOWN"):
+                raise EngineError(
+                    409,
+                    "OVERRIDE_FORBIDDEN_FOR_STATE",
+                    f"pool {pool_id} is {pool['effective_availability']}; Owner audit override is only allowed for UNKNOWN or expired quota",
+                )
             conn.execute(
                 """
                 INSERT INTO audit_overrides(
@@ -630,6 +812,10 @@ class V1ControlEngine:
             }
         )
 
+        if self.quota_observations_path is not None and self.collector_secret is not None and profile.pool in ("gemini", "deepseek"):
+            if self.quota_observations_path.is_file():
+                self.sync_pool_from_observations(profile.pool)
+
         reject_info: tuple[int, str, str] | None = None
         now = self._now()
         now_iso = _iso_from_ts(now)
@@ -680,12 +866,32 @@ class V1ControlEngine:
                                 used_override_id = ov["override_id"]
 
                     if reject_info is None:
-                        if pool["in_use_slots"] >= pool["max_slots"]:
+                        eff_slots = int(pool.get("effective_max_slots", pool["max_slots"]))
+                        if pool["in_use_slots"] >= eff_slots:
+                            code = "QUOTA_LOW_THROTTLED" if eff_avail == "LOW" else "SLOT_OCCUPIED"
                             reject_info = (
                                 409,
-                                "SLOT_OCCUPIED",
-                                f"pool {profile.pool} concurrency slots full ({pool['in_use_slots']}/{pool['max_slots']})",
+                                code,
+                                f"pool {profile.pool} concurrency slots full ({pool['in_use_slots']}/{eff_slots}, state={eff_avail})",
                             )
+                        elif eff_avail == "LOW" and float(pool.get("low_min_interval_seconds") or 0.0) > 0.0:
+                            min_iv = float(pool["low_min_interval_seconds"])
+                            last_row = conn.execute(
+                                "SELECT created_at FROM attempts WHERE pool_id=? ORDER BY created_at DESC LIMIT 1",
+                                (profile.pool,),
+                            ).fetchone()
+                            if last_row is not None and last_row["created_at"]:
+                                try:
+                                    last_ts = datetime.fromisoformat(str(last_row["created_at"])).timestamp()
+                                except ValueError:
+                                    last_ts = 0.0
+                                if last_ts > 0.0 and (now - last_ts) < min_iv:
+                                    wait_s = round(min_iv - (now - last_ts), 1)
+                                    reject_info = (
+                                        429,
+                                        "QUOTA_LOW_THROTTLED",
+                                        f"pool {profile.pool} is LOW; rate-limited for {wait_s}s more (min_interval={min_iv}s)",
+                                    )
 
                     if reject_info is None and session_id is not None:
                         srow = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
@@ -743,6 +949,10 @@ class V1ControlEngine:
                                 "model_id": profile.model_id,
                                 "effort": resolved_effort,
                                 "override_id": used_override_id,
+                                "authorization_source": "audit_override" if used_override_id else "trusted_quota_snapshot",
+                                "pool_availability": eff_avail,
+                                "pool_source": pool.get("source"),
+                                "pool_expires_at": pool.get("expires_at"),
                             },
                         )
                         created = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
