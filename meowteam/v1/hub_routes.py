@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 import secrets
+import tempfile
 from typing import Any, Callable
 
 from pydantic import Field
@@ -13,6 +16,11 @@ from starlette.routing import Route
 from ..protocol import LongText, ShortText, StrictModel
 from ..server import Problem, integer, payload
 from .engine import V1ControlEngine
+from .quota_collector import (
+    DEEPSEEK_API_KEY_ENV,
+    DEEPSEEK_BALANCE_URL,
+    collect_and_write_deepseek_observation,
+)
 
 
 class V1TaskCreateInput(StrictModel):
@@ -141,6 +149,74 @@ class V1HandoffResumeInput(StrictModel):
     require_new_session: bool = True
 
 
+class V1DeepSeekKeyInput(StrictModel):
+    api_key: str = Field(min_length=1, max_length=512)
+
+
+def _mask_api_key(key: str) -> str:
+    clean = key.strip()
+    if len(clean) < 8:
+        return "••••"
+    if clean.startswith("sk-"):
+        return f"sk-••••{clean[-4:]}"
+    return f"••••{clean[-4:]}"
+
+
+def _validate_deepseek_api_key(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise Problem(422, "DEEPSEEK_API_KEY 必须为字符串")
+    cleaned = raw.strip()
+    if not (8 <= len(cleaned) <= 256):
+        raise Problem(422, "DEEPSEEK_API_KEY 长度必须在 8 到 256 个字符之间")
+    if not cleaned.isascii():
+        raise Problem(422, "DEEPSEEK_API_KEY 必须仅包含 ASCII 字符")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise Problem(422, "DEEPSEEK_API_KEY 不能包含空白或控制字符")
+    return cleaned
+
+
+def _write_secret_file_atomic(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(value)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_usable_key_str(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not (8 <= len(cleaned) <= 256) or not cleaned.isascii():
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _summarize_deepseek_collect(res: dict[str, Any], raw_key: str) -> dict[str, Any]:
+    err = res.get("error")
+    if isinstance(err, str) and raw_key and raw_key in err:
+        err = err.replace(raw_key, _mask_api_key(raw_key))
+    return {
+        "ok": bool(res.get("ok")),
+        "is_available": res.get("is_available"),
+        "target_currency": res.get("target_currency"),
+        "target_total": res.get("target_total"),
+        "code": res.get("code"),
+        "error": err,
+    }
+
+
 def build_v1_engine_routes(
     engine: V1ControlEngine,
     *,
@@ -149,6 +225,7 @@ def build_v1_engine_routes(
     idem_regex,
     owner_token: str | None = None,
     orchestrator=None,
+    deepseek_key_file: Path | None = None,
 ) -> list[Route]:
     def require_owner(bearer: str, sess: Any) -> None:
         owner_only(bearer, sess)
@@ -632,8 +709,118 @@ def build_v1_engine_routes(
         )
         return JSONResponse(res, status_code=200)
 
+    def _get_deepseek_key_file(r: Request) -> Path | None:
+        state_path = getattr(r.app.state, "deepseek_key_file", None)
+        if state_path is not None:
+            return Path(state_path)
+        return Path(deepseek_key_file) if deepseek_key_file is not None else None
+
+    def _resolve_deepseek_key(r: Request) -> tuple[str | None, str | None]:
+        key_file = _get_deepseek_key_file(r)
+        if key_file is not None and key_file.is_file():
+            try:
+                saved = _read_usable_key_str(key_file.read_text(encoding="utf-8"))
+            except OSError:
+                saved = None
+            if saved is not None:
+                return saved, "settings_file"
+        env_key = _read_usable_key_str(os.environ.get(DEEPSEEK_API_KEY_ENV))
+        if env_key is not None:
+            return env_key, "env"
+        return None, None
+
+    async def _collect_and_sync_deepseek(r: Request, api_key: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        if engine.quota_observations_path is None or engine.collector_secret is None:
+            raise Problem(503, "额度观测路径或签名密钥未初始化")
+        balance_url = getattr(r.app.state, "deepseek_balance_url", None) or DEEPSEEK_BALANCE_URL
+        collect_raw = await asyncio.to_thread(
+            collect_and_write_deepseek_observation,
+            engine.quota_observations_path,
+            api_key=api_key,
+            secret=engine.collector_secret,
+            api_url=balance_url,
+        )
+        sync_res = engine.sync_pool_from_observations("deepseek")
+        return _summarize_deepseek_collect(collect_raw, api_key), sync_res
+
+    async def deepseek_quota_settings_get(r: Request):
+        resolve_auth(r)
+        key, source = _resolve_deepseek_key(r)
+        return JSONResponse(
+            {
+                "configured": key is not None,
+                "masked_key": _mask_api_key(key) if key is not None else None,
+                "source": source,
+                "pool": engine.get_pool_state("deepseek"),
+            }
+        )
+
+    async def deepseek_quota_settings_post(r: Request):
+        resolve_auth(r)
+        body = await payload(r, V1DeepSeekKeyInput)
+        cleaned_key = _validate_deepseek_api_key(body.api_key)
+        key_file = _get_deepseek_key_file(r)
+        if key_file is None:
+            raise Problem(503, "DeepSeek Key 存储路径未配置")
+        _write_secret_file_atomic(key_file, cleaned_key)
+        collect_summary, sync_res = await _collect_and_sync_deepseek(r, cleaned_key)
+        return JSONResponse(
+            {
+                "saved": True,
+                "configured": True,
+                "masked_key": _mask_api_key(cleaned_key),
+                "source": "settings_file",
+                "collect": collect_summary,
+                "sync": sync_res,
+            },
+            status_code=200,
+        )
+
+    async def deepseek_quota_settings_refresh(r: Request):
+        resolve_auth(r)
+        key, source = _resolve_deepseek_key(r)
+        if key is None:
+            return JSONResponse(
+                {
+                    "code": "DEEPSEEK_KEY_MISSING",
+                    "detail": "请先在设置页填写 DEEPSEEK_API_KEY",
+                },
+                status_code=409,
+            )
+        collect_summary, sync_res = await _collect_and_sync_deepseek(r, key)
+        return JSONResponse(
+            {
+                "configured": True,
+                "masked_key": _mask_api_key(key),
+                "source": source,
+                "collect": collect_summary,
+                "sync": sync_res,
+            },
+            status_code=200,
+        )
+
+    async def deepseek_quota_settings_delete(r: Request):
+        resolve_auth(r)
+        key_file = _get_deepseek_key_file(r)
+        if key_file is not None:
+            key_file.unlink(missing_ok=True)
+        env_key = _read_usable_key_str(os.environ.get(DEEPSEEK_API_KEY_ENV))
+        return JSONResponse(
+            {
+                "cleared": True,
+                "configured": env_key is not None,
+                "masked_key": _mask_api_key(env_key) if env_key is not None else None,
+                "source": "env" if env_key is not None else None,
+            },
+            status_code=200,
+        )
+
     return [
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_get, methods=["GET"]),
+        Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_post, methods=["POST"]),
+        Route("/api/v1/engine/settings/deepseek-quota/refresh", deepseek_quota_settings_refresh, methods=["POST"]),
+        Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_delete, methods=["DELETE"]),
         Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET"]),
         Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),

@@ -201,6 +201,7 @@ function showReady(info) {
   void loadV1Overview();
   void loadCockpitOverview();
   void loadBridgeSummaryForOverview();
+  void loadDeepSeekSettings();
   startCockpitStream();
 }
 
@@ -409,6 +410,9 @@ async function refresh() {
         renderDetail(activeBridge, task, res.events || []);
         lastDetailSig = dSig;
       }
+    }
+    if (v1ActiveView === "settings") {
+      void loadDeepSeekSettings();
     }
   } catch (err) {
     renderTeamOverview([], true);
@@ -1124,6 +1128,7 @@ function switchWorkspaceView(view) {
 
   if (target === "ops") switchOpsSubTab(opsActiveTab);
   if (target === "quota") void loadQuotaCenter();
+  if (target === "settings") void loadDeepSeekSettings();
   if (target === "overview" || target === "projects" || target === "v1" || target === "team" || target === "approvals" || target === "settings") {
     void loadV1Overview();
   }
@@ -2945,4 +2950,128 @@ byId("settings-logout-btn")?.addEventListener("click", async () => {
     await api("/api/hub/session/logout", { method: "POST", body: {} });
   } catch {}
   showLocked("已主动退出本机授权会话。", "no_session");
+});
+
+let deepseekSettingsState = { configured: false, masked_key: null, source: null, pool: null };
+
+function setDeepSeekFeedback(msg, tone = "") {
+  const node = byId("v2-ds-key-feedback");
+  if (!node) return;
+  node.textContent = msg || "";
+  node.className = "live-notice" + (tone ? ` notice-${tone}` : "");
+}
+
+function renderDeepSeekSettingsStatus(data) {
+  deepseekSettingsState = {
+    configured: Boolean(data?.configured),
+    masked_key: data?.masked_key || null,
+    source: data?.source || null,
+    pool: data?.pool || null,
+  };
+  const badge = byId("v2-ds-key-status");
+  if (badge) {
+    if (deepseekSettingsState.configured) {
+      const srcLabel = deepseekSettingsState.source === "env" ? "环境变量" : "本机设置";
+      badge.textContent = `已配置 · ${deepseekSettingsState.masked_key || "••••"} (${srcLabel})`;
+      badge.className = "pill st-ok";
+    } else {
+      badge.textContent = "未配置";
+      badge.className = "pill st-wait";
+    }
+  }
+}
+
+async function loadDeepSeekSettings() {
+  if (!authed) return;
+  try {
+    const data = await api("/api/v1/engine/settings/deepseek-quota");
+    renderDeepSeekSettingsStatus(data);
+  } catch (err) {
+    if (authed) setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");
+  }
+}
+
+async function saveDeepSeekKey() {
+  const input = byId("v2-ds-api-key-input");
+  const rawKey = input ? input.value.trim() : "";
+  if (!rawKey) {
+    setDeepSeekFeedback("请先填写有效的 DEEPSEEK_API_KEY。", "warn");
+    return;
+  }
+  setDeepSeekFeedback("正在保存并查询官方余额…");
+  try {
+    const res = await api("/api/v1/engine/settings/deepseek-quota", {
+      method: "POST",
+      body: { api_key: rawKey },
+    });
+    if (input) input.value = "";
+    renderDeepSeekSettingsStatus(res);
+    const col = res?.collect || {};
+    if (col.ok) {
+      setDeepSeekFeedback(`已保存并同步余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
+    } else {
+      setDeepSeekFeedback(`Key 已保存，但余额采集未就绪：${col.error || col.code || "未知原因"}`, "warn");
+    }
+    void loadQuotaCenter();
+    void loadV1Overview();
+    void refresh();
+  } catch (err) {
+    setDeepSeekFeedback(err?.message || "保存 DeepSeek Key 失败", "err");
+  }
+}
+
+byId("v2-ds-key-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  await saveDeepSeekKey();
+});
+
+byId("v2-ds-key-save-btn")?.addEventListener("click", async () => {
+  await saveDeepSeekKey();
+});
+
+byId("v2-ds-key-refresh-btn")?.addEventListener("click", async () => {
+  setDeepSeekFeedback("正在刷新 DeepSeek 官方余额…");
+  try {
+    const res = await api("/api/v1/engine/settings/deepseek-quota/refresh", {
+      method: "POST",
+      body: {},
+    });
+    renderDeepSeekSettingsStatus(res);
+    const col = res?.collect || {};
+    if (col.ok) {
+      setDeepSeekFeedback(`已刷新余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
+    } else {
+      setDeepSeekFeedback(`刷新失败：${col.error || col.code || "未知原因"}`, "warn");
+    }
+    void loadQuotaCenter();
+    void loadV1Overview();
+    void refresh();
+  } catch (err) {
+    setDeepSeekFeedback(err?.message || "刷新 DeepSeek 余额失败", "err");
+  }
+});
+
+byId("v2-ds-key-clear-btn")?.addEventListener("click", async () => {
+  const ok = await requestActionConfirm({
+    title: "确认清除本机已保存的 DeepSeek API Key",
+    badge: "安全清理",
+    okLabel: "确认清除",
+    rows: [
+      ["当前状态", deepseekSettingsState.configured ? `${deepseekSettingsState.masked_key} (${deepseekSettingsState.source || "settings_file"})` : "未配置"],
+    ],
+    warning: "清除后将删除本机设置文件中的密钥（若存在系统环境变量 DEEPSEEK_API_KEY 则会回退使用环境变量）。",
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/v1/engine/settings/deepseek-quota", { method: "DELETE" });
+    const input = byId("v2-ds-api-key-input");
+    if (input) input.value = "";
+    renderDeepSeekSettingsStatus(res);
+    setDeepSeekFeedback(res.configured ? `已清除本机保存的 Key；当前回退环境变量 ${res.masked_key}` : "已清除本机保存的 DeepSeek Key。", "ok");
+    void loadQuotaCenter();
+    void loadV1Overview();
+    void refresh();
+  } catch (err) {
+    setDeepSeekFeedback(err?.message || "清除 DeepSeek Key 失败", "err");
+  }
 });
