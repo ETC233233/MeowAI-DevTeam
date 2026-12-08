@@ -576,7 +576,7 @@ class V1ControlEngine:
         }
 
     def get_pool_state(self, pool_id: str, *, auto_sync: bool = True) -> dict[str, Any]:
-        if auto_sync and self.quota_observations_path is not None and self.collector_secret is not None and pool_id == "gemini":
+        if auto_sync and self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         with self._lock:
@@ -601,7 +601,7 @@ class V1ControlEngine:
         if ttl_seconds <= 0 or ttl_seconds > 86400:
             raise EngineError(422, "INVALID_REQUEST", "ttl_seconds must be within (0, 86400]")
         now = self._now()
-        if self.quota_observations_path is not None and self.collector_secret is not None and pool_id == "gemini":
+        if self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         override_id = uuid4().hex
@@ -812,7 +812,7 @@ class V1ControlEngine:
             }
         )
 
-        if self.quota_observations_path is not None and self.collector_secret is not None and profile.pool == "gemini":
+        if self.quota_observations_path is not None and self.collector_secret is not None and profile.pool in ("gemini", "deepseek"):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(profile.pool)
 

@@ -20,7 +20,9 @@ import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 
 GROUPS = (
     ("gemini", "Gemini · 共享额度", "Antigravity", "Google AI Pro", "Gemini Neon、Gemini Hydrogen",
@@ -106,6 +108,44 @@ def write_signed_observations(path: Path, observations: dict, secret: bytes) -> 
         else:
             signed[pool] = row
     Path(path).write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+
+
+def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> dict:
+    """Atomically sign and update a single pool entry without wiping sibling pools.
+
+    Raises ValueError if an existing observations file is corrupt or not a JSON object.
+    """
+    if not isinstance(row, dict):
+        raise ValueError("observation row must be a dict")
+    target = Path(path)
+    if target.exists():
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            loaded = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"corrupt observations file {target}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"observations file {target} must contain a JSON object")
+        data = dict(loaded)
+    else:
+        data = {}
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    signed_row = {**row, "signature": sign_observation(pool, row, secret)}
+    data[pool] = signed_row
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return signed_row
 
 
 def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:

@@ -1,36 +1,51 @@
-"""Real trusted Gemini shared-pool quota collector and signed snapshot validator (M2).
+"""Signed shared-pool quota snapshot validator and collectors (M2 + DeepSeek balance API).
 
 Contract:
-- Collector source ID: `collector:antigravity_usage` (allowlisted in `quota_center.TRUSTED_COLLECTOR_SOURCES['gemini']`).
-- Verifies local Antigravity installation identity (`installation_id`) and binds explicit subscription-pool
-  identity (`pool_id='gemini'`, `provider='google_ai_pro'`, `client_app='antigravity'`, `account_ref`)
-  inside the HMAC-SHA256 signed snapshot payload so snapshots cannot be replayed across pools or forged.
-- Preserves the snapshot's original `checked_at` and `expires_at` strictly; re-importing never extends TTL.
+- `gemini` (`collector:antigravity_usage`): signed gate infrastructure / Owner-verified snapshot path
+  (Antigravity does not expose a documented local quota API; `~/.gemini/antigravity/installation_id`
+  only supplies `account_ref`, while quota percentages come from Owner-verified / external snapshots).
+- `deepseek` (`collector:deepseek_wallet`): automated collector calling the official DeepSeek endpoint
+  `GET https://api.deepseek.com/user/balance` with `DEEPSEEK_API_KEY` and strict `Decimal` parsing.
+- Both bind explicit subscription-pool identity (`pool_id`, `provider`, `client_app`, `account_ref`)
+  inside the HMAC-SHA256 signed payload so snapshots cannot be replayed across pools or forged.
+- Preserves each snapshot's original `checked_at` and `expires_at` strictly; re-importing never extends TTL.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ..quota_center import (
     MAX_AGE_SECONDS,
     REQUIRED_FIELDS,
-    TRUSTED_COLLECTOR_SOURCES,
     _parse_iso,
     _trusted_source,
     _valid_metric_value,
     _verify_signature,
     sign_observation,
-    write_signed_observations,
+    update_signed_pool_observation,
 )
 
 GEMINI_POOL_ID = "gemini"
 GEMINI_COLLECTOR_SOURCE = "collector:antigravity_usage"
 GEMINI_EXPECTED_PROVIDER = "google_ai_pro"
 GEMINI_EXPECTED_CLIENT_APP = "antigravity"
+
+DEEPSEEK_POOL_ID = "deepseek"
+DEEPSEEK_COLLECTOR_SOURCE = "collector:deepseek_wallet"
+DEEPSEEK_EXPECTED_PROVIDER = "deepseek_api"
+DEEPSEEK_EXPECTED_CLIENT_APP = "deepseek_harness"
+DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
+SUPPORTED_DEEPSEEK_CURRENCIES = frozenset({"CNY", "USD"})
+MAX_DEEPSEEK_RESPONSE_BYTES = 65536
 
 POOL_IDENTITY_EXPECTATIONS: dict[str, tuple[str, str]] = {
     "gemini": ("google_ai_pro", "antigravity"),
@@ -108,16 +123,7 @@ def write_signed_gemini_observations(
     cooldown_until: datetime | None = None,
     observation_basis: str = "antigravity_usage_panel",
 ) -> dict[str, Any]:
-    """Write or update the `gemini` entry in `quota-observations.json` with a fresh HMAC-SHA256 signature."""
-    existing: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, ValueError):
-            existing = {}
-
+    """Atomically write or update the `gemini` entry in `quota-observations.json`, preserving sibling pools."""
     row = build_signed_gemini_snapshot(
         five_hour_pct=five_hour_pct,
         weekly_pct=weekly_pct,
@@ -128,11 +134,226 @@ def write_signed_gemini_observations(
         cooldown_until=cooldown_until,
         observation_basis=observation_basis,
     )
-    # Remove signature before write_signed_observations re-signs cleanly (or write directly)
-    existing[GEMINI_POOL_ID] = {k: v for k, v in row.items() if k != "signature"}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_signed_observations(path, existing, secret)
-    return row
+    unsigned_row = {k: v for k, v in row.items() if k != "signature"}
+    return update_signed_pool_observation(Path(path), GEMINI_POOL_ID, unsigned_row, secret)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Block HTTP 3xx redirects so Bearer API keys are never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise HTTPError(newurl, code, f"HTTP redirect ({code}) blocked for Bearer token safety", headers, None)
+
+
+def _parse_non_negative_decimal(raw: Any, field_name: str) -> Decimal:
+    """Strictly parse a monetary value as a finite non-negative Decimal from a string."""
+    if type(raw) is not str:
+        raise ValueError(f"{field_name} must be a decimal string, not {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{field_name} is empty")
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"{field_name} is not a valid decimal: {raw!r}") from exc
+    if not value.is_finite() or value < Decimal("0"):
+        raise ValueError(f"{field_name} must be finite and non-negative")
+    return value
+
+
+def parse_deepseek_balance_payload(
+    payload: Any,
+    *,
+    target_currency: str = "CNY",
+) -> dict[str, Any]:
+    """Validate and parse official GET /user/balance JSON using Decimal only."""
+    if not isinstance(target_currency, str) or not target_currency.strip():
+        raise ValueError(f"unsupported target currency: {target_currency!r}")
+    currency = target_currency.strip().upper()
+    if currency not in SUPPORTED_DEEPSEEK_CURRENCIES:
+        raise ValueError(f"unsupported target currency: {target_currency!r}")
+    if not isinstance(payload, dict):
+        raise ValueError("response payload must be a JSON object")
+
+    is_available = payload.get("is_available")
+    if type(is_available) is not bool:
+        raise ValueError("is_available must be a boolean")
+
+    infos = payload.get("balance_infos")
+    if not isinstance(infos, list):
+        raise ValueError("balance_infos must be a list")
+
+    balances: dict[str, dict[str, str]] = {}
+    for entry in infos:
+        if not isinstance(entry, dict):
+            raise ValueError("balance_infos item must be an object")
+        cur_raw = entry.get("currency")
+        if not isinstance(cur_raw, str) or not cur_raw.strip():
+            raise ValueError("currency must be a non-empty string")
+        cur = cur_raw.strip().upper()
+        if cur in balances:
+            raise ValueError(f"duplicate currency entry: {cur}")
+        total = _parse_non_negative_decimal(entry.get("total_balance"), "total_balance")
+        granted = (
+            _parse_non_negative_decimal(entry.get("granted_balance"), "granted_balance")
+            if entry.get("granted_balance") is not None
+            else Decimal("0")
+        )
+        topped_up = (
+            _parse_non_negative_decimal(entry.get("topped_up_balance"), "topped_up_balance")
+            if entry.get("topped_up_balance") is not None
+            else Decimal("0")
+        )
+        balances[cur] = {
+            "total_balance": format(total, "f"),
+            "granted_balance": format(granted, "f"),
+            "topped_up_balance": format(topped_up, "f"),
+        }
+
+    target_entry = balances.get(currency)
+    target_total = Decimal(target_entry["total_balance"]) if target_entry is not None else None
+    return {
+        "is_available": is_available,
+        "target_currency": currency,
+        "target_total": target_total,
+        "balances": balances,
+    }
+
+
+def fetch_deepseek_balance_http(
+    api_key: str,
+    *,
+    api_url: str = DEEPSEEK_BALANCE_URL,
+    timeout_seconds: float = 10.0,
+) -> dict[str, Any]:
+    """Call official GET /user/balance with Bearer API key (stdlib only, no redirects)."""
+    if not isinstance(api_key, str) or not api_key.strip() or not api_key.isascii():
+        raise ValueError("DEEPSEEK_API_KEY is missing or invalid")
+    if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    req = Request(
+        api_url,
+        method="GET",
+        headers={
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Accept": "application/json",
+            "User-Agent": "MeowAI-DevTeam-QuotaCollector/1.0",
+        },
+    )
+    parsed_host = (urlparse(api_url).hostname or "").lower()
+    handlers: list[Any] = [_NoRedirect]
+    if parsed_host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(ProxyHandler({}))
+    opener = build_opener(*handlers)
+    with opener.open(req, timeout=float(timeout_seconds)) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        if status != 200:
+            raise RuntimeError(f"unexpected HTTP status {status}")
+        raw = resp.read(MAX_DEEPSEEK_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_DEEPSEEK_RESPONSE_BYTES:
+            raise ValueError("response body exceeds maximum size")
+    return json.loads(raw.decode("utf-8"))
+
+
+def collect_and_write_deepseek_observation(
+    observations_path: Path,
+    *,
+    api_key: str,
+    secret: bytes,
+    account_ref: str = "deepseek:wallet",
+    target_currency: str = "CNY",
+    ttl_seconds: float = 120.0,
+    timeout_seconds: float = 10.0,
+    api_url: str = DEEPSEEK_BALANCE_URL,
+    checked_at: datetime | None = None,
+    fetcher: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch official DeepSeek balance and atomically persist a signed fail-closed observation."""
+    if not isinstance(account_ref, str) or not account_ref.strip():
+        raise ValueError("account_ref is required for deepseek pool observation")
+    clean_account_ref = account_ref.strip()
+    if type(ttl_seconds) not in (int, float) or not math.isfinite(ttl_seconds) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
+        raise ValueError(f"ttl_seconds must be within (0, {MAX_AGE_SECONDS}]")
+    if not isinstance(target_currency, str) or target_currency.strip().upper() not in SUPPORTED_DEEPSEEK_CURRENCIES:
+        raise ValueError(f"unsupported target currency: {target_currency!r}")
+    currency = target_currency.strip().upper()
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        raise ValueError("collector secret must be non-empty bytes")
+
+    if checked_at is None:
+        now_dt = datetime.now(timezone.utc)
+    elif checked_at.tzinfo is None:
+        now_dt = checked_at.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = checked_at.astimezone(timezone.utc)
+    exp_dt = now_dt + timedelta(seconds=float(ttl_seconds))
+
+    base_row: dict[str, Any] = {
+        "pool_id": DEEPSEEK_POOL_ID,
+        "provider": DEEPSEEK_EXPECTED_PROVIDER,
+        "client_app": DEEPSEEK_EXPECTED_CLIENT_APP,
+        "account_ref": clean_account_ref,
+        "source": DEEPSEEK_COLLECTOR_SOURCE,
+        "observation_basis": "deepseek_official_balance_api",
+        "currency": currency,
+        "checked_at": now_dt.isoformat(timespec="seconds"),
+        "expires_at": exp_dt.isoformat(timespec="seconds"),
+        "ttl_seconds": float(ttl_seconds),
+    }
+
+    active_fetcher = fetcher or fetch_deepseek_balance_http
+    try:
+        raw_payload = active_fetcher(
+            api_key,
+            api_url=api_url,
+            timeout_seconds=timeout_seconds,
+        )
+        parsed = parse_deepseek_balance_payload(raw_payload, target_currency=currency)
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        err_row = {
+            **base_row,
+            "is_available": False,
+            "error": err_msg,
+        }
+        signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, err_row, secret)
+        return {
+            "ok": False,
+            "persisted": True,
+            "error": err_msg,
+            "row": signed_row,
+        }
+
+    row: dict[str, Any] = {
+        **base_row,
+        "is_available": parsed["is_available"],
+        "balances": parsed["balances"],
+    }
+    if "CNY" in parsed["balances"]:
+        cny_str = parsed["balances"]["CNY"]["total_balance"]
+        row["balance_cny"] = float(Decimal(cny_str))
+        row["balance_cny_decimal"] = cny_str
+    if "USD" in parsed["balances"]:
+        usd_str = parsed["balances"]["USD"]["total_balance"]
+        row["balance_usd"] = float(Decimal(usd_str))
+        row["balance_usd_decimal"] = usd_str
+    if parsed["target_total"] is None:
+        row["error"] = f"missing target currency {currency}"
+
+    signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, row, secret)
+    return {
+        "ok": bool(parsed["is_available"] and parsed["target_total"] is not None),
+        "persisted": True,
+        "is_available": parsed["is_available"],
+        "target_currency": currency,
+        "target_total": format(parsed["target_total"], "f") if parsed["target_total"] is not None else None,
+        "row": signed_row,
+    }
 
 
 def validate_pool_snapshot_row(
@@ -143,6 +364,7 @@ def validate_pool_snapshot_row(
     now_ts: float,
     expected_account_ref: str | None = None,
     low_threshold_pct: float = 20.0,
+    low_threshold_cny: float = 5.0,
 ) -> dict[str, Any]:
     """Validate one raw observation row strictly for `pool_id` (fail-closed, preserving original expires_at).
 
@@ -235,17 +457,29 @@ def validate_pool_snapshot_row(
     else:
         snapshot_expires_ts = max_allowed_exp
 
-    # 4. Required metric fields validation
+    # 4. DeepSeek collector error / is_available flag checks & required metric fields validation
+    if pool_id == DEEPSEEK_POOL_ID:
+        if row.get("error"):
+            return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"collector error: {row.get('error')}"}
+        if "is_available" in row and type(row.get("is_available")) is not bool:
+            return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": "invalid non-boolean is_available"}
+
     req_fields = REQUIRED_FIELDS.get(pool_id, ())
     if not req_fields:
         return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"no required metrics declared for pool {pool_id}"}
     metrics: dict[str, float] = {}
-    for field in req_fields:
-        unit = "%" if field.endswith("_pct") else "cny"
-        val = row.get(field)
-        if not _valid_metric_value(val, unit):
-            return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"missing or invalid metric field {field}"}
-        metrics[field] = float(val)
+    if pool_id == DEEPSEEK_POOL_ID and row.get("is_available") is False:
+        for field in req_fields:
+            val = row.get(field)
+            if _valid_metric_value(val, "cny"):
+                metrics[field] = float(val)
+    else:
+        for field in req_fields:
+            unit = "%" if field.endswith("_pct") else "cny"
+            val = row.get(field)
+            if not _valid_metric_value(val, unit):
+                return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"missing or invalid metric field {field}"}
+            metrics[field] = float(val)
 
     # 5. Cooldown check (if snapshot declares an active cooldown_until)
     if "cooldown_until" in row and row.get("cooldown_until"):
@@ -276,14 +510,33 @@ def validate_pool_snapshot_row(
             "account_ref": account_ref,
         }
 
-    # 7. Availability derivation for percentage pools (e.g. gemini shared pool)
-    min_pct = min(metrics.values())
-    if min_pct <= 0.0:
-        avail = "EXHAUSTED"
-    elif min_pct <= float(low_threshold_pct):
-        avail = "LOW"
+    # 7. Availability derivation
+    if pool_id == DEEPSEEK_POOL_ID:
+        if row.get("is_available") is False:
+            return {
+                "ok": True,
+                "availability": "EXHAUSTED",
+                "checked_at": checked_dt.isoformat(),
+                "expires_at": snapshot_expires_ts,
+                "source": trusted_src,
+                "account_ref": account_ref,
+                "metrics": metrics,
+            }
+        bal = metrics["balance_cny"]
+        if bal <= 0.0:
+            avail = "EXHAUSTED"
+        elif bal <= float(low_threshold_cny):
+            avail = "LOW"
+        else:
+            avail = "AVAILABLE"
     else:
-        avail = "AVAILABLE"
+        min_pct = min(metrics.values())
+        if min_pct <= 0.0:
+            avail = "EXHAUSTED"
+        elif min_pct <= float(low_threshold_pct):
+            avail = "LOW"
+        else:
+            avail = "AVAILABLE"
 
     return {
         "ok": True,
@@ -304,6 +557,7 @@ def read_and_validate_pool_snapshot(
     now_ts: float,
     expected_account_ref: str | None = None,
     low_threshold_pct: float = 20.0,
+    low_threshold_cny: float = 5.0,
 ) -> dict[str, Any]:
     """Load `observations_path` from disk and validate the target `pool_id` row strictly."""
     try:
@@ -320,4 +574,5 @@ def read_and_validate_pool_snapshot(
         now_ts=now_ts,
         expected_account_ref=expected_account_ref,
         low_threshold_pct=low_threshold_pct,
+        low_threshold_cny=low_threshold_cny,
     )
