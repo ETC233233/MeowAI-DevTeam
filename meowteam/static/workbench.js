@@ -173,17 +173,54 @@ function showLocked(reason, mode = "no_session") {
   if (byId("workbench")) byId("workbench").hidden = true;
 }
 
+let sessionState = { authenticated: false, role: "" };
+let v1OverviewState = { loaded: false, error: "", updatedAt: null };
+let cockpitOverviewState = { loaded: false, error: "", updatedAt: null };
+let quotaState = { loaded: false, error: "", data: null };
+let bridgeSummaryState = { loaded: false, complete: false, error: "", tasks: [] };
+let v1CachedEvents = [];
+let v1CachedOverrides = [];
+let v1CachedProfiles = null;
+let v1CachedCapabilities = null;
+let opsActiveTab = "events";
+
 function showReady(info) {
   authed = true;
+  sessionState = { authenticated: true, role: String(info?.role || "owner") };
   if (typeof info?.csrf_token === "string") csrfToken = info.csrf_token;
   else if (typeof info?.csrf === "string") csrfToken = info.csrf;
   setConnStatus("本机已连接", "st-ok");
+  const roleChip = byId("owner-role-chip");
+  if (roleChip) {
+    roleChip.textContent = sessionState.role === "owner" ? "Owner" : sessionState.role === "leader" ? "Leader" : sessionState.role;
+  }
   if (byId("unlock-card")) byId("unlock-card").hidden = true;
   if (byId("workbench")) byId("workbench").hidden = false;
+  switchWorkspaceView(v1ActiveView || "overview");
   void loadQuotaCenter();
   void loadV1Overview();
   void loadCockpitOverview();
+  void loadBridgeSummaryForOverview();
   startCockpitStream();
+}
+
+async function loadBridgeSummaryForOverview() {
+  if (!authed) return;
+  try {
+    const data = await api("/api/hub/tasks?limit=40");
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+    const incomplete = Boolean(data.partial_failure || errs.length > 0);
+    const errText = errs.map(e => (typeof e === "string" ? e : (e.detail || e.error || e.bridge || "离线"))).join("；");
+    bridgeSummaryState = {
+      loaded: true,
+      complete: !incomplete,
+      error: incomplete ? (errText || "部分旧桥不可用") : "",
+      tasks: Array.isArray(data.tasks) ? data.tasks : [],
+    };
+  } catch (err) {
+    bridgeSummaryState = { loaded: false, complete: false, error: err?.message || "不可达", tasks: [] };
+  }
+  renderV2Pages();
 }
 
 let quotaRequest = 0;
@@ -196,6 +233,7 @@ async function loadQuotaCenter() {
     const data = await api("/api/hub/quotas");
     if (!authed || request !== quotaRequest) return;
     if (!Array.isArray(data.groups)) throw new Error("quota data");
+    quotaState = { loaded: true, error: "", data };
     list.replaceChildren(...data.groups.map(g => {
       const card = el("article", undefined, "quota-card");
       const known = g.status === "snapshot" || g.status === "historical";
@@ -214,15 +252,18 @@ async function loadQuotaCenter() {
         el("p", g.models, "muted"),
         el("p", state, "quota-state"),
         dl,
-        el("p", g.source + when, "muted")
+        el("p", (g.source || "未采集") + when, "muted")
       );
       return card;
     }));
     status.textContent = "已读取本机记录。刷新按钮不会登录厂商或消耗模型额度。";
-  } catch {
+    renderV2Pages();
+  } catch (err) {
     if (!authed || request !== quotaRequest) return;
+    quotaState = { loaded: false, error: err?.message || "无法读取", data: null };
     list.replaceChildren();
     status.textContent = "暂时无法读取额度记录，当前额度未知。";
+    renderV2Pages();
   }
 }
 
@@ -427,6 +468,19 @@ byId("quick-form")?.addEventListener("submit", async e => {
   const payload = buildDispatchPayload(fields);
   if (!payload.objective) return;
 
+  const confirmed = await requestActionConfirm({
+    title: "确认向历史双桥发送任务",
+    badge: "旧通道派单",
+    okLabel: "确认发送到旧通道",
+    rows: [
+      ["目标成员", payload.model || "自动选择"],
+      ["任务说明", payload.objective],
+      ["验收标准", (payload.acceptance_criteria || []).join("；") || "默认验收标准"],
+    ],
+    warning: "此操作将向历史双桥队列写入真实任务，请确认目标与内容无误。",
+  });
+  if (!confirmed) return;
+
   const sig = JSON.stringify(payload);
   if (draftIdem.key && draftIdem.sig !== sig) { notice("上一张任务提交结果待确认，请先核对任务列表。"); return; }
   if (!draftIdem.key) {
@@ -532,17 +586,15 @@ const PREF_KEY = "meowai.studio.prefs.v2";
 
 const THEME_LABELS = {
   porcelain: "瓷白",
-  paper: "暖纸",
   obsidian: "暗夜",
-  midnight: "午夜",
 };
-const THEME_CYCLE = ["porcelain", "paper", "obsidian", "midnight"];
+const THEME_CYCLE = ["porcelain", "obsidian"];
 
 const DEFAULT_PREFS = {
-  brandName: "MeowAI 工作室",
-  greeting: "今天想让 AI 帮你完成什么？",
+  brandName: "MeowAI DevTeam",
+  greeting: "团队运营总览",
   theme: "porcelain",
-  accent: "indigo",
+  accent: "violet",
   layout: "balanced",
   density: "comfortable",
   font: "normal",
@@ -556,14 +608,14 @@ const DEFAULT_PREFS = {
   projects: [
     {
       id: "meowlauncher",
-      name: "MeowLauncher 启动器",
+      name: "MeowLauncher",
       repo_ref: "meowlauncher",
-      base_sha: "f67848a32570bacb8d6dc8549d58ae4ce5ed3a84",
+      base_sha: "",
       verify_cmd_id: "test_resource_filters",
     },
     {
       id: "meowai-platform",
-      name: "MeowAI 团队平台",
+      name: "MeowAI DevTeam",
       repo_ref: "meowai-devteam",
       base_sha: "",
       verify_cmd_id: "platform_unit_tests",
@@ -597,7 +649,7 @@ let prefs = loadPrefs();
 let v1SelectedTaskId = null;
 let v1CachedTasks = [];
 let v1CachedPools = [];
-let v1ActiveView = "v1";
+let v1ActiveView = "overview";
 let v1StatusFilter = "ALL";
 let v1SearchQuery = "";
 
@@ -815,19 +867,17 @@ function toggleCmdPalette(open) {
 
 function buildCmdItems() {
   const items = [
-    { cat: "主题", label: "切换主题：瓷白极简", run: () => { prefs.theme = "porcelain"; savePrefs(); applyPrefs(); } },
-    { cat: "主题", label: "切换主题：暖纸阅读", run: () => { prefs.theme = "paper"; savePrefs(); applyPrefs(); } },
-    { cat: "主题", label: "切换主题：深邃暗夜", run: () => { prefs.theme = "obsidian"; savePrefs(); applyPrefs(); } },
-    { cat: "主题", label: "切换主题：星海午夜", run: () => { prefs.theme = "midnight"; savePrefs(); applyPrefs(); } },
-    { cat: "布局", label: "布局模式：专注极简（隐藏侧栏）", run: () => { prefs.layout = "focus"; savePrefs(); applyPrefs(); } },
-    { cat: "布局", label: "布局模式：标准双栏（默认推荐）", run: () => { prefs.layout = "balanced"; savePrefs(); applyPrefs(); } },
-    { cat: "布局", label: "布局模式：全景三栏（监控视角）", run: () => { prefs.layout = "studio"; savePrefs(); applyPrefs(); } },
-    { cat: "界面", label: "打开界面工坊（自定义配色、模块、项目）", run: () => toggleDrawer(true) },
-    { cat: "导航", label: "前往：AI 会话舱（多模型原生交互）", run: () => switchWorkspaceView("cockpit") },
-    { cat: "导航", label: "前往：任务中心", run: () => switchWorkspaceView("v1") },
-    { cat: "导航", label: "前往：套餐与额度总览", run: () => switchWorkspaceView("quota") },
-    { cat: "导航", label: "前往：历史双桥队列", run: () => switchWorkspaceView("bridge") },
-    { cat: "MCP", label: "打开 MCP / 插件接入配置向导", run: () => openMcpModal("chatgpt") },
+    { cat: "主题", label: "切换主题：瓷白浅色", run: () => { prefs.theme = "porcelain"; savePrefs(); applyPrefs(); } },
+    { cat: "主题", label: "切换主题：暗夜深色", run: () => { prefs.theme = "obsidian"; savePrefs(); applyPrefs(); } },
+    { cat: "导航", label: "01 工作台 · 团队运营总览", run: () => switchWorkspaceView("overview") },
+    { cat: "导航", label: "02 项目中心", run: () => switchWorkspaceView("projects") },
+    { cat: "导航", label: "03 任务中心", run: () => switchWorkspaceView("v1") },
+    { cat: "导航", label: "04 团队成员", run: () => switchWorkspaceView("team") },
+    { cat: "导航", label: "05 额度中心", run: () => switchWorkspaceView("quota") },
+    { cat: "导航", label: "06 审批中心", run: () => switchWorkspaceView("approvals") },
+    { cat: "导航", label: "07 运行与审计（含会话舱与历史双桥）", run: () => switchWorkspaceView("ops") },
+    { cat: "导航", label: "08 设置", run: () => switchWorkspaceView("settings") },
+    { cat: "工具", label: "打开 MCP / 插件接入配置向导", run: () => openMcpModal("chatgpt") },
   ];
   for (const p of prefs.projects) {
     items.push({ cat: "项目", label: `切换项目：${p.name}`, run: () => { prefs.activeProjectId = p.id; savePrefs(); applyPrefs(); } });
@@ -1003,32 +1053,109 @@ byId("v1-task-search")?.addEventListener("input", e => {
   renderV1Tasks(v1CachedTasks);
 });
 
-function switchWorkspaceView(view) {
-  v1ActiveView = view;
-  const views = {
+const V2_PAGE_TITLES = {
+  overview: "工作台 · 团队运营总览",
+  projects: "项目中心",
+  v1: "任务中心",
+  team: "团队成员",
+  quota: "额度中心",
+  approvals: "审批中心",
+  ops: "运行与审计",
+  settings: "设置",
+};
+
+function toggleMobileSidebar(open) {
+  const rail = byId("left-rail");
+  const bg = byId("sidebar-backdrop");
+  if (!rail || !bg) return;
+  rail.classList.toggle("drawer-open", Boolean(open));
+  bg.hidden = !open;
+}
+
+function switchOpsSubTab(tab) {
+  opsActiveTab = tab || "events";
+  const panels = {
+    events: byId("v1-ops-panel"),
     cockpit: byId("view-cockpit"),
-    v1: byId("v1-tasks-panel"),
     bridge: byId("view-bridge"),
-    quota: byId("view-quota"),
   };
-  Object.entries(views).forEach(([k, node]) => {
-    if (node) node.hidden = k !== view;
+  Object.entries(panels).forEach(([k, node]) => {
+    if (node) node.hidden = k !== opsActiveTab;
   });
-  document.querySelectorAll("[data-view]").forEach(btn => {
-    btn.setAttribute("aria-selected", String(btn.dataset.view === view));
+  document.querySelectorAll("[data-ops-tab]").forEach(btn => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.opsTab === opsActiveTab));
   });
-  if (view === "cockpit") {
+  if (opsActiveTab === "cockpit") {
     void loadCockpitOverview();
     void loadCockpitMessages();
   }
-  if (view === "quota") loadQuotaCenter();
-  if (view === "bridge") refresh();
-  if (view === "v1") loadV1Overview();
+  if (opsActiveTab === "bridge") refresh();
+}
+
+function switchWorkspaceView(view) {
+  let target = view || "overview";
+  if (target === "cockpit") {
+    target = "ops";
+    opsActiveTab = "cockpit";
+  } else if (target === "bridge") {
+    target = "ops";
+    opsActiveTab = "bridge";
+  }
+  v1ActiveView = target;
+  const views = {
+    overview: byId("view-overview"),
+    projects: byId("view-projects"),
+    v1: byId("v1-tasks-panel"),
+    team: byId("view-team"),
+    quota: byId("view-quota"),
+    approvals: byId("view-approvals"),
+    ops: byId("view-ops"),
+    settings: byId("view-settings"),
+  };
+  Object.entries(views).forEach(([k, node]) => {
+    if (node) node.hidden = k !== target;
+  });
+  document.querySelectorAll("[data-view]").forEach(btn => {
+    btn.setAttribute("aria-selected", String(btn.dataset.view === target));
+  });
+  const crumb = byId("topbar-page-title");
+  if (crumb) crumb.textContent = V2_PAGE_TITLES[target] || target;
+  toggleMobileSidebar(false);
+
+  if (target === "ops") switchOpsSubTab(opsActiveTab);
+  if (target === "quota") void loadQuotaCenter();
+  if (target === "overview" || target === "projects" || target === "v1" || target === "team" || target === "approvals" || target === "settings") {
+    void loadV1Overview();
+  }
+  if (target === "overview" || target === "team") {
+    void loadCockpitOverview();
+  }
+  renderV2Pages();
 }
 
 document.querySelectorAll("[data-view]").forEach(btn => {
   btn.addEventListener("click", () => switchWorkspaceView(btn.dataset.view));
 });
+document.querySelectorAll("[data-ops-tab]").forEach(btn => {
+  btn.addEventListener("click", () => switchOpsSubTab(btn.dataset.opsTab));
+});
+document.querySelectorAll("[data-goto-view]").forEach(node => {
+  node.addEventListener("click", () => switchWorkspaceView(node.dataset.gotoView));
+  node.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      switchWorkspaceView(node.dataset.gotoView);
+    }
+  });
+});
+byId("sidebar-mobile-toggle")?.addEventListener("click", () => {
+  const rail = byId("left-rail");
+  toggleMobileSidebar(!rail?.classList.contains("drawer-open"));
+});
+byId("sidebar-backdrop")?.addEventListener("click", () => toggleMobileSidebar(false));
+byId("team-open-mcp-btn")?.addEventListener("click", () => void openMcpModal());
+byId("ops-open-mcp-btn")?.addEventListener("click", () => void openMcpModal());
+byId("settings-mcp-btn")?.addEventListener("click", () => void openMcpModal());
 
 function v1Notice(msg, tone = "") {
   const node = byId("v1-notice");
@@ -1037,35 +1164,75 @@ function v1Notice(msg, tone = "") {
   node.className = "live-notice" + (tone ? ` notice-${tone}` : "");
 }
 
+function populateDispatchModelPicker(profilesData) {
+  const sel = byId("v1-dispatch-model");
+  if (!sel) return;
+  const activeModels = Array.isArray(profilesData?.active_route_models) ? profilesData.active_route_models : [];
+  const allModels = Array.isArray(profilesData?.models) ? profilesData.models : [];
+  const prev = sel.value;
+  if (!activeModels.length && !allModels.length) {
+    sel.replaceChildren(el("option", "暂无可用模型（未知）"));
+    return;
+  }
+  const opts = [];
+  const list = activeModels.length ? activeModels : allModels.filter(m => !m.paused).map(m => m.model_id);
+  for (const mid of list) {
+    const prof = allModels.find(m => m.model_id === mid);
+    const label = prof ? `${NAMES[mid] || mid}（${prof.default_effort || "默认档位"}）` : (NAMES[mid] || mid);
+    const o = el("option", label);
+    o.value = mid;
+    if (mid === prev) o.selected = true;
+    opts.push(o);
+  }
+  sel.replaceChildren(...opts);
+}
+
 async function loadV1Overview() {
   if (!authed) return;
   try {
     const data = await api("/api/v1/engine/overview");
     v1CachedTasks = data.tasks || [];
     v1CachedPools = data.pools || [];
+    v1CachedEvents = data.events || [];
+    v1CachedOverrides = data.overrides || [];
+    v1CachedProfiles = data.profiles || null;
+    v1CachedCapabilities = data.client_capabilities || null;
+    v1OverviewState = { loaded: true, error: "", updatedAt: new Date() };
+    populateDispatchModelPicker(v1CachedProfiles);
     renderV1Kpis(v1CachedTasks, v1CachedPools);
     renderV1Tasks(v1CachedTasks);
-    renderV1Pools(v1CachedPools, data.overrides || []);
-    renderV1Events(data.events || []);
+    renderV1Pools(v1CachedPools, v1CachedOverrides);
+    renderV1Events(v1CachedEvents);
     if (v1SelectedTaskId) {
       const found = v1CachedTasks.find(t => t.task_id === v1SelectedTaskId);
       if (found) renderV1Selected(found);
     } else if (v1CachedTasks.length) {
       selectV1Task(v1CachedTasks[0]);
     }
+    renderV2Pages();
   } catch (err) {
+    v1OverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
     v1Notice(`读取任务状态失败：${err.message}`, "err");
+    renderV2Pages();
   }
 }
 
 function renderV1Kpis(tasks, pools) {
   const setTxt = (id, v) => { const n = byId(id); if (n) n.textContent = String(v); };
+  if (!v1OverviewState.loaded) {
+    setTxt("kpi-total", "未知");
+    setTxt("nav-v1-count", "?");
+    setTxt("kpi-open", "未知");
+    setTxt("kpi-verified", "未知");
+    setTxt("kpi-slot", "未知");
+    return;
+  }
   setTxt("kpi-total", tasks.length);
   setTxt("nav-v1-count", tasks.length);
   setTxt("kpi-open", tasks.filter(t => t.status === "OPEN").length);
   setTxt("kpi-verified", tasks.filter(t => t.status === "VERIFIED" || t.status === "MERGED").length);
   const gem = pools.find(p => p.pool_id === "gemini");
-  setTxt("kpi-slot", gem ? `${Math.max(0, gem.max_slots - gem.in_use_slots)}/${gem.max_slots}` : "1/1");
+  setTxt("kpi-slot", gem ? `${Math.max(0, gem.max_slots - gem.in_use_slots)}/${gem.max_slots}` : "未知");
 }
 
 function selectV1Task(task) {
@@ -1299,19 +1466,37 @@ byId("v1-refresh")?.addEventListener("click", () => {
 
 byId("v1-create-form")?.addEventListener("submit", async e => {
   e.preventDefault();
+  const objective = byId("v1-objective").value.trim();
+  if (!objective) return;
+  const repoRef = byId("v1-repo-ref").value.trim();
+  const baseSha = byId("v1-base-sha").value.trim();
+  const verifyCmd = byId("v1-verify-cmd").value.trim();
+  const ok = await requestActionConfirm({
+    title: "确认创建任务（仅入库，不自动派发）",
+    badge: "创建任务预览",
+    okLabel: "确认创建任务",
+    rows: [
+      ["任务目标", objective],
+      ["目标项目", repoRef || "未填写"],
+      ["基准 SHA", baseSha || "未填写"],
+      ["自动测试命令", verifyCmd || "未绑定"],
+    ],
+    warning: "创建后任务处于 OPEN 待开始状态，需额外预览确认后才会派发给 AI 成员执行。",
+  });
+  if (!ok) return;
   try {
     const created = await api("/api/v1/engine/tasks", {
       method: "POST",
       body: {
-        objective: byId("v1-objective").value.trim(),
-        repo_ref: byId("v1-repo-ref").value.trim(),
-        base_sha: byId("v1-base-sha").value.trim(),
-        verify_cmd_id: byId("v1-verify-cmd").value.trim(),
+        objective,
+        repo_ref: repoRef,
+        base_sha: baseSha,
+        verify_cmd_id: verifyCmd,
       },
     });
     byId("v1-objective").value = "";
     v1SelectedTaskId = created.task_id;
-    v1Notice(`已发布任务：${created.objective}`);
+    v1Notice(`已创建任务：${created.objective}`);
     await loadV1Overview();
   } catch (err) {
     v1Notice(`发布失败：${err.message}`, "err");
@@ -1320,13 +1505,37 @@ byId("v1-create-form")?.addEventListener("submit", async e => {
 
 byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
   if (!v1SelectedTaskId) return;
+  const task = v1CachedTasks.find(t => t.task_id === v1SelectedTaskId);
+  const selModel = byId("v1-dispatch-model")?.value?.trim() || "";
+  if (!selModel) {
+    v1Notice("请先在后端返回可用模型后再派发任务。", "warn");
+    return;
+  }
+  const prof = (v1CachedProfiles?.models || []).find(m => m.model_id === selModel);
+  const targetPool = prof?.pool || "未知";
+  const poolRow = v1CachedPools.find(p => p.pool_id === targetPool);
+  const poolAvail = poolRow ? (HUMAN_POOL_STATUS[poolRow.effective_availability]?.[0] || poolRow.effective_availability) : "未知";
+  const eff = prof?.default_effort || "high";
+  const ok = await requestActionConfirm({
+    title: "确认派发任务给 AI 成员",
+    badge: "真实派单确认",
+    okLabel: "确认派发执行",
+    rows: [
+      ["任务目标", task ? task.objective : v1SelectedTaskId],
+      ["目标成员", NAMES[selModel] || selModel],
+      ["执行档位", eff],
+      ["额度池与门禁", `${HUMAN_POOL_NAMES[targetPool] || targetPool} · ${poolAvail}`],
+    ],
+    warning: poolAvail !== "额度充足" ? "当前资源池额度未就绪或未知，后端额度门禁默认阻断（除非已有 Owner 短期审计放行）。" : "",
+  });
+  if (!ok) return;
   try {
     const res = await api("/api/v1/engine/dispatch", {
       method: "POST",
       headers: { "Idempotency-Key": `ui-${newUuid().replace(/-/g, "").slice(0, 20)}` },
-      body: { task_id: v1SelectedTaskId, model: "gemini-neon", effort: "high" },
+      body: { task_id: v1SelectedTaskId, model: selModel, effort: eff },
     });
-    v1Notice(`已派发给 Gemini Neon 执行（${res.outcome}）。`);
+    v1Notice(`已派发给 ${NAMES[selModel] || selModel} 执行（${res.outcome}）。`);
     await loadV1Overview();
   } catch (err) {
     v1Notice(`暂未启动：${err.message}`, "warn");
@@ -1336,14 +1545,31 @@ byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
 
 byId("v1-override-form")?.addEventListener("submit", async e => {
   e.preventDefault();
+  const tid = byId("v1-ov-task-id").value.trim();
+  const pid = byId("v1-ov-pool-id").value.trim();
+  const acct = byId("v1-ov-account").value.trim();
+  const reason = byId("v1-ov-reason").value.trim();
+  const ok = await requestActionConfirm({
+    title: "确认签发 Owner 短期审计放行",
+    badge: "额度审计放行",
+    okLabel: "确认签发放行",
+    rows: [
+      ["目标任务", tid],
+      ["资源池", pid],
+      ["对应账户", acct],
+      ["放行说明", reason],
+    ],
+    warning: "该放行将写入不可变审计日志，仅限本次短期使用。",
+  });
+  if (!ok) return;
   try {
     const rec = await v1OwnerPost("/api/v1/engine/overrides", {
-      task_id: byId("v1-ov-task-id").value.trim(),
-      pool_id: byId("v1-ov-pool-id").value.trim(),
-      account_ref: byId("v1-ov-account").value.trim(),
-      reason: byId("v1-ov-reason").value.trim(),
+      task_id: tid,
+      pool_id: pid,
+      account_ref: acct,
+      reason,
     });
-    v1Notice(`临时放行已生效（编号 ${rec.override_id.slice(0, 8)}），现在可点击「让 AI 开始做」。`);
+    v1Notice(`临时放行已生效（编号 ${rec.override_id.slice(0, 8)}）。`);
     await loadV1Overview();
   } catch (err) {
     v1Notice(`临时放行未通过：${err.message}`, "err");
@@ -1352,14 +1578,33 @@ byId("v1-override-form")?.addEventListener("submit", async e => {
 
 byId("v1-merge-form")?.addEventListener("submit", async e => {
   e.preventDefault();
+  const tid = byId("v1-merge-task-id").value.trim();
+  const attId = byId("v1-merge-attempt-id").value.trim();
+  const commitSha = byId("v1-merge-commit-sha").value.trim();
+  const evRef = byId("v1-merge-evidence-ref").value.trim();
+  const mergedSha = byId("v1-merge-sha").value.trim();
+  const reason = byId("v1-merge-reason").value.trim();
+  const ok = await requestActionConfirm({
+    title: "确认 Owner 批准合并",
+    badge: "最终合并审批",
+    okLabel: "确认批准合并",
+    rows: [
+      ["任务编号", tid],
+      ["验证 Commit SHA", commitSha],
+      ["合并后 SHA", mergedSha],
+      ["证据引用", evRef],
+      ["批准备注", reason],
+    ],
+    warning: "批准后任务将标记为已合并并写入审计记录。",
+  });
+  if (!ok) return;
   try {
-    const tid = byId("v1-merge-task-id").value.trim();
     await v1OwnerPost(`/api/v1/engine/tasks/${encodeURIComponent(tid)}/approve-merge`, {
-      attempt_id: byId("v1-merge-attempt-id").value.trim(),
-      commit_sha: byId("v1-merge-commit-sha").value.trim(),
-      evidence_ref: byId("v1-merge-evidence-ref").value.trim(),
-      merged_sha: byId("v1-merge-sha").value.trim(),
-      reason: byId("v1-merge-reason").value.trim(),
+      attempt_id: attId,
+      commit_sha: commitSha,
+      evidence_ref: evRef,
+      merged_sha: mergedSha,
+      reason,
     });
     v1Notice("已批准合并，任务状态更新为「已完成合并」。");
     await loadV1Overview();
@@ -1369,13 +1614,40 @@ byId("v1-merge-form")?.addEventListener("submit", async e => {
 });
 
 byId("v1-reconcile-btn")?.addEventListener("click", async () => {
+  const ok = await requestActionConfirm({
+    title: "确认检查超时卡住任务",
+    badge: "超时核对确认",
+    okLabel: "确认开始核对",
+    rows: [
+      ["执行操作", "POST /api/v1/engine/reconcile-timeouts"],
+      ["影响说明", "扫描超期未汇报的运行中任务，并将其状态转入 RECONCILING（核对状态），不会自动重派或释放写租约"],
+      ["取消行为", "点击取消不会产生任何写入请求"],
+    ],
+    warning: "确认后将提交一次服务端状态核对请求，超时任务会被转入核对状态（RECONCILING）。",
+  });
+  if (!ok) return;
+  const btn = byId("v1-reconcile-btn");
+  const opsNotice = byId("ops-reconcile-notice");
+  if (btn) btn.disabled = true;
   try {
     const res = await api("/api/v1/engine/reconcile-timeouts", { method: "POST", body: {} });
     const cnt = (res.reconciling || []).length;
-    v1Notice(cnt ? `发现 ${cnt} 个超时任务，已转入核对状态。` : "检查完成，没有卡住的任务。");
+    const msg = cnt ? `发现 ${cnt} 个超时任务，已转入核对状态。` : "检查完成，没有卡住的任务。";
+    v1Notice(msg);
+    if (opsNotice) {
+      opsNotice.textContent = msg;
+      opsNotice.className = "live-notice";
+    }
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`检查失败：${err.message}`, "err");
+    const errMsg = `检查失败：${err.message}`;
+    v1Notice(errMsg, "err");
+    if (opsNotice) {
+      opsNotice.textContent = errMsg;
+      opsNotice.className = "live-notice notice-err";
+    }
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
@@ -1448,7 +1720,9 @@ async function loadCockpitOverview() {
     const data = await api("/api/v1/cockpit/overview");
     cockpitModels = data.models || [];
     cockpitSelectedSessions = data.selected_sessions || [];
-    const onlineCount = cockpitModels.filter(m => !["OFFLINE", "PAUSED"].includes(m.live_status)).length;
+    cockpitOverviewState = { loaded: true, error: "", updatedAt: new Date() };
+    const REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
+    const onlineCount = cockpitModels.filter(m => REAL_ONLINE_STATES.has(m.live_status)).length;
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = String(onlineCount);
     if (!cockpitModels.some(m => m.model_id === cockpitActiveModelId) && cockpitModels.length) {
       cockpitActiveModelId = cockpitModels[0].model_id;
@@ -1459,8 +1733,13 @@ async function loadCockpitOverview() {
     }
     renderCockpitRoster();
     renderCockpitHeader();
+    renderV2Pages();
   } catch (err) {
+    cockpitOverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
+    if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = "?";
+    if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
     cockpitNotice(`读取会话舱状态失败：${err.message}`, "err");
+    renderV2Pages();
   }
 }
 
@@ -1858,6 +2137,18 @@ byId("cockpit-new-session-btn")?.addEventListener("click", async () => {
   if (!m) return;
   const input = byId("cockpit-input");
   const promptText = (input?.value || "").trim() || `你好 ${m.display_name}，已通过 MeowAI 工作台开启新会话，请回复就绪。`;
+  const ok = await requestActionConfirm({
+    title: "确认新建模型会话",
+    badge: "新建真实会话",
+    okLabel: "确认新建会话",
+    rows: [
+      ["目标成员", m.display_name],
+      ["真实客户端", m.channel_label || m.client_app || "未知"],
+      ["首条消息预览", promptText],
+    ],
+    warning: "确认后将在本机客户端发起新的真实会话并消耗对应额度。",
+  });
+  if (!ok) return;
   try {
     cockpitNotice("正在通过 Antigravity 创建新会话…");
     const res = await api("/api/v1/cockpit/sessions/new", {
@@ -1891,6 +2182,24 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
   if (!m || !input) return;
   const text = input.value.trim();
   if (!text) return;
+
+  const isReply = Boolean(cockpitReplyContext && cockpitReplyContext.message_id);
+  const rcptPreview = isReply && cockpitReplyContext.reply_target
+    ? `${cockpitReplyContext.reply_target.display_name}（${cockpitReplyContext.reply_target.conversation_id || "原会话"}）`
+    : `${m.display_name}（${cockpitActiveConvId || m.active_conversation_id || "未绑定会话"}）`;
+  const ok = await requestActionConfirm({
+    title: isReply ? "确认回复原会话" : "确认发送消息到目标模型会话",
+    badge: "真实消息确认",
+    okLabel: "确认发送",
+    rows: [
+      ["目标成员/会话", rcptPreview],
+      ["真实客户端", m.channel_label || m.client_app || "未知"],
+      ["发送内容预览", text.length > 260 ? text.slice(0, 260) + "…" : text],
+    ],
+    warning: "确认后将向真实客户端/MCP 收件箱发送消息，普通浏览绝不触发此操作。",
+  });
+  if (!ok) return;
+
   const btn = byId("cockpit-send-btn");
   if (btn) btn.disabled = true;
   cockpitNotice("正在发送…");
@@ -2002,4 +2311,638 @@ byId("mcp-copy-btn")?.addEventListener("click", async () => {
   } catch {
     if (status) { status.textContent = "浏览器限制自动复制，请手动全选上方 JSON 复制。"; status.className = "live-notice notice-warn"; }
   }
+});
+
+
+// ==========================================================================
+// V2 Operations Overview, Projects, Team, Approvals, Settings & Confirm Guard
+// ==========================================================================
+let activeConfirmResolve = null;
+
+function closeConfirmModal(accepted) {
+  const modal = byId("confirm-action-modal");
+  const bg = byId("confirm-action-backdrop");
+  if (modal) modal.hidden = true;
+  if (bg) bg.hidden = true;
+  const fn = activeConfirmResolve;
+  activeConfirmResolve = null;
+  if (fn) fn(Boolean(accepted));
+}
+
+function requestActionConfirm({ title, badge = "需确认", okLabel = "确认执行", rows = [], warning = "" }) {
+  const modal = byId("confirm-action-modal");
+  const bg = byId("confirm-action-backdrop");
+  if (!modal || !bg) return Promise.resolve(false);
+  if (activeConfirmResolve) closeConfirmModal(false);
+  if (byId("confirm-action-title")) byId("confirm-action-title").textContent = title || "确认执行操作";
+  if (byId("confirm-action-badge")) byId("confirm-action-badge").textContent = badge;
+  if (byId("confirm-action-ok")) byId("confirm-action-ok").textContent = okLabel;
+  const dl = byId("confirm-action-details");
+  if (dl) {
+    const frag = [];
+    for (const [k, v] of rows) {
+      frag.push(el("dt", k), el("dd", String(v ?? "未知")));
+    }
+    dl.replaceChildren(...frag);
+  }
+  const warnBox = byId("confirm-action-warning");
+  if (warnBox) {
+    if (warning) {
+      warnBox.textContent = warning;
+      warnBox.hidden = false;
+    } else {
+      warnBox.textContent = "";
+      warnBox.hidden = true;
+    }
+  }
+  modal.hidden = false;
+  bg.hidden = false;
+  byId("confirm-action-cancel")?.focus();
+  return new Promise(resolve => {
+    activeConfirmResolve = resolve;
+  });
+}
+
+byId("confirm-action-ok")?.addEventListener("click", () => closeConfirmModal(true));
+byId("confirm-action-cancel")?.addEventListener("click", () => closeConfirmModal(false));
+byId("confirm-action-close")?.addEventListener("click", () => closeConfirmModal(false));
+byId("confirm-action-backdrop")?.addEventListener("click", () => closeConfirmModal(false));
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && activeConfirmResolve) closeConfirmModal(false);
+});
+
+const V2_MEMBER_CATALOG = [
+  {
+    key: "gpt-6.2-sol",
+    matchIds: ["gpt-6.2-sol", "gpt-6.2", "gpt"],
+    name: "GPT-6.2 Sol",
+    duty: "Leader · 整体规划与终审",
+    provider: "OpenAI",
+    clientLabel: "ChatGPT",
+    poolId: "work_codex",
+    poolLabel: "OpenAI 订阅池",
+  },
+  {
+    key: "deepseek-v4.1-flash-1017",
+    matchIds: ["deepseek-v4.1-flash-1017", "deepseek"],
+    name: "DeepSeek v4.1 Flash",
+    duty: "协调员 · 任务组织与跟进",
+    provider: "DeepSeek",
+    clientLabel: "DeepSeek Harness",
+    poolId: "deepseek",
+    poolLabel: "DeepSeek 按量钱包（CNY）",
+  },
+  {
+    key: "gemini-neon",
+    matchIds: ["gemini-neon"],
+    name: "Gemini Neon",
+    duty: "开发执行 · 隔离实现与回归",
+    provider: "Google",
+    clientLabel: "Antigravity",
+    poolId: "gemini",
+    poolLabel: "Gemini 共享订阅池",
+  },
+  {
+    key: "gemini-hydrogen",
+    matchIds: ["gemini-hydrogen"],
+    name: "Gemini Hydrogen",
+    duty: "独立复核 · 只读 QA 核验",
+    provider: "Google",
+    clientLabel: "Antigravity",
+    poolId: "gemini",
+    poolLabel: "Gemini 共享订阅池",
+  },
+  {
+    key: "claude-sonnet-5.5",
+    matchIds: ["claude-sonnet-5.5", "claude"],
+    name: "Claude Sonnet 5.5",
+    duty: "高级顾问 · 按需逐单审批",
+    provider: "Anthropic",
+    clientLabel: "Antigravity",
+    poolId: "claude",
+    poolLabel: "Claude 订阅池（按需审批）",
+  },
+];
+
+const V2_REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
+
+function resolveMemberSnapshot(spec) {
+  const cm = cockpitModels.find(m => spec.matchIds.includes(m.model_id));
+  const prof = (v1CachedProfiles?.models || []).find(p => spec.matchIds.includes(p.model_id));
+  const pool = v1CachedPools.find(p => p.pool_id === (prof?.pool || spec.poolId));
+  const isPaused = Boolean(prof?.paused || cm?.live_status === "PAUSED");
+
+  let statusText = "未知";
+  let statusCls = "st-warn";
+  let isOnline = false;
+  let isStandby = false;
+  if (isPaused) {
+    statusText = "已暂停";
+    statusCls = "st-bad";
+  } else if (cm) {
+    const meta = COCKPIT_STATUS_META[cm.live_status];
+    statusText = meta ? meta[0] : (cm.live_status || "未知");
+    statusCls = meta ? meta[1] : "";
+    isOnline = V2_REAL_ONLINE_STATES.has(cm.live_status);
+    isStandby = cm.live_status === "STANDBY";
+  } else if (cockpitOverviewState.loaded) {
+    statusText = "未连接";
+    statusCls = "";
+  }
+
+  const sessionText = cm
+    ? (cm.active_conversation_id ? `已绑定（${cm.active_conversation_id.slice(0, 8)}）` : "未绑定")
+    : (cockpitOverviewState.loaded ? "未绑定" : "未知");
+
+  let poolText = "未知";
+  if (pool) {
+    const ps = HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability;
+    poolText = `${spec.poolLabel} · ${ps}`;
+  }
+
+  return {
+    ...spec,
+    cockpit: cm || null,
+    profile: prof || null,
+    pool: pool || null,
+    statusText,
+    statusCls,
+    isOnline,
+    isStandby,
+    sessionText,
+    poolText,
+    activity: cm?.activity || "暂无实时任务",
+  };
+}
+
+function buildRealProjectGroups() {
+  const groups = new Map();
+  const add = (key, label) => {
+    const norm = (key || "未归类项目").trim() || "未归类项目";
+    if (!groups.has(norm)) {
+      groups.set(norm, { repoRef: norm, label: label || norm, tasks: [] });
+    }
+    return groups.get(norm);
+  };
+  for (const p of prefs.projects || []) {
+    if (p.repo_ref) add(p.repo_ref, p.name);
+  }
+  for (const t of v1CachedTasks) {
+    const key = (t.repo_ref || "").trim() || "未归类项目";
+    const preset = (prefs.projects || []).find(p => p.repo_ref && p.repo_ref.toLowerCase() === key.toLowerCase());
+    add(key, preset ? preset.name : key).tasks.push(t);
+  }
+  return Array.from(groups.values());
+}
+
+function renderOverviewDashboard() {
+  const stamp = byId("ov-updated-at");
+  if (stamp) {
+    const ts = v1OverviewState.updatedAt || cockpitOverviewState.updatedAt;
+    stamp.textContent = ts
+      ? `数据更新时间：${ts.toLocaleTimeString("zh-CN", { hour12: false })}`
+      : (v1OverviewState.error ? `数据同步受阻：${v1OverviewState.error}` : "数据更新时间：待同步");
+  }
+  const envChip = byId("ov-env-chip");
+  if (envChip) {
+    envChip.textContent = `本机控制面 · ${sessionState.role ? sessionState.role.toUpperCase() : "未认证"}`;
+  }
+
+  // 1. Core KPIs — NEVER coerce unknown/unfetched to 0!
+  const setKpi = (id, subId, val, sub) => {
+    if (byId(id)) byId(id).textContent = String(val);
+    if (byId(subId)) byId(subId).textContent = String(sub);
+  };
+
+  if (!v1OverviewState.loaded) {
+    setKpi("ov-kpi-running", "ov-kpi-running-sub", "未知", v1OverviewState.error || "尚未获取 V1 任务数据");
+  } else {
+    const runningCount = v1CachedTasks.filter(t => t.status === "OPEN" && t.active_attempt_id).length;
+    const openCount = v1CachedTasks.filter(t => t.status === "OPEN").length;
+    const verifiedCount = v1CachedTasks.filter(t => t.status === "VERIFIED").length;
+    setKpi(
+      "ov-kpi-running",
+      "ov-kpi-running-sub",
+      runningCount,
+      `总计 ${v1CachedTasks.length} · 待处理 ${openCount} · 已过测 ${verifiedCount}`
+    );
+  }
+
+  const v1Ok = v1OverviewState.loaded;
+  const bridgeOk = bridgeSummaryState.loaded;
+  const bridgeComplete = bridgeOk && bridgeSummaryState.complete;
+  const v1PendingMerge = v1Ok ? v1CachedTasks.filter(t => t.status === "VERIFIED") : [];
+  const bridgePending = bridgeOk
+    ? bridgeSummaryState.tasks.filter(t => ["pending_owner", "waiting_leader", "review", "accepted"].includes(t.status))
+    : [];
+  if (!v1Ok && !bridgeOk) {
+    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "未知", "V1 与旧桥审批来源均未就绪");
+    if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = "?";
+  } else if (v1Ok && bridgeComplete) {
+    const totalPending = v1PendingMerge.length + bridgePending.length;
+    setKpi(
+      "ov-kpi-approvals",
+      "ov-kpi-approvals-sub",
+      totalPending,
+      `V1 待合并 ${v1PendingMerge.length} · 旧桥待决 ${bridgePending.length}`
+    );
+    if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = String(totalPending);
+  } else {
+    // At least one approval source failed or returned partial_failure -> NEVER show full 0!
+    const knownSubtotal = (v1Ok ? v1PendingMerge.length : 0) + (bridgeOk ? bridgePending.length : 0);
+    const v1Part = v1Ok ? `V1 待合并 ${v1PendingMerge.length}` : "V1 未知";
+    const bridgePart = bridgeComplete
+      ? `旧桥待决 ${bridgePending.length}`
+      : (bridgeOk ? `旧桥部分待决 ${bridgePending.length}（数据不完整）` : "旧桥不可用（数据不完整）");
+    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "总量未知", `${v1Part} · ${bridgePart}`);
+    if (byId("nav-approvals-count")) {
+      byId("nav-approvals-count").textContent = knownSubtotal > 0 ? `${knownSubtotal}+` : "?";
+    }
+  }
+
+  const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
+  if (!cockpitOverviewState.loaded) {
+    setKpi("ov-kpi-online", "ov-kpi-online-sub", "未知", cockpitOverviewState.error || "尚未同步客户端真实心跳");
+    if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
+  } else {
+    const online = members.filter(m => m.isOnline).length;
+    const standby = members.filter(m => m.isStandby).length;
+    if (byId("nav-team-online")) byId("nav-team-online").textContent = `${online}/${members.length}`;
+    const subText = online
+      ? `基于真实活跃心跳${standby ? ` · ${standby} 项直连就绪` : ""}`
+      : (standby ? `暂无活跃心跳 · ${standby} 项直连就绪` : "当前无已连接客户端心跳");
+    setKpi("ov-kpi-online", "ov-kpi-online-sub", `${online} / ${members.length}`, subText);
+  }
+
+  if (!v1OverviewState.loaded && !quotaState.loaded) {
+    setKpi("ov-kpi-quota", "ov-kpi-quota-sub", "未知", "尚未读取额度池与现金池门禁");
+  } else {
+    const avail = v1CachedPools.filter(p => p.effective_availability === "AVAILABLE").length;
+    const unknownOrBlocked = v1CachedPools.filter(p => p.effective_availability !== "AVAILABLE").length;
+    const label = avail > 0 && unknownOrBlocked === 0 ? "正常可用" : avail > 0 ? "部分可用" : "待核验 / 阻断";
+    setKpi(
+      "ov-kpi-quota",
+      "ov-kpi-quota-sub",
+      label,
+      v1CachedPools.length ? `${avail} 池可用 · ${unknownOrBlocked} 池未知或受阻` : "未配置池状态"
+    );
+  }
+
+  // 2. Project Overview
+  const projBox = byId("ov-projects-grid");
+  if (projBox) {
+    if (!v1OverviewState.loaded) {
+      projBox.replaceChildren(el("p", "尚未读取真实任务数据，项目进展当前为「未知」。", "muted"));
+    } else {
+      const groups = buildRealProjectGroups();
+      projBox.replaceChildren(...groups.map(g => {
+        const openCnt = g.tasks.filter(t => t.status === "OPEN").length;
+        const verCnt = g.tasks.filter(t => t.status === "VERIFIED").length;
+        const mergedCnt = g.tasks.filter(t => t.status === "MERGED").length;
+        const frozenCnt = g.tasks.filter(t => t.dispatch_frozen).length;
+        const card = el("article", undefined, "v2-proj-card");
+        const top = el("div", "", "v2-proj-top");
+        top.append(
+          el("strong", g.label, "v2-proj-name"),
+          el("span", g.tasks.length ? `${g.tasks.length} 项任务` : "暂无任务", g.tasks.length ? "pill st-rev" : "pill")
+        );
+        const meta = el("div", "", "v2-proj-meta");
+        meta.append(
+          (() => { const d = el("div"); d.append(el("span", "仓库标识"), document.createTextNode(g.repoRef)); return d; })(),
+          (() => { const d = el("div"); d.append(el("span", "当前阶段 / 里程碑"), document.createTextNode("未知（待接入项目接口）")); return d; })(),
+          (() => { const d = el("div"); d.append(el("span", "任务进展"), document.createTextNode(`待处理 ${openCnt} · 已过测 ${verCnt} · 已合并 ${mergedCnt}`)); return d; })(),
+          (() => { const d = el("div"); d.append(el("span", "当前阻塞"), document.createTextNode(frozenCnt ? `${frozenCnt} 项冻结任务` : "无已知阻塞")); return d; })()
+        );
+        card.append(top, meta);
+        card.addEventListener("click", () => {
+          switchWorkspaceView("projects");
+          showProjectDetail(g);
+        });
+        return card;
+      }));
+    }
+  }
+
+  // 3. Team Members (5 Real AI Members) + Separate Execution Capabilities Strip
+  const memBox = byId("ov-members-grid");
+  if (memBox) {
+    memBox.replaceChildren(...members.map(m => {
+      const card = el("article", undefined, "v2-member-card");
+      const head = el("div", "", "v2-member-head");
+      const titleWrap = el("div");
+      titleWrap.append(el("div", m.name, "v2-member-name"), el("div", m.duty, "v2-member-duty"));
+      head.append(titleWrap, el("span", m.statusText, `pill ${m.statusCls}`));
+      const kv = el("div", "", "v2-member-kv");
+      for (const [k, v] of [
+        ["真实客户端", m.clientLabel],
+        ["会话绑定", m.sessionText],
+        ["额度池", m.poolText],
+      ]) {
+        const row = el("div");
+        row.append(el("span", k), el("strong", v));
+        kv.append(row);
+      }
+      card.append(head, kv);
+      return card;
+    }));
+  }
+
+  const capStrip = byId("ov-capabilities-strip");
+  if (capStrip) {
+    const caps = [
+      ["Codex CLI（codex_cli_exec）", v1CachedCapabilities?.entrypoints?.codex_cli_exec ? "已接入 · 独立于桌面会话" : "执行能力"],
+      ["本地终端 / Git Worktree", "只读与隔离执行"],
+      ["MCP 统一通道", "8770 作用域令牌"],
+    ];
+    capStrip.replaceChildren(...caps.map(([name, desc]) => el("span", `${name} · ${desc}`, "pill")));
+  }
+
+  // 4. Owner Pending Todo + Recent Key Events
+  const todoBox = byId("ov-todo-list");
+  if (todoBox) {
+    const items = [];
+    for (const t of v1PendingMerge) {
+      const li = el("li", undefined, "v2-list-item");
+      const left = el("div");
+      left.append(el("strong", t.objective), el("div", `已通过自动测试 · SHA ${(t.verified_commit_sha || "").slice(0, 8) || "未知"}`, "muted"));
+      li.append(left, el("span", "待批准合并", "pill st-ok"));
+      li.addEventListener("click", () => {
+        selectV1Task(t);
+        switchWorkspaceView("approvals");
+      });
+      items.push(li);
+    }
+    for (const bt of bridgePending) {
+      const li = el("li", undefined, "v2-list-item");
+      const left = el("div");
+      left.append(el("strong", bt.objective || bt.task_id), el("div", `历史桥 ${bt.bridge_label || bt.bridge || ""}`, "muted"));
+      li.append(left, el("span", statusMeta(bt.status)[0], `pill ${statusMeta(bt.status)[1]}`));
+      li.addEventListener("click", () => switchWorkspaceView("bridge"));
+      items.push(li);
+    }
+    const unknownPools = v1CachedPools.filter(p => p.effective_availability === "UNKNOWN" || p.effective_availability === "EXHAUSTED");
+    if (unknownPools.length) {
+      const li = el("li", undefined, "v2-list-item");
+      const left = el("div");
+      left.append(
+        el("strong", `${unknownPools.length} 个资源池额度未知或受阻`),
+        el("div", unknownPools.map(p => HUMAN_POOL_NAMES[p.pool_id] || p.pool_id).join("、"), "muted")
+      );
+      li.append(left, el("span", "门禁阻断", "pill st-warn"));
+      li.addEventListener("click", () => switchWorkspaceView("quota"));
+      items.push(li);
+    }
+    if (!items.length) {
+      todoBox.replaceChildren(el("li", v1OverviewState.loaded ? "当前暂无需要 Owner 立即处理的审批事项。" : "等待同步审批与任务状态…", "muted"));
+    } else {
+      todoBox.replaceChildren(...items.slice(0, 6));
+    }
+  }
+
+  const evBox = byId("ov-recent-events");
+  if (evBox) {
+    if (!v1OverviewState.loaded) {
+      evBox.replaceChildren(el("li", "等待同步近期关键事件…", "muted"));
+    } else if (!v1CachedEvents.length) {
+      evBox.replaceChildren(el("li", "暂无平台任务事件记录。", "muted"));
+    } else {
+      evBox.replaceChildren(...v1CachedEvents.slice(0, 8).map(ev => {
+        const li = el("li");
+        const label = HUMAN_EVENT_LABELS[ev.event_type] || ev.event_type;
+        const when = ev.created_at ? new Date(ev.created_at).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+        li.append(
+          el("div", `${label}${ev.source ? ` · ${NAMES[ev.source] || ev.source}` : ""}`),
+          el("div", `${when}${ev.task_id ? ` · 任务 ${ev.task_id.slice(0, 8)}` : ""}`, "muted")
+        );
+        return li;
+      }));
+    }
+  }
+}
+
+function showProjectDetail(group) {
+  const panel = byId("proj-detail-panel");
+  if (!panel) return;
+  panel.hidden = false;
+  if (byId("proj-detail-title")) byId("proj-detail-title").textContent = `${group.label}（${group.repoRef}）`;
+  if (byId("proj-detail-meta")) byId("proj-detail-meta").textContent = `真实关联任务 ${group.tasks.length} 项 · 里程碑/文档：暂无数据`;
+  const box = byId("proj-detail-tasks");
+  if (box) {
+    if (!group.tasks.length) {
+      box.replaceChildren(el("p", "该项目下暂无真实任务记录。", "muted"));
+    } else {
+      box.replaceChildren(...group.tasks.map(t => {
+        const row = el("div", undefined, "task-row");
+        const [stLabel, stCls] = HUMAN_TASK_STATUS[t.status] || [t.status, ""];
+        row.append(el("strong", t.objective), el("span", stLabel, `pill ${stCls}`));
+        row.addEventListener("click", () => {
+          selectV1Task(t);
+          switchWorkspaceView("v1");
+        });
+        return row;
+      }));
+    }
+  }
+}
+byId("proj-detail-close")?.addEventListener("click", () => {
+  if (byId("proj-detail-panel")) byId("proj-detail-panel").hidden = true;
+});
+
+function renderProjectsPage() {
+  const box = byId("proj-cards-grid");
+  if (!box) return;
+  if (!v1OverviewState.loaded) {
+    box.replaceChildren(el("p", "尚未读取任务数据，项目列表当前为「未知」。", "muted"));
+    return;
+  }
+  const groups = buildRealProjectGroups();
+  box.replaceChildren(...groups.map(g => {
+    const openCnt = g.tasks.filter(t => t.status === "OPEN").length;
+    const verCnt = g.tasks.filter(t => t.status === "VERIFIED").length;
+    const mergedCnt = g.tasks.filter(t => t.status === "MERGED").length;
+    const card = el("article", undefined, "v2-proj-card");
+    const top = el("div", "", "v2-proj-top");
+    top.append(el("strong", g.label, "v2-proj-name"), el("span", `${g.tasks.length} 项任务`, "pill st-rev"));
+    const meta = el("div", "", "v2-proj-meta");
+    meta.append(
+      (() => { const d = el("div"); d.append(el("span", "仓库标识"), document.createTextNode(g.repoRef)); return d; })(),
+      (() => { const d = el("div"); d.append(el("span", "里程碑与文档"), document.createTextNode("暂无数据")); return d; })(),
+      (() => { const d = el("div"); d.append(el("span", "任务状态"), document.createTextNode(`待处理 ${openCnt} / 已过测 ${verCnt} / 已合并 ${mergedCnt}`)); return d; })(),
+      (() => { const d = el("div"); d.append(el("span", "点击操作"), document.createTextNode("只读查看任务明细")); return d; })()
+    );
+    card.append(top, meta);
+    card.addEventListener("click", () => showProjectDetail(g));
+    return card;
+  }));
+}
+
+function renderTeamPage() {
+  const box = byId("team-members-grid");
+  if (box) {
+    const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
+    box.replaceChildren(...members.map(m => {
+      const card = el("article", undefined, "v2-member-card");
+      const head = el("div", "", "v2-member-head");
+      const tw = el("div");
+      tw.append(el("div", m.name, "v2-member-name"), el("div", m.duty, "v2-member-duty"));
+      head.append(tw, el("span", m.statusText, `pill ${m.statusCls}`));
+      const kv = el("div", "", "v2-member-kv");
+      for (const [k, v] of [
+        ["模型标识", m.profile?.model_id || m.key],
+        ["Provider", m.provider],
+        ["真实客户端", m.clientLabel],
+        ["会话绑定", m.sessionText],
+        ["额度池", m.poolText],
+        ["当前动态", m.activity],
+      ]) {
+        const row = el("div");
+        row.append(el("span", k), el("strong", v));
+        kv.append(row);
+      }
+      card.append(head, kv);
+      return card;
+    }));
+  }
+
+  const capBox = byId("team-capabilities-grid");
+  if (capBox) {
+    const eps = v1CachedCapabilities?.entrypoints || {};
+    const caps = [
+      {
+        title: "Codex CLI（codex_cli_exec）",
+        badge: eps.codex_cli_exec ? "已支持" : "未知",
+        desc: "本地工程执行能力（非独立 AI 成员、不建独立模型额度池）；与 ChatGPT 桌面会话严格隔离。",
+      },
+      {
+        title: "ChatGPT 桌面会话（chatgpt_desktop_session）",
+        badge: "主动唤醒待验",
+        desc: "当前桌面主会话仅经 MCP 收件箱协作，不支持静默回退到 codex_cli_exec。",
+      },
+      {
+        title: "DeepSeek Harness（headless / webhook）",
+        badge: eps.deepseek_harness_headless ? "门禁受控" : "未知",
+        desc: "强制接入现金池 BudgetGate，余额未知（QUOTA_UNKNOWN）时默认阻断真实派单。",
+      },
+      {
+        title: "Antigravity + Git Worktree / MCP",
+        badge: eps.antigravity_agentapi ? "已接入" : "未知",
+        desc: "提供隔离工作树修改、本地确定性 Verifier 与作用域令牌通信。",
+      },
+    ];
+    capBox.replaceChildren(...caps.map(c => {
+      const card = el("article", undefined, "v2-cap-card");
+      const top = el("div", "", "v2-proj-top");
+      top.append(el("strong", c.title), el("span", c.badge, "pill"));
+      card.append(top, el("p", c.desc, "v2-card-desc"));
+      return card;
+    }));
+  }
+}
+
+function renderApprovalsPage() {
+  const box = byId("approvals-pending-list");
+  if (!box) return;
+  const v1Ok = v1OverviewState.loaded;
+  const bridgeComplete = bridgeSummaryState.loaded && bridgeSummaryState.complete;
+  if (!v1Ok && !bridgeSummaryState.loaded) {
+    box.replaceChildren(el("p", "等待同步待审批队列（当前状态未知）…", "muted"));
+    return;
+  }
+  const cards = [];
+  if (!v1Ok || !bridgeComplete) {
+    const missing = [];
+    if (!v1Ok) missing.push("V1 引擎");
+    if (!bridgeComplete) missing.push("旧桥审批队列");
+    const warn = el("div", `数据不完整：${missing.join("、")}暂不可用或部分离线，当前仅展示可用来源小计，不代表全量为 0。`, "guide-banner warn");
+    cards.push(warn);
+  }
+  for (const t of (v1Ok ? v1CachedTasks.filter(x => x.status === "VERIFIED") : [])) {
+    const card = el("article", undefined, "v2-approval-card");
+    const info = el("div");
+    info.append(
+      el("strong", `待批准合并：${t.objective}`),
+      el("div", `任务 ${t.task_id.slice(0, 8)} · Commit ${(t.verified_commit_sha || "未知").slice(0, 10)} · 证据 ${t.verified_evidence_ref || "未知"}`, "muted")
+    );
+    const btn = el("button", "载入下方合并审批表", "btn-subtle btn-sm");
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      selectV1Task(t);
+      const formBox = byId("v1-owner-approval-box");
+      if (formBox) { formBox.open = true; formBox.scrollIntoView({ behavior: "smooth", block: "center" }); }
+    });
+    card.append(info, btn);
+    cards.push(card);
+  }
+  for (const bt of bridgeSummaryState.tasks.filter(x => ["pending_owner", "waiting_leader", "review", "accepted"].includes(x.status))) {
+    const card = el("article", undefined, "v2-approval-card");
+    const info = el("div");
+    info.append(
+      el("strong", `历史桥待决：${bt.objective || bt.task_id}`),
+      el("div", `${bt.bridge_label || bt.bridge || "桥队列"} · 状态：${statusMeta(bt.status)[0]}`, "muted")
+    );
+    const btn = el("button", "前往运行与审计查看", "btn-subtle btn-sm");
+    btn.type = "button";
+    btn.addEventListener("click", () => switchWorkspaceView("bridge"));
+    card.append(info, btn);
+    cards.push(card);
+  }
+  if (!cards.length) {
+    box.replaceChildren(el("p", "当前暂无待 Owner 审批事项。", "muted"));
+  } else {
+    box.replaceChildren(...cards);
+  }
+}
+
+function renderSettingsPage() {
+  const sessList = byId("settings-session-summary");
+  if (sessList) {
+    const rows = [
+      ["认证状态", sessionState.authenticated ? "已建立本机同源会话" : "未登录"],
+      ["当前角色", sessionState.role || "未知"],
+      ["当前主题", THEME_LABELS[prefs.theme] || prefs.theme],
+      ["安全策略", "普通点击仅只读浏览；派单/发消息需预览确认"],
+    ];
+    const frag = [];
+    for (const [k, v] of rows) frag.push(el("dt", k), el("dd", v));
+    sessList.replaceChildren(...frag);
+  }
+  const polBox = byId("settings-policy-list");
+  if (polBox) {
+    const activeRoute = (v1CachedProfiles?.active_route_models || []).join(", ") || "未知";
+    const qaRoute = (v1CachedProfiles?.qa_route_models || []).join(", ") || "未知";
+    const items = [
+      ["执行路由模型", activeRoute],
+      ["独立 QA 路由", qaRoute],
+      ["客户端能力矩阵", v1CachedCapabilities ? `${Object.keys(v1CachedCapabilities.entrypoints || {}).length} 个已声明入口` : "未知"],
+      ["自动化与通知配置", "待接入（暂未开放写入接口）"],
+    ];
+    polBox.replaceChildren(...items.map(([k, v]) => {
+      const box = el("div", "", "v2-kv-box");
+      box.append(el("span", k), el("strong", v));
+      return box;
+    }));
+  }
+}
+
+function renderV2Pages() {
+  renderOverviewDashboard();
+  renderProjectsPage();
+  renderTeamPage();
+  renderApprovalsPage();
+  renderSettingsPage();
+}
+
+byId("settings-logout-btn")?.addEventListener("click", async () => {
+  const ok = await requestActionConfirm({
+    title: "确认退出当前本机会话",
+    badge: "安全退出",
+    okLabel: "确认退出登录",
+    rows: [["当前角色", sessionState.role || "未知"]],
+    warning: "退出后需重新通过一次性引导链接解锁工作台。",
+  });
+  if (!ok) return;
+  try {
+    await api("/api/hub/session/logout", { method: "POST", body: {} });
+  } catch {}
+  showLocked("已主动退出本机授权会话。", "no_session");
 });
