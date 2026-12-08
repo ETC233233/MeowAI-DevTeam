@@ -235,7 +235,10 @@ async function loadQuotaCenter() {
     if (!authed || request !== quotaRequest) return;
     if (!Array.isArray(data.groups)) throw new Error("quota data");
     quotaState = { loaded: true, error: "", data };
-    list.replaceChildren(...data.groups.map(g => {
+    const displayGroups = data.groups.filter(g => g.id !== "antigravity_claude_gpt" && g.id !== "dot");
+    list.replaceChildren(...displayGroups.map(g => {
+      const isChatGPT = g.id === "work_codex";
+      const title = isChatGPT ? "ChatGPT" : g.id === "gemini" ? "Gemini" : g.title;
       const card = el("article", undefined, "quota-card");
       const known = g.status === "snapshot" || g.status === "historical";
       const state = g.status === "snapshot" ? "最近核验快照" : g.status === "historical" ? "历史读数 · 当前未知" : "额度未知";
@@ -248,9 +251,9 @@ async function loadQuotaCenter() {
       }
       const when = g.checked_at ? " · " + new Date(g.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
       card.append(
-        el("h3", g.title),
+        el("h3", title),
         el("p", g.provider + " · " + g.plan, "muted"),
-        el("p", g.models, "muted"),
+        ...(isChatGPT || !g.models ? [] : [el("p", g.models, "muted")]),
         el("p", state, "quota-state"),
         dl,
         el("p", (g.source || "未采集") + when, "muted")
@@ -669,8 +672,8 @@ const HUMAN_TASK_STATUS = {
 };
 
 const HUMAN_POOL_NAMES = {
-  gemini: "Gemini 订阅池（Neon / Hydrogen）",
-  work_codex: "OpenAI 订阅池（Sol / Astra）",
+  gemini: "Gemini 订阅",
+  work_codex: "ChatGPT",
   deepseek: "DeepSeek 按量钱包",
   claude: "Claude 订阅池（本周暂停）",
 };
@@ -2385,7 +2388,7 @@ const V2_MEMBER_CATALOG = [
     provider: "OpenAI",
     clientLabel: "ChatGPT",
     poolId: "work_codex",
-    poolLabel: "OpenAI 订阅池",
+    poolLabel: "ChatGPT",
   },
   {
     key: "deepseek-v4.1-flash-1017",
@@ -2405,7 +2408,7 @@ const V2_MEMBER_CATALOG = [
     provider: "Google",
     clientLabel: "Antigravity",
     poolId: "gemini",
-    poolLabel: "Gemini 共享订阅池",
+    poolLabel: "Gemini 订阅",
   },
   {
     key: "gemini-hydrogen",
@@ -2415,7 +2418,7 @@ const V2_MEMBER_CATALOG = [
     provider: "Google",
     clientLabel: "Antigravity",
     poolId: "gemini",
-    poolLabel: "Gemini 共享订阅池",
+    poolLabel: "Gemini 订阅",
   },
   {
     key: "claude-sonnet-5.5",
