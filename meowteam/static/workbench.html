@@ -833,6 +833,28 @@
             <section class="v2-section-card">
               <div class="v2-card-head">
                 <div>
+                  <h2 class="v2-card-title">DeepSeek 额度采集配置</h2>
+                  <p class="v2-card-desc">填写 DEEPSEEK_API_KEY 后即可查询真实 CNY 钱包余额（仅调用官方只读 /user/balance，不触发推理；密钥仅存于本机受保护目录，浏览器不回显明文）。</p>
+                </div>
+                <span id="v2-ds-key-status" class="pill st-wait">未配置</span>
+              </div>
+              <form id="v2-ds-key-form" class="v2-ds-key-form">
+                <label class="field-stack" for="v2-ds-api-key-input">
+                  <span>DEEPSEEK_API_KEY</span>
+                  <input id="v2-ds-api-key-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-..." />
+                </label>
+                <div class="v2-settings-actions">
+                  <button id="v2-ds-key-save-btn" type="button" class="btn-primary btn-sm">保存并查询余额</button>
+                  <button id="v2-ds-key-refresh-btn" type="button" class="btn-subtle btn-sm">立即刷新余额</button>
+                  <button id="v2-ds-key-clear-btn" type="button" class="btn-danger-ghost btn-sm">清除已存 Key</button>
+                </div>
+              </form>
+              <p id="v2-ds-key-feedback" class="live-notice" aria-live="polite"></p>
+            </section>
+
+            <section class="v2-section-card">
+              <div class="v2-card-head">
+                <div>
                   <h2 class="v2-card-title">平台运行策略（只读）</h2>
                   <p class="v2-card-desc">自动调度规则、通知推送等写接口暂未开放（待接入）；以下为当前后端真实生效策略。</p>
                 </div>

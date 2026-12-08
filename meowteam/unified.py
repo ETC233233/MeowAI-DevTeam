@@ -7,6 +7,8 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -291,6 +293,31 @@ def build_hub(
         raw_secret = os.environ.get("MEOWTEAM_COLLECTOR_SECRET", "").strip()
         if raw_secret:
             effective_collector_secret = raw_secret.encode("utf-8")
+        else:
+            secret_file = hub_state_dir / "collector_secret.local.txt"
+            loaded_hex = ""
+            if secret_file.is_file():
+                try:
+                    loaded_hex = secret_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    loaded_hex = ""
+            if not loaded_hex:
+                loaded_hex = secrets.token_hex(32)
+                fd, tmp_name = tempfile.mkstemp(prefix=".collector_secret.", suffix=".tmp", dir=str(hub_state_dir))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(loaded_hex)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    if os.name != "nt":
+                        os.chmod(tmp_path, 0o600)
+                    os.replace(tmp_path, secret_file)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            effective_collector_secret = loaded_hex.encode("utf-8")
+    resolved_obs_path = v1_quota_observations_path or (hub_state_dir / "quota-observations.json")
     gate_enabled = os.environ.get("MEOW_HUB_BUDGET_GATE", "1") != "0"
     gate = None
     org = None
@@ -300,7 +327,7 @@ def build_hub(
 
         gate = BudgetGate(
             hub_state_dir / "budget.sqlite3",
-            hub_state_dir / "quota-observations.json",
+            resolved_obs_path,
             collector_secret=effective_collector_secret,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
@@ -317,11 +344,10 @@ def build_hub(
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
-    resolved_obs_path = v1_quota_observations_path or (hub_state_dir / "quota-observations.json")
     v1_engine = V1ControlEngine(
         resolved_v1_db,
         agy_brain_dir=cockpit_brain_dir,
-        quota_observations_path=resolved_obs_path if effective_collector_secret is not None else v1_quota_observations_path,
+        quota_observations_path=resolved_obs_path,
         collector_secret=effective_collector_secret,
         expected_pool_accounts=v1_expected_pool_accounts,
         pool_low_policies=v1_pool_low_policies,
@@ -501,7 +527,7 @@ def build_hub(
         if sess is None:
             raise Problem(401, "需要本机授权会话")
         data = read_quota_center(
-            hub_state_dir / "quota-observations.json",
+            resolved_obs_path,
             collector_secret=effective_collector_secret,
         )
         if gate is not None:
@@ -888,6 +914,9 @@ def build_hub(
     app.state.v1_engine = v1_engine
     app.state.v1_orchestrator = v1_orchestrator
     app.state.cockpit = cockpit
+    app.state.deepseek_key_file = hub_state_dir / "deepseek_api_key.local.txt"
+    app.state.deepseek_balance_url = None
+    app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 
