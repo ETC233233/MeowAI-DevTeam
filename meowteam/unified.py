@@ -281,6 +281,7 @@ def build_hub(
     cockpit_deepseek_dir: Path | None = None,
     cockpit_agy_driver=None,
     deepseek_adapter: Any | None = None,
+    enable_deepseek_dispatch: bool | None = None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
@@ -345,6 +346,11 @@ def build_hub(
     from .v1.hub_routes import build_v1_engine_routes
     from .v1.orchestrator import V1Orchestrator
 
+    if enable_deepseek_dispatch is None:
+        resolved_enable_dsh = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_DISPATCH", "0").strip().lower() in ("1", "true", "yes")
+    else:
+        resolved_enable_dsh = bool(enable_deepseek_dispatch)
+
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
     v1_engine = V1ControlEngine(
@@ -354,6 +360,7 @@ def build_hub(
         collector_secret=effective_collector_secret,
         expected_pool_accounts=v1_expected_pool_accounts,
         pool_low_policies=v1_pool_low_policies,
+        enable_deepseek_dispatch=resolved_enable_dsh,
     )
     resolved_dsh_adapter = deepseek_adapter
     if v1_engine is not None and resolved_dsh_adapter is None:
