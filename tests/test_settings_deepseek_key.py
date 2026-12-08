@@ -438,6 +438,96 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
             self.assertEqual(q_ds["status"], "unknown")
 
+    def test_delete_revoke_failure_preserves_key_and_returns_503_retryable(self) -> None:
+        srv, thr, _ = _start_fake_deepseek_server(
+            lambda: {
+                "is_available": True,
+                "balance_infos": [{"currency": "CNY", "total_balance": "77.00"}],
+            }
+        )
+        self.addCleanup(thr.join, 2.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+
+        sess = self._login_session("ds-settings-otp-0006")
+        orig_key = "sk-orig-delete-fail-1234"
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            p_res = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": orig_key},
+                headers=sess,
+            )
+            self.assertEqual(p_res.status_code, 200, p_res.text)
+            self.assertEqual(p_res.json()["sync"]["pool"]["effective_availability"], "AVAILABLE")
+
+            with patch(
+                "meowteam.v1.hub_routes.update_signed_pool_observation",
+                side_effect=PermissionError("simulated lock/replace failure"),
+            ):
+                del_fail = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(del_fail.status_code, 503, del_fail.text)
+            self.assertEqual(del_fail.json()["code"], "QUOTA_REVOKE_FAILED")
+            self.assertNotIn(orig_key, del_fail.text)
+
+            # Original key is still preserved
+            g_after_fail = self.hub.get("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(g_after_fail.status_code, 200)
+            self.assertTrue(g_after_fail.json()["configured"])
+            self.assertEqual(self.hub_app.state.deepseek_key_file.read_text(encoding="utf-8"), orig_key)
+
+            # Retry DELETE cleanly succeeds and transitions both engine & /api/hub/quotas to UNKNOWN
+            del_ok = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(del_ok.status_code, 200, del_ok.text)
+            self.assertFalse(del_ok.json()["configured"])
+            self.assertFalse(self.hub_app.state.deepseek_key_file.exists())
+
+            pool = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess).json()
+            self.assertEqual(pool["effective_availability"], "UNKNOWN")
+            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            self.assertEqual(q_ds["status"], "unknown")
+
+    def test_save_revoke_failure_preserves_original_key_and_returns_503_retryable(self) -> None:
+        srv, thr, _ = _start_fake_deepseek_server(
+            lambda: {
+                "is_available": True,
+                "balance_infos": [{"currency": "CNY", "total_balance": "60.00"}],
+            }
+        )
+        self.addCleanup(thr.join, 2.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+
+        sess = self._login_session("ds-settings-otp-0007")
+        orig_key = "sk-orig-key-preserve-1111"
+        new_key = "sk-new-key-rejected-2222"
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            p_orig = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": orig_key},
+                headers=sess,
+            )
+            self.assertEqual(p_orig.status_code, 200, p_orig.text)
+            self.assertEqual(p_orig.json()["sync"]["pool"]["effective_availability"], "AVAILABLE")
+
+            with patch(
+                "meowteam.v1.hub_routes.update_signed_pool_observation",
+                side_effect=PermissionError("simulated replace failure"),
+            ):
+                p_fail = self.hub.post(
+                    "/api/v1/engine/settings/deepseek-quota",
+                    json={"api_key": new_key},
+                    headers=sess,
+                )
+            self.assertEqual(p_fail.status_code, 503, p_fail.text)
+            self.assertEqual(p_fail.json()["code"], "QUOTA_REVOKE_FAILED")
+            self.assertNotIn(new_key, p_fail.text)
+            self.assertNotIn(orig_key, p_fail.text)
+
+            # Original key file must remain untouched
+            self.assertEqual(self.hub_app.state.deepseek_key_file.read_text(encoding="utf-8"), orig_key)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -787,6 +787,20 @@ def build_v1_engine_routes(
         )
         return engine_obj.sync_pool_from_observations(DEEPSEEK_POOL_ID)
 
+    def _try_revoke_deepseek_observation(
+        engine_obj: V1ControlEngine,
+    ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        try:
+            return _revoke_deepseek_observation(engine_obj), None
+        except (OSError, TimeoutError, ValueError):
+            return None, JSONResponse(
+                {
+                    "code": "QUOTA_REVOKE_FAILED",
+                    "detail": "撤销旧 DeepSeek 额度观测失败，原凭据已保留，请重试",
+                },
+                status_code=503,
+            )
+
     def _fetch_deepseek_payload_sync(api_key: str, balance_url: str) -> tuple[dict[str, Any] | None, Exception | None]:
         try:
             return fetch_deepseek_balance_http(api_key, api_url=balance_url), None
@@ -848,8 +862,10 @@ def build_v1_engine_routes(
         with cred_state["lock"]:
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
+            _, err_resp = _try_revoke_deepseek_observation(engine)
+            if err_resp is not None:
+                return err_resp
             _write_secret_file_atomic(key_file, cleaned_key)
-            _revoke_deepseek_observation(engine)
 
         fetched_payload, fetch_exc = await asyncio.to_thread(_fetch_deepseek_payload_sync, cleaned_key, balance_url)
 
@@ -938,9 +954,11 @@ def build_v1_engine_routes(
         with cred_state["lock"]:
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
+            sync_res, err_resp = _try_revoke_deepseek_observation(engine)
+            if err_resp is not None:
+                return err_resp
             if key_file is not None:
                 key_file.unlink(missing_ok=True)
-            sync_res = _revoke_deepseek_observation(engine)
             env_key = _read_usable_key_str(os.environ.get(DEEPSEEK_API_KEY_ENV))
 
         collect_summary: dict[str, Any] | None = None
