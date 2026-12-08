@@ -18,6 +18,7 @@ from starlette.testclient import TestClient
 from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
+from meowteam.v1.quota_collector import write_signed_gemini_observations
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = "settings-deepseek-owner-secret-" + "s" * 24
@@ -248,6 +249,194 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
         self.assertNotIn("onclick=", html.lower())
         self.assertIn("/api/v1/engine/settings/deepseek-quota", js)
         self.assertIn("loadDeepSeekSettings", js)
+
+    def test_arbitrary_bearer_token_rejected_on_all_four_endpoints(self) -> None:
+        bad_hdrs = {"Origin": ORIGIN, "Authorization": "Bearer arbitrary-untrusted-token"}
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            r_get = self.hub.get("/api/v1/engine/settings/deepseek-quota", headers=bad_hdrs)
+            self.assertIn(r_get.status_code, (401, 403))
+
+            r_post = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": "sk-should-not-write-1234"},
+                headers=bad_hdrs,
+            )
+            self.assertIn(r_post.status_code, (401, 403))
+            self.assertFalse(self.hub_app.state.deepseek_key_file.exists())
+
+            r_ref = self.hub.post("/api/v1/engine/settings/deepseek-quota/refresh", json={}, headers=bad_hdrs)
+            self.assertIn(r_ref.status_code, (401, 403))
+
+            r_del = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=bad_hdrs)
+            self.assertIn(r_del.status_code, (401, 403))
+
+            # Verified owner_token Bearer IS allowed
+            ok_hdrs = {"Origin": ORIGIN, "Authorization": f"Bearer {OWNER_TOKEN}"}
+            r_ok = self.hub.get("/api/v1/engine/settings/deepseek-quota", headers=ok_hdrs)
+            self.assertEqual(r_ok.status_code, 200)
+
+    def test_delete_revokes_stale_observation_preserving_gemini_and_blocks_budget_gate(self) -> None:
+        srv, thr, _ = _start_fake_deepseek_server(
+            lambda: {
+                "is_available": True,
+                "balance_infos": [{"currency": "CNY", "total_balance": "66.00"}],
+            }
+        )
+        self.addCleanup(thr.join, 2.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+
+        secret = self.hub_app.state.v1_engine.collector_secret
+        obs_path = self.hub_app.state.v1_engine.quota_observations_path
+        write_signed_gemini_observations(
+            obs_path,
+            five_hour_pct=90.0,
+            weekly_pct=85.0,
+            secret=secret,
+            account_ref="antigravity:sibling-001",
+            ttl_seconds=300.0,
+        )
+
+        sess = self._login_session("ds-settings-otp-0003")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            p_res = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": "sk-sole-settings-key-1234"},
+                headers=sess,
+            )
+            self.assertEqual(p_res.status_code, 200, p_res.text)
+            self.assertTrue(self.hub_app.state.gate.preflight(assignee="deepseek", estimated_cost=0.05)["allow"])
+
+            # Clear sole key -> must immediately revoke deepseek while keeping gemini snapshot intact
+            del_res = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+            self.assertFalse(del_res.json()["configured"])
+
+            q_groups = {g["id"]: g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"]}
+            self.assertEqual(q_groups["gemini"]["status"], "snapshot")
+            self.assertEqual(q_groups["deepseek"]["status"], "unknown")
+
+            pool = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess).json()
+            self.assertEqual(pool["effective_availability"], "UNKNOWN")
+
+            pref = self.hub_app.state.gate.preflight(assignee="deepseek", estimated_cost=0.05)
+            self.assertFalse(pref["allow"])
+            self.assertEqual(pref["code"], "QUOTA_UNKNOWN")
+
+            r_ref = self.hub.post("/api/v1/engine/settings/deepseek-quota/refresh", json={}, headers=sess)
+            self.assertEqual(r_ref.status_code, 409)
+            self.assertEqual(r_ref.json()["code"], "DEEPSEEK_KEY_MISSING")
+
+    def test_delete_with_env_fallback_reverifies_env_key_instead_of_reusing_old_cache(self) -> None:
+        settings_key = "sk-settings-key-1111"
+        env_key = "sk-env-fallback-9999"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization") or ""
+                if auth == f"Bearer {settings_key}":
+                    body = {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "88.00"}]}
+                elif auth == f"Bearer {env_key}":
+                    body = {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "42.00"}]}
+                else:
+                    body = {"is_available": False, "balance_infos": []}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        self.addCleanup(thr.join, 2.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+
+        sess = self._login_session("ds-settings-otp-0004")
+        with patch.dict(os.environ, {**self._clean_env(), "DEEPSEEK_API_KEY": env_key}, clear=True):
+            p_res = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": settings_key},
+                headers=sess,
+            )
+            self.assertEqual(p_res.status_code, 200)
+            self.assertEqual(p_res.json()["collect"]["target_total"], "88.00")
+
+            del_res = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+            ddata = del_res.json()
+            self.assertTrue(ddata["configured"])
+            self.assertEqual(ddata["source"], "env")
+            self.assertEqual(ddata["masked_key"], "sk-••••9999")
+            self.assertEqual(ddata["collect"]["target_total"], "42.00")
+
+            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            self.assertEqual(q_ds["status"], "snapshot")
+            self.assertEqual(q_ds["metrics"][0]["value"], 42.0)
+
+    def test_inflight_refresh_blocked_by_delete_never_writes_stale_balance(self) -> None:
+        fetch_started = threading.Event()
+        release_fetch = threading.Event()
+        block_on_refresh = [False]
+
+        def _payload_fn():
+            if block_on_refresh[0]:
+                fetch_started.set()
+                release_fetch.wait(timeout=5.0)
+                return {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "999.00"}]}
+            return {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "55.00"}]}
+
+        srv, thr, _ = _start_fake_deepseek_server(_payload_fn)
+        self.addCleanup(release_fetch.set)
+        self.addCleanup(thr.join, 2.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+
+        sess = self._login_session("ds-settings-otp-0005")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            p_res = self.hub.post(
+                "/api/v1/engine/settings/deepseek-quota",
+                json={"api_key": "sk-race-test-key-1234"},
+                headers=sess,
+            )
+            self.assertEqual(p_res.status_code, 200)
+
+            block_on_refresh[0] = True
+            refresh_result: list = []
+
+            def _do_refresh() -> None:
+                refresh_result.append(
+                    self.hub.post("/api/v1/engine/settings/deepseek-quota/refresh", json={}, headers=sess)
+                )
+
+            t_ref = threading.Thread(target=_do_refresh)
+            t_ref.start()
+            self.assertTrue(fetch_started.wait(timeout=5.0))
+
+            # Delete key while refresh HTTP fetch is mid-flight
+            del_res = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+
+            release_fetch.set()
+            t_ref.join(timeout=5.0)
+            self.assertFalse(t_ref.is_alive())
+            self.assertEqual(len(refresh_result), 1)
+            self.assertEqual(refresh_result[0].status_code, 409, refresh_result[0].text)
+            self.assertEqual(refresh_result[0].json()["code"], "CREDENTIAL_CHANGED_IN_FLIGHT")
+
+            # Both V1ControlEngine and /api/hub/quotas MUST remain fail-closed UNKNOWN
+            pool = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess).json()
+            self.assertEqual(pool["effective_availability"], "UNKNOWN")
+            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            self.assertEqual(q_ds["status"], "unknown")
 
 
 if __name__ == "__main__":

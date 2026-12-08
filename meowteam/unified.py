@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -915,6 +916,7 @@ def build_hub(
     app.state.cockpit = cockpit
     app.state.deepseek_key_file = hub_state_dir / "deepseek_api_key.local.txt"
     app.state.deepseek_balance_url = None
+    app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 
