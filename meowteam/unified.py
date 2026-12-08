@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from contextlib import closing
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -21,6 +22,8 @@ from .private_directory import protect_directory, verify_role_file
 from .protocol import Agent, Decision, LongText, ShortText, StrictModel, TaskInput, Verdict
 from .quota_center import read_quota_center
 from .server import STATIC, Problem, integer, payload
+
+logger = logging.getLogger(__name__)
 
 TID = re.compile(r"^[0-9a-f]{32}$")
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -782,6 +785,13 @@ def build_hub(
 
     @asynccontextmanager
     async def lifespan(_app):
+        if v1_engine is not None:
+            try:
+                moved = v1_engine.reconcile_timeouts()
+                if moved:
+                    logger.info("Startup reconciled %d expired V1 attempt lease(s).", len(moved))
+            except Exception:
+                logger.exception("Failed to reconcile expired V1 attempt leases on startup.")
         try:
             yield
         finally:

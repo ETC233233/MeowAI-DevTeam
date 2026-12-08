@@ -49,10 +49,17 @@ class RealAgentApiClient:
         self.timeout_seconds = float(timeout_seconds)
 
     def _resolve_bin(self) -> str:
-        resolved = self.binary or shutil.which("agentapi")
-        if not resolved:
-            raise EngineError(503, "UNAVAILABLE", "agentapi CLI not found in PATH")
-        return resolved
+        if self.binary:
+            return self.binary
+        resolved = shutil.which("agentapi")
+        if resolved:
+            return resolved
+        bin_dir = Path.home() / ".gemini" / "antigravity" / "bin"
+        for candidate_name in ("agentapi.bat", "agentapi.cmd", "agentapi"):
+            candidate = bin_dir / candidate_name
+            if candidate.is_file():
+                return str(candidate)
+        raise EngineError(503, "UNAVAILABLE", "agentapi CLI not found in PATH or ~/.gemini/antigravity/bin")
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         binary = self._resolve_bin()
