@@ -5,7 +5,9 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import secrets
+import subprocess
 import tempfile
 import threading
 from typing import Any, Callable
@@ -211,6 +213,31 @@ def _read_usable_key_str(raw: str | None) -> str | None:
     return cleaned
 
 
+def _is_hex_sha(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{7,64}", cleaned):
+        return cleaned
+    return None
+
+
+def _read_worktree_head_sha(worktree_path: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree_path, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _is_hex_sha(proc.stdout)
+
+
 def _summarize_deepseek_collect(res: dict[str, Any], raw_key: str) -> dict[str, Any]:
     err = res.get("error")
     if isinstance(err, str) and raw_key and raw_key in err:
@@ -234,6 +261,7 @@ def build_v1_engine_routes(
     owner_token: str | None = None,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
+    deepseek_adapter=None,
 ) -> list[Route]:
     def require_owner(bearer: str, sess: Any) -> None:
         owner_only(bearer, sess)
@@ -328,7 +356,7 @@ def build_v1_engine_routes(
         )
 
     async def dispatch_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        bearer, sess = require_settings_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
@@ -348,6 +376,227 @@ def build_v1_engine_routes(
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return JSONResponse(result, status_code=200)
+
+        attempt = result["attempt"]
+        attempt_model = str(attempt.get("model_id") or "")
+        prof = engine.profiles.get(attempt_model)
+        is_deepseek = (prof is not None and prof.pool == "deepseek") or (
+            body.client_entrypoint or ""
+        ).strip().startswith("deepseek_harness_")
+        active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
+
+        if is_deepseek and active_dsh_adapter is not None:
+            task = engine.get_task(body.task_id)
+            prepared_wt_path: str | None = None
+            try:
+                if orchestrator is not None:
+                    wt_info = await asyncio.to_thread(
+                        orchestrator.prepare_worktree_for_attempt,
+                        task=task,
+                        attempt=attempt,
+                    )
+                    if wt_info is not None:
+                        attempt = wt_info["attempt"]
+                        prepared_wt_path = wt_info["worktree_path"]
+                        result["attempt"] = attempt
+                        result["worktree"] = {
+                            "worktree_path": wt_info["worktree_path"],
+                            "base_sha": wt_info["base_sha"],
+                            "detached": wt_info["detached"],
+                            "clean": wt_info["clean"],
+                        }
+
+                resolved_workspace = str(
+                    attempt.get("workspace_path")
+                    or body.workspace_path
+                    or task.get("workspace_path")
+                    or ""
+                ).strip()
+                if not resolved_workspace:
+                    engine.fail_attempt(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason="deepseek dispatch requires an explicit authorized workspace_path or isolated worktree",
+                        source="deepseek_adapter",
+                    )
+                    return JSONResponse(
+                        {
+                            "code": "WORKSPACE_REQUIRED",
+                            "detail": "DeepSeek 派单必须提供显式授权工作区或隔离 worktree，禁止回退到 hub 当前目录",
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                        },
+                        status_code=422,
+                    )
+                prompt = f"[{task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] {task.get('objective') or ''}".strip()
+                entrypoint = (body.client_entrypoint or "").strip() or "deepseek_harness_headless"
+                resolved_effort = (
+                    body.effort
+                    if entrypoint == "deepseek_harness_webhook"
+                    else (attempt.get("effort") or body.effort)
+                )
+
+                dsh_res = await asyncio.to_thread(
+                    active_dsh_adapter.trigger_attempt,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    prompt=prompt,
+                    workspace_path=resolved_workspace,
+                    entrypoint=entrypoint,
+                    model_id=attempt["model_id"],
+                    effort=resolved_effort,
+                    resume_session_id=(body.conversation_id or ""),
+                    override_id=body.override_id,
+                )
+
+                outcome = str(dsh_res.get("outcome") or "")
+                if outcome == "GATE_BLOCKED":
+                    if prepared_wt_path and orchestrator is not None:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree,
+                            repo_ref=str(task.get("repo_ref") or ""),
+                            worktree_path=prepared_wt_path,
+                        )
+                    gate_info = dsh_res.get("gate") or {}
+                    gate_code = str(gate_info.get("code") or "QUOTA_UNKNOWN")
+                    gate_reason = str(gate_info.get("reason") or "DeepSeek gate blocked launch")
+                    engine.fail_attempt(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason=f"deepseek gate blocked: {gate_code}: {gate_reason}",
+                        source="deepseek_adapter",
+                    )
+                    status_code = (
+                        403
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED")
+                        else 409
+                    )
+                    return JSONResponse(
+                        {
+                            "code": gate_code,
+                            "detail": gate_reason,
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                            "deepseek_dispatch": dsh_res,
+                        },
+                        status_code=status_code,
+                    )
+
+                report_id = f"dsh-{attempt['attempt_id']}-{attempt['dispatch_id']}"
+                if outcome == "COMPLETED":
+                    baseline_sha = str(
+                        (result.get("worktree") or {}).get("base_sha")
+                        or task.get("base_sha")
+                        or ""
+                    ).strip()
+                    cand_sha = _is_hex_sha(dsh_res.get("delivered_commit_sha"))
+                    if cand_sha and cand_sha.lower() != baseline_sha.lower():
+                        delivered_sha = cand_sha
+                    elif prepared_wt_path:
+                        wt_head = await asyncio.to_thread(_read_worktree_head_sha, prepared_wt_path)
+                        delivered_sha = (
+                            wt_head
+                            if (wt_head and wt_head.lower() != baseline_sha.lower())
+                            else ""
+                        )
+                    else:
+                        delivered_sha = ""
+
+                    if delivered_sha:
+                        stop_ev = (dsh_res.get("stop_confirmation") or {}).get("evidence_ref") or f"dsh://{attempt['attempt_id']}"
+                        result["report"] = engine.receive_client_report(
+                            task_id=task["task_id"],
+                            attempt_id=attempt["attempt_id"],
+                            dispatch_id=attempt["dispatch_id"],
+                            report_id=report_id,
+                            event_type="SUBMITTED",
+                            payload={
+                                "entrypoint": entrypoint,
+                                "external_session_id": dsh_res.get("external_session_id") or "",
+                                "exit_code": dsh_res.get("exit_code", 0),
+                                "budget_state": dsh_res.get("budget_state") or "",
+                            },
+                            commit_sha=delivered_sha,
+                            evidence_ref=str(stop_ev),
+                            source="deepseek_adapter",
+                        )
+                    else:
+                        result["report"] = engine.receive_client_report(
+                            task_id=task["task_id"],
+                            attempt_id=attempt["attempt_id"],
+                            dispatch_id=attempt["dispatch_id"],
+                            report_id=report_id,
+                            event_type="PROGRESS",
+                            payload={
+                                "entrypoint": entrypoint,
+                                "external_session_id": dsh_res.get("external_session_id") or "",
+                                "exit_code": dsh_res.get("exit_code", 0),
+                                "execution_status": "completed_no_commit",
+                                "budget_state": dsh_res.get("budget_state") or "",
+                            },
+                            source="deepseek_adapter",
+                        )
+                elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN"):
+                    result["report"] = engine.receive_client_report(
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        report_id=report_id,
+                        event_type="PROGRESS",
+                        payload={
+                            "entrypoint": entrypoint,
+                            "outcome": outcome,
+                            "budget_state": dsh_res.get("budget_state") or "",
+                        },
+                        source="deepseek_adapter",
+                    )
+                else:
+                    if outcome == "FAILED_NOT_STARTED" and prepared_wt_path and orchestrator is not None:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree,
+                            repo_ref=str(task.get("repo_ref") or ""),
+                            worktree_path=prepared_wt_path,
+                        )
+                    fail_detail = str(
+                        (dsh_res.get("launch") or {}).get("detail")
+                        or f"deepseek launch outcome={outcome} exit_code={dsh_res.get('exit_code')}"
+                    )
+                    result["report"] = engine.receive_client_report(
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        report_id=report_id,
+                        event_type="FAILED",
+                        payload={
+                            "entrypoint": entrypoint,
+                            "outcome": outcome,
+                            "exit_code": dsh_res.get("exit_code"),
+                            "reason": fail_detail,
+                        },
+                        source="deepseek_adapter",
+                    )
+
+                result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                result["deepseek_dispatch"] = {
+                    "task_id": task["task_id"],
+                    "attempt_id": attempt["attempt_id"],
+                    "dispatch_id": attempt["dispatch_id"],
+                    **dsh_res,
+                }
+                return JSONResponse(result, status_code=201)
+            except Exception as exc:
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                engine.fail_attempt(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"deepseek dispatch failed: {exc}",
+                    source="deepseek_adapter",
+                )
+                raise
 
         if orchestrator is not None:
             task = engine.get_task(body.task_id)

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import Field
@@ -279,6 +280,8 @@ def build_hub(
     cockpit_codex_dir: Path | None = None,
     cockpit_deepseek_dir: Path | None = None,
     cockpit_agy_driver=None,
+    deepseek_adapter: Any | None = None,
+    enable_deepseek_dispatch: bool | None = None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
@@ -338,9 +341,15 @@ def build_hub(
         DeepSeekZstdTranscriptReader,
     )
     from .v1.cockpit_routes import build_cockpit_routes
+    from .v1.deepseek_adapter import DeepSeekHarnessAdapter, DeepSeekWakeStore
     from .v1.engine import EngineError as V1EngineError, V1ControlEngine
     from .v1.hub_routes import build_v1_engine_routes
     from .v1.orchestrator import V1Orchestrator
+
+    if enable_deepseek_dispatch is None:
+        resolved_enable_dsh = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_DISPATCH", "0").strip().lower() in ("1", "true", "yes")
+    else:
+        resolved_enable_dsh = bool(enable_deepseek_dispatch)
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
@@ -351,7 +360,15 @@ def build_hub(
         collector_secret=effective_collector_secret,
         expected_pool_accounts=v1_expected_pool_accounts,
         pool_low_policies=v1_pool_low_policies,
+        enable_deepseek_dispatch=resolved_enable_dsh,
     )
+    resolved_dsh_adapter = deepseek_adapter
+    if v1_engine is not None and resolved_dsh_adapter is None:
+        resolved_dsh_adapter = DeepSeekHarnessAdapter(
+            engine=v1_engine,
+            state_store=DeepSeekWakeStore(hub_state_dir / "deepseek_wake.sqlite3"),
+            budget_gate=gate,
+        )
     neon_mount = by_id.get("neon")
     v1_orchestrator = V1Orchestrator(
         v1_engine,
@@ -829,6 +846,13 @@ def build_hub(
                     logger.info("Startup reconciled %d expired V1 attempt lease(s).", len(moved))
             except Exception:
                 logger.exception("Failed to reconcile expired V1 attempt leases on startup.")
+        if resolved_dsh_adapter is not None:
+            try:
+                dsh_moved = resolved_dsh_adapter.reconcile_after_restart()
+                if dsh_moved:
+                    logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
+            except Exception:
+                logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
         try:
             yield
         finally:
@@ -845,6 +869,7 @@ def build_hub(
         idem_regex=IDEMPOTENCY_KEY,
         owner_token=owner_token,
         orchestrator=v1_orchestrator,
+        deepseek_adapter=resolved_dsh_adapter,
     )
     cockpit_routes = build_cockpit_routes(
         cockpit,
@@ -917,6 +942,7 @@ def build_hub(
     app.state.deepseek_key_file = hub_state_dir / "deepseek_api_key.local.txt"
     app.state.deepseek_balance_url = None
     app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
+    app.state.deepseek_adapter = resolved_dsh_adapter
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 

@@ -1,7 +1,7 @@
 """Strict frozen loader and validator for V1 model_profiles.json."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Any
@@ -145,7 +145,11 @@ class ModelProfilesRegistry:
         return out
 
 
-def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
+def load_model_profiles(
+    path: Path | None = None,
+    *,
+    enable_deepseek_dispatch: bool = False,
+) -> ModelProfilesRegistry:
     target = path or DEFAULT_PROFILES_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or str(raw.get("schema_version", "")).strip() != "1":
@@ -180,6 +184,12 @@ def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
             agentapi_model=str(item.get("agentapi_model") or "").strip(),
         )
     active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
+    if enable_deepseek_dispatch:
+        ds_id = "deepseek-v4.1-flash-1017"
+        if ds_id in profiles:
+            profiles[ds_id] = replace(profiles[ds_id], status="ACTIVE")
+        if ds_id not in active:
+            active = (*active, ds_id)
     qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
@@ -188,3 +198,8 @@ def load_model_profiles(path: Path | None = None) -> ModelProfilesRegistry:
         qa_route_models=qa_routes,
         profiles=profiles,
     )
+
+
+def default_model_profiles(*, enable_deepseek_dispatch: bool = False) -> ModelProfilesRegistry:
+    """Load the frozen default V1 model profiles with optional Owner-enabled DeepSeek routing."""
+    return load_model_profiles(enable_deepseek_dispatch=enable_deepseek_dispatch)
