@@ -177,7 +177,7 @@ let sessionState = { authenticated: false, role: "" };
 let v1OverviewState = { loaded: false, error: "", updatedAt: null };
 let cockpitOverviewState = { loaded: false, error: "", updatedAt: null };
 let quotaState = { loaded: false, error: "", data: null };
-let bridgeSummaryState = { loaded: false, error: "", tasks: [] };
+let bridgeSummaryState = { loaded: false, complete: false, error: "", tasks: [] };
 let v1CachedEvents = [];
 let v1CachedOverrides = [];
 let v1CachedProfiles = null;
@@ -208,9 +208,17 @@ async function loadBridgeSummaryForOverview() {
   if (!authed) return;
   try {
     const data = await api("/api/hub/tasks?limit=40");
-    bridgeSummaryState = { loaded: true, error: "", tasks: Array.isArray(data.tasks) ? data.tasks : [] };
+    const errs = Array.isArray(data.errors) ? data.errors : [];
+    const incomplete = Boolean(data.partial_failure || errs.length > 0);
+    const errText = errs.map(e => (typeof e === "string" ? e : (e.detail || e.error || e.bridge || "离线"))).join("；");
+    bridgeSummaryState = {
+      loaded: true,
+      complete: !incomplete,
+      error: incomplete ? (errText || "部分旧桥不可用") : "",
+      tasks: Array.isArray(data.tasks) ? data.tasks : [],
+    };
   } catch (err) {
-    bridgeSummaryState = { loaded: false, error: err?.message || "不可达", tasks: [] };
+    bridgeSummaryState = { loaded: false, complete: false, error: err?.message || "不可达", tasks: [] };
   }
   renderV2Pages();
 }
@@ -1606,13 +1614,40 @@ byId("v1-merge-form")?.addEventListener("submit", async e => {
 });
 
 byId("v1-reconcile-btn")?.addEventListener("click", async () => {
+  const ok = await requestActionConfirm({
+    title: "确认检查超时卡住任务",
+    badge: "超时核对确认",
+    okLabel: "确认开始核对",
+    rows: [
+      ["执行操作", "POST /api/v1/engine/reconcile-timeouts"],
+      ["影响说明", "扫描超期未汇报的运行中任务，并将其状态转入 RECONCILING（核对状态），不会自动重派或释放写租约"],
+      ["取消行为", "点击取消不会产生任何写入请求"],
+    ],
+    warning: "确认后将提交一次服务端状态核对请求，超时任务会被转入核对状态（RECONCILING）。",
+  });
+  if (!ok) return;
+  const btn = byId("v1-reconcile-btn");
+  const opsNotice = byId("ops-reconcile-notice");
+  if (btn) btn.disabled = true;
   try {
     const res = await api("/api/v1/engine/reconcile-timeouts", { method: "POST", body: {} });
     const cnt = (res.reconciling || []).length;
-    v1Notice(cnt ? `发现 ${cnt} 个超时任务，已转入核对状态。` : "检查完成，没有卡住的任务。");
+    const msg = cnt ? `发现 ${cnt} 个超时任务，已转入核对状态。` : "检查完成，没有卡住的任务。";
+    v1Notice(msg);
+    if (opsNotice) {
+      opsNotice.textContent = msg;
+      opsNotice.className = "live-notice";
+    }
     await loadV1Overview();
   } catch (err) {
-    v1Notice(`检查失败：${err.message}`, "err");
+    const errMsg = `检查失败：${err.message}`;
+    v1Notice(errMsg, "err");
+    if (opsNotice) {
+      opsNotice.textContent = errMsg;
+      opsNotice.className = "live-notice notice-err";
+    }
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
@@ -2493,21 +2528,36 @@ function renderOverviewDashboard() {
     );
   }
 
-  const v1PendingMerge = v1OverviewState.loaded ? v1CachedTasks.filter(t => t.status === "VERIFIED") : [];
-  const bridgePending = bridgeSummaryState.loaded
+  const v1Ok = v1OverviewState.loaded;
+  const bridgeOk = bridgeSummaryState.loaded;
+  const bridgeComplete = bridgeOk && bridgeSummaryState.complete;
+  const v1PendingMerge = v1Ok ? v1CachedTasks.filter(t => t.status === "VERIFIED") : [];
+  const bridgePending = bridgeOk
     ? bridgeSummaryState.tasks.filter(t => ["pending_owner", "waiting_leader", "review", "accepted"].includes(t.status))
     : [];
-  if (!v1OverviewState.loaded && !bridgeSummaryState.loaded) {
-    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "未知", "尚未获取审批队列数据");
+  if (!v1Ok && !bridgeOk) {
+    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "未知", "V1 与旧桥审批来源均未就绪");
     if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = "?";
-  } else {
+  } else if (v1Ok && bridgeComplete) {
     const totalPending = v1PendingMerge.length + bridgePending.length;
-    const parts = [];
-    if (v1OverviewState.loaded) parts.push(`待合并 ${v1PendingMerge.length}`);
-    else parts.push("V1 未知");
-    if (bridgeSummaryState.loaded) parts.push(`旧桥待决 ${bridgePending.length}`);
-    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", totalPending, parts.join(" · "));
+    setKpi(
+      "ov-kpi-approvals",
+      "ov-kpi-approvals-sub",
+      totalPending,
+      `V1 待合并 ${v1PendingMerge.length} · 旧桥待决 ${bridgePending.length}`
+    );
     if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = String(totalPending);
+  } else {
+    // At least one approval source failed or returned partial_failure -> NEVER show full 0!
+    const knownSubtotal = (v1Ok ? v1PendingMerge.length : 0) + (bridgeOk ? bridgePending.length : 0);
+    const v1Part = v1Ok ? `V1 待合并 ${v1PendingMerge.length}` : "V1 未知";
+    const bridgePart = bridgeComplete
+      ? `旧桥待决 ${bridgePending.length}`
+      : (bridgeOk ? `旧桥部分待决 ${bridgePending.length}（数据不完整）` : "旧桥不可用（数据不完整）");
+    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "总量未知", `${v1Part} · ${bridgePart}`);
+    if (byId("nav-approvals-count")) {
+      byId("nav-approvals-count").textContent = knownSubtotal > 0 ? `${knownSubtotal}+` : "?";
+    }
   }
 
   const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
@@ -2792,12 +2842,21 @@ function renderTeamPage() {
 function renderApprovalsPage() {
   const box = byId("approvals-pending-list");
   if (!box) return;
-  if (!v1OverviewState.loaded && !bridgeSummaryState.loaded) {
+  const v1Ok = v1OverviewState.loaded;
+  const bridgeComplete = bridgeSummaryState.loaded && bridgeSummaryState.complete;
+  if (!v1Ok && !bridgeSummaryState.loaded) {
     box.replaceChildren(el("p", "等待同步待审批队列（当前状态未知）…", "muted"));
     return;
   }
   const cards = [];
-  for (const t of v1CachedTasks.filter(x => x.status === "VERIFIED")) {
+  if (!v1Ok || !bridgeComplete) {
+    const missing = [];
+    if (!v1Ok) missing.push("V1 引擎");
+    if (!bridgeComplete) missing.push("旧桥审批队列");
+    const warn = el("div", `数据不完整：${missing.join("、")}暂不可用或部分离线，当前仅展示可用来源小计，不代表全量为 0。`, "guide-banner warn");
+    cards.push(warn);
+  }
+  for (const t of (v1Ok ? v1CachedTasks.filter(x => x.status === "VERIFIED") : [])) {
     const card = el("article", undefined, "v2-approval-card");
     const info = el("div");
     info.append(

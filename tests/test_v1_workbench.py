@@ -119,6 +119,10 @@ class V1WorkbenchTests(unittest.TestCase):
         self.assertIn("requestActionConfirm", js)
         # Hardcoded gemini-neon dispatch removed in favor of dynamic profile picker
         self.assertNotIn('model: "gemini-neon"', js)
+        # Partial approval source honesty & reconcile-timeouts confirm guard
+        self.assertIn("总量未知", js)
+        self.assertIn("确认检查超时卡住任务", js)
+        self.assertIn('id="ops-reconcile-notice"', html)
 
     def test_auth_csrf_and_gate_override_audit_flow(self) -> None:
         # Unauthenticated overview / events rejected
