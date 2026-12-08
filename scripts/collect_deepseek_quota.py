@@ -32,7 +32,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--observations", type=Path, required=True, help="Target quota-observations.json path")
     p.add_argument("--account-ref", default="deepseek:wallet", help="DeepSeek wallet account_ref")
-    p.add_argument("--currency", default="CNY", choices=("CNY", "USD"), help="Target balance currency")
+    p.add_argument(
+        "--currency",
+        default="CNY",
+        choices=("CNY",),
+        help="Target balance currency (V1 gate enforces CNY-only isolation without USD conversion)",
+    )
     p.add_argument("--ttl", type=float, default=120.0, help=f"Snapshot validity TTL in seconds (<= {MAX_AGE_SECONDS})")
     p.add_argument("--interval", type=float, default=60.0, help="Refresh interval in seconds when looping")
     p.add_argument("--timeout", type=float, default=10.0, help="HTTP request timeout in seconds")

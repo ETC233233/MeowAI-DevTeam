@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -20,12 +21,54 @@ from meowteam.v1.quota_collector import (
     DEEPSEEK_API_KEY_ENV,
     collect_and_write_deepseek_observation,
     parse_deepseek_balance_payload,
+    read_and_validate_pool_snapshot,
     write_signed_gemini_observations,
 )
 from scripts import collect_deepseek_quota
 
 COLLECTOR_SECRET = b"deepseek-quota-collector-test-secret-0123456789"
 TEST_API_KEY = "sk-deepseek-test-key-0001"
+
+
+def _mp_write_gemini_worker(obs_path_str: str, secret: bytes, iterations: int, err_queue) -> None:
+    """Top-level picklable worker for Windows spawn multiprocessing concurrent lock test."""
+    try:
+        obs_path = Path(obs_path_str)
+        now_dt = datetime.now(timezone.utc)
+        for i in range(iterations):
+            write_signed_gemini_observations(
+                obs_path,
+                five_hour_pct=max(10.0, 90.0 - i),
+                weekly_pct=80.0,
+                secret=secret,
+                account_ref="antigravity:mp-001",
+                ttl_seconds=300.0,
+                checked_at=now_dt,
+            )
+    except Exception as exc:  # pragma: no cover
+        err_queue.put(f"gemini:{type(exc).__name__}:{exc}")
+
+
+def _mp_write_deepseek_worker(obs_path_str: str, secret: bytes, api_key: str, iterations: int, err_queue) -> None:
+    """Top-level picklable worker for Windows spawn multiprocessing concurrent lock test."""
+    try:
+        obs_path = Path(obs_path_str)
+        now_dt = datetime.now(timezone.utc)
+        for i in range(iterations):
+            collect_and_write_deepseek_observation(
+                obs_path,
+                api_key=api_key,
+                secret=secret,
+                account_ref="deepseek:mp-wallet",
+                ttl_seconds=300.0,
+                checked_at=now_dt,
+                fetcher=lambda *_a, bal=f"{20 + i}.00", **_kw: {
+                    "is_available": True,
+                    "balance_infos": [{"currency": "CNY", "total_balance": bal}],
+                },
+            )
+    except Exception as exc:  # pragma: no cover
+        err_queue.put(f"deepseek:{type(exc).__name__}:{exc}")
 
 
 class _FakeClock:
@@ -505,6 +548,182 @@ class DeepSeekQuotaCollectorTests(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc_err, 1)
+
+    def test_strict_cny_only_isolation_and_usd_only_fail_closed(self) -> None:
+        # 1. CLI rejects --currency USD
+        with self.assertRaises(SystemExit) as cli_exc:
+            collect_deepseek_quota.parse_args(
+                ["--observations", str(self.obs_path), "--currency", "USD", "--once"]
+            )
+        self.assertNotEqual(cli_exc.exception.code, 0)
+
+        # 2. Parser and collector reject target_currency="USD" with ValueError
+        with self.assertRaises(ValueError):
+            parse_deepseek_balance_payload(
+                {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "12.50"}]},
+                target_currency="USD",
+            )
+        with self.assertRaises(ValueError):
+            collect_and_write_deepseek_observation(
+                self.obs_path,
+                api_key=TEST_API_KEY,
+                secret=COLLECTOR_SECRET,
+                target_currency="USD",
+                checked_at=self.clock.dt(),
+                fetcher=lambda *_a, **_kw: {
+                    "is_available": True,
+                    "balance_infos": [{"currency": "USD", "total_balance": "12.50"}],
+                },
+            )
+
+        # 3. Official /user/balance returning valid USD-only payload -> fail-closed QUOTA_UNKNOWN
+        res = collect_and_write_deepseek_observation(
+            self.obs_path,
+            api_key=TEST_API_KEY,
+            secret=COLLECTOR_SECRET,
+            checked_at=self.clock.dt(),
+            fetcher=lambda *_a, **_kw: {
+                "is_available": True,
+                "balance_infos": [{"currency": "USD", "total_balance": "12.50"}],
+            },
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["persisted"])
+        self.assertEqual(res["code"], "QUOTA_CURRENCY_UNSUPPORTED")
+        self.assertIn("USD-only", res["error"])
+        self.assertEqual(res["row"]["currency"], "CNY")
+        self.assertNotIn("balance_cny", res["row"])
+        self.assertEqual(res["row"]["balances"]["USD"]["total_balance"], "12.50")
+
+        sync_res = self.engine.sync_pool_from_observations("deepseek")
+        self.assertFalse(sync_res["synced"])
+        self.assertEqual(sync_res["code"], "QUOTA_UNKNOWN")
+        self.assertEqual(sync_res["pool"]["effective_availability"], "UNKNOWN")
+
+        pref = self.gate.preflight(assignee="deepseek", estimated_cost=0.05)
+        self.assertFalse(pref["allow"])
+        self.assertEqual(pref["code"], "QUOTA_UNKNOWN")
+
+    def test_concurrent_dual_write_threads_preserve_both_pools(self) -> None:
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def _gemini_thread() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(25):
+                    write_signed_gemini_observations(
+                        self.obs_path,
+                        five_hour_pct=max(10.0, 95.0 - i),
+                        weekly_pct=80.0,
+                        secret=COLLECTOR_SECRET,
+                        account_ref="antigravity:thr-001",
+                        ttl_seconds=300.0,
+                        checked_at=self.clock.dt(),
+                    )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _deepseek_thread() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(25):
+                    collect_and_write_deepseek_observation(
+                        self.obs_path,
+                        api_key=TEST_API_KEY,
+                        secret=COLLECTOR_SECRET,
+                        account_ref="deepseek:thr-wallet",
+                        ttl_seconds=300.0,
+                        checked_at=self.clock.dt(),
+                        fetcher=lambda *_a, bal=f"{30 + i}.00", **_kw: {
+                            "is_available": True,
+                            "balance_infos": [{"currency": "CNY", "total_balance": bal}],
+                        },
+                    )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t_gem = threading.Thread(target=_gemini_thread)
+        t_ds = threading.Thread(target=_deepseek_thread)
+        t_gem.start()
+        t_ds.start()
+        t_gem.join(timeout=15.0)
+        t_ds.join(timeout=15.0)
+        self.assertFalse(t_gem.is_alive())
+        self.assertFalse(t_ds.is_alive())
+        self.assertEqual(errors, [])
+
+        qc = read_quota_center(self.obs_path, now=self.clock.dt(), collector_secret=COLLECTOR_SECRET)
+        by_id = {g["id"]: g for g in qc["groups"]}
+        self.assertEqual(by_id["gemini"]["status"], "snapshot")
+        self.assertEqual(by_id["deepseek"]["status"], "snapshot")
+
+        v_gem = read_and_validate_pool_snapshot(
+            self.obs_path,
+            pool_id="gemini",
+            collector_secret=COLLECTOR_SECRET,
+            now_ts=self.clock.now,
+            expected_account_ref="antigravity:thr-001",
+        )
+        v_ds = read_and_validate_pool_snapshot(
+            self.obs_path,
+            pool_id="deepseek",
+            collector_secret=COLLECTOR_SECRET,
+            now_ts=self.clock.now,
+            expected_account_ref="deepseek:thr-wallet",
+        )
+        self.assertTrue(v_gem["ok"], v_gem)
+        self.assertTrue(v_ds["ok"], v_ds)
+
+    def test_concurrent_dual_write_processes_preserve_both_pools(self) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        err_queue = ctx.Queue()
+        p_gem = ctx.Process(
+            target=_mp_write_gemini_worker,
+            args=(str(self.obs_path), COLLECTOR_SECRET, 15, err_queue),
+        )
+        p_ds = ctx.Process(
+            target=_mp_write_deepseek_worker,
+            args=(str(self.obs_path), COLLECTOR_SECRET, TEST_API_KEY, 15, err_queue),
+        )
+        p_gem.start()
+        p_ds.start()
+        p_gem.join(timeout=20.0)
+        p_ds.join(timeout=20.0)
+        if p_gem.is_alive():
+            p_gem.terminate()
+        if p_ds.is_alive():
+            p_ds.terminate()
+
+        self.assertEqual(p_gem.exitcode, 0)
+        self.assertEqual(p_ds.exitcode, 0)
+        errs = []
+        while not err_queue.empty():
+            errs.append(err_queue.get_nowait())
+        self.assertEqual(errs, [])
+
+        now_dt = datetime.now(timezone.utc)
+        qc = read_quota_center(self.obs_path, now=now_dt, collector_secret=COLLECTOR_SECRET)
+        by_id = {g["id"]: g for g in qc["groups"]}
+        self.assertEqual(by_id["gemini"]["status"], "snapshot")
+        self.assertEqual(by_id["deepseek"]["status"], "snapshot")
+
+        v_gem = read_and_validate_pool_snapshot(
+            self.obs_path,
+            pool_id="gemini",
+            collector_secret=COLLECTOR_SECRET,
+            now_ts=now_dt.timestamp(),
+            expected_account_ref="antigravity:mp-001",
+        )
+        v_ds = read_and_validate_pool_snapshot(
+            self.obs_path,
+            pool_id="deepseek",
+            collector_secret=COLLECTOR_SECRET,
+            now_ts=now_dt.timestamp(),
+            expected_account_ref="deepseek:mp-wallet",
+        )
+        self.assertTrue(v_gem["ok"], v_gem)
+        self.assertTrue(v_ds["ok"], v_ds)
 
 
 if __name__ == "__main__":

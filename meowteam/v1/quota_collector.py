@@ -44,7 +44,7 @@ DEEPSEEK_EXPECTED_PROVIDER = "deepseek_api"
 DEEPSEEK_EXPECTED_CLIENT_APP = "deepseek_harness"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
-SUPPORTED_DEEPSEEK_CURRENCIES = frozenset({"CNY", "USD"})
+SUPPORTED_DEEPSEEK_CURRENCIES = frozenset({"CNY"})
 MAX_DEEPSEEK_RESPONSE_BYTES = 65536
 
 POOL_IDENTITY_EXPECTATIONS: dict[str, tuple[str, str]] = {
@@ -173,10 +173,10 @@ def parse_deepseek_balance_payload(
 ) -> dict[str, Any]:
     """Validate and parse official GET /user/balance JSON using Decimal only."""
     if not isinstance(target_currency, str) or not target_currency.strip():
-        raise ValueError(f"unsupported target currency: {target_currency!r}")
+        raise ValueError(f"unsupported target currency {target_currency!r}: V1 deepseek gate supports CNY only (currency conversion disabled)")
     currency = target_currency.strip().upper()
     if currency not in SUPPORTED_DEEPSEEK_CURRENCIES:
-        raise ValueError(f"unsupported target currency: {target_currency!r}")
+        raise ValueError(f"unsupported target currency {target_currency!r}: V1 deepseek gate supports CNY only (currency conversion disabled)")
     if not isinstance(payload, dict):
         raise ValueError("response payload must be a JSON object")
 
@@ -280,7 +280,9 @@ def collect_and_write_deepseek_observation(
     if type(ttl_seconds) not in (int, float) or not math.isfinite(ttl_seconds) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
         raise ValueError(f"ttl_seconds must be within (0, {MAX_AGE_SECONDS}]")
     if not isinstance(target_currency, str) or target_currency.strip().upper() not in SUPPORTED_DEEPSEEK_CURRENCIES:
-        raise ValueError(f"unsupported target currency: {target_currency!r}")
+        raise ValueError(
+            f"unsupported target currency {target_currency!r}: V1 deepseek gate supports CNY only (currency conversion disabled)"
+        )
     currency = target_currency.strip().upper()
     if not isinstance(secret, (bytes, bytearray)) or not secret:
         raise ValueError("collector secret must be non-empty bytes")
@@ -342,18 +344,32 @@ def collect_and_write_deepseek_observation(
         usd_str = parsed["balances"]["USD"]["total_balance"]
         row["balance_usd"] = float(Decimal(usd_str))
         row["balance_usd_decimal"] = usd_str
-    if parsed["target_total"] is None:
-        row["error"] = f"missing target currency {currency}"
+    missing_target = parsed["target_total"] is None
+    err_msg: str | None = None
+    err_code: str | None = None
+    if missing_target:
+        if "USD" in parsed["balances"]:
+            err_msg = "missing target currency CNY (USD-only wallet is isolated and not converted)"
+            err_code = "QUOTA_CURRENCY_UNSUPPORTED"
+        else:
+            err_msg = f"missing target currency {currency}"
+            err_code = "QUOTA_UNKNOWN"
+        row["error"] = err_msg
 
     signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, row, secret)
-    return {
-        "ok": bool(parsed["is_available"] and parsed["target_total"] is not None),
+    out: dict[str, Any] = {
+        "ok": bool(parsed["is_available"] and not missing_target),
         "persisted": True,
         "is_available": parsed["is_available"],
         "target_currency": currency,
-        "target_total": format(parsed["target_total"], "f") if parsed["target_total"] is not None else None,
+        "target_total": format(parsed["target_total"], "f") if not missing_target else None,
         "row": signed_row,
     }
+    if err_msg is not None:
+        out["error"] = err_msg
+    if err_code is not None:
+        out["code"] = err_code
+    return out
 
 
 def validate_pool_snapshot_row(
