@@ -245,7 +245,7 @@ async function loadQuotaCenter() {
       for (const m of g.metrics || []) {
         const value = known && Number.isFinite(m.value)
           ? m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(2)
-          : "未知";
+          : m.state === "not_applicable" ? "不适用" : "未知";
         const reset = known && m.reset_at
           ? " · 重置 " + new Date(m.reset_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
           : "";

@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import math
+import socket
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -30,6 +32,7 @@ from ..quota_center import (
     _valid_metric_value,
     _verify_signature,
     matches_quota_binding,
+    permits_inapplicable_window,
     sign_observation,
     update_signed_pool_observation,
 )
@@ -227,6 +230,33 @@ def parse_deepseek_balance_payload(
     }
 
 
+def _retryable_deepseek_read(exc: Exception) -> bool:
+    if isinstance(exc, HTTPError):
+        return exc.code in (500, 502, 503, 504)
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    return isinstance(cause, (TimeoutError, ConnectionError)) or (
+        isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+    )
+
+
+def _deepseek_read_error(exc: Exception) -> tuple[str, str]:
+    # Report fixed diagnostics only. A proxy, HTTP body or injected fetcher can include secrets.
+    if isinstance(exc, HTTPError):
+        code = exc.code
+        category = {
+            401: "QUOTA_AUTH", 403: "QUOTA_AUTH", 429: "QUOTA_RATE_LIMITED",
+        }.get(code, "QUOTA_PROVIDER_UNAVAILABLE" if code >= 500 else "QUOTA_HTTP")
+        return category, f"HTTPError: HTTP {code}"
+    if isinstance(exc, json.JSONDecodeError):
+        return "QUOTA_INVALID_RESPONSE", "Balance response is not JSON"
+    if isinstance(exc, (ValueError, OverflowError)):
+        return "QUOTA_INVALID_RESPONSE", "Invalid DeepSeek balance request or response"
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(cause, TimeoutError):
+        return "QUOTA_TIMEOUT", "Balance request timed out"
+    return "QUOTA_PROVIDER_UNAVAILABLE", "DeepSeek balance request failed"
+
+
 def fetch_deepseek_balance_http(
     api_key: str,
     *,
@@ -238,6 +268,13 @@ def fetch_deepseek_balance_http(
         raise ValueError("DEEPSEEK_API_KEY is missing or invalid")
     if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive")
+    target = urlparse(api_url)
+    local = target.hostname in ("127.0.0.1", "localhost", "::1")
+    if api_url != DEEPSEEK_BALANCE_URL and not (
+        local and target.scheme == "http" and target.path == "/user/balance"
+        and not any((target.username, target.password, target.query, target.fragment, target.params))
+    ):
+        raise ValueError("DeepSeek balance requires the official HTTPS URL or an isolated loopback fixture")
     req = Request(
         api_url,
         method="GET",
@@ -247,19 +284,27 @@ def fetch_deepseek_balance_http(
             "User-Agent": "MeowAI-DevTeam-QuotaCollector/1.0",
         },
     )
-    parsed_host = (urlparse(api_url).hostname or "").lower()
-    handlers: list[Any] = [_NoRedirect]
-    if parsed_host in ("127.0.0.1", "localhost", "::1"):
-        handlers.append(ProxyHandler({}))
-    opener = build_opener(*handlers)
-    with opener.open(req, timeout=float(timeout_seconds)) as resp:
-        status = getattr(resp, "status", None) or resp.getcode()
-        if status != 200:
-            raise RuntimeError(f"unexpected HTTP status {status}")
-        raw = resp.read(MAX_DEEPSEEK_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_DEEPSEEK_RESPONSE_BYTES:
-            raise ValueError("response body exceeds maximum size")
-    return json.loads(raw.decode("utf-8"))
+    opener = build_opener(_NoRedirect(), ProxyHandler({})) if local else build_opener(_NoRedirect())
+    deadline = time.monotonic() + float(timeout_seconds)
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("balance request timed out")
+        try:
+            with opener.open(req, timeout=min(8.0, remaining)) as resp:
+                if resp.getcode() != 200:
+                    raise RuntimeError("unexpected balance HTTP status")
+                raw = resp.read(MAX_DEEPSEEK_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_DEEPSEEK_RESPONSE_BYTES:
+                    raise ValueError("response body exceeds maximum size")
+            return json.loads(raw.decode("utf-8"))
+        except (URLError, OSError) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+            if attempt or not _retryable_deepseek_read(exc) or deadline - time.monotonic() <= 0.5:
+                raise
+            time.sleep(0.5)
+
 
 
 def collect_and_write_deepseek_observation(
@@ -319,17 +364,19 @@ def collect_and_write_deepseek_observation(
         )
         parsed = parse_deepseek_balance_payload(raw_payload, target_currency=currency)
     except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
+        err_code, err_msg = _deepseek_read_error(exc)
         err_row = {
             **base_row,
             "is_available": False,
             "error": err_msg,
+            "error_code": err_code,
         }
         signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, err_row, secret)
         return {
             "ok": False,
             "persisted": True,
             "error": err_msg,
+            "code": err_code,
             "row": signed_row,
         }
 
@@ -480,6 +527,8 @@ def validate_pool_snapshot_row(
 
     if require_attested_identity:
         for field in ("five_hour_reset_at", "weekly_reset_at"):
+            if field == "five_hour_reset_at" and permits_inapplicable_window(pool_id, row):
+                continue
             reset = _parse_iso(row.get(field))
             if reset is None:
                 return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"missing {field}"}
@@ -503,6 +552,8 @@ def validate_pool_snapshot_row(
                 metrics[field] = float(val)
     else:
         for field in req_fields:
+            if require_attested_identity and field == "five_hour_pct" and permits_inapplicable_window(pool_id, row):
+                continue
             unit = "%" if field.endswith("_pct") else "cny"
             val = row.get(field)
             if not _valid_metric_value(val, unit):

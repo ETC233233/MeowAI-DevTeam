@@ -112,3 +112,12 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 
 DeepSeek 钱包查询结果可以用于余额核对。放行 DSH 任务还需证明钱包和任务执行账号归属一致。
 Antigravity 的 Gemini 与 Claude/GPT 分别使用独立共享池，等待可验证的本机数据源。
+
+### Antigravity 本机额度探针
+
+使用 `python -m scripts.collect_antigravity_quota --probe` 查看原生客户端是否能返回额度组和账号字段。
+此命令只输出探针状态或字段是否存在，不写入额度快照。该路径始终使用现有进程和系统的认证与执行策略。
+成功后可在本机加 `--identify --secret-file <受保护的签名文件>` 查看不含原始账号的引用和原生组 ID。
+需要写入隔离快照时使用 `--observations` 和 `--secret-file`，并由 Owner 分别确认
+`MEOW_QUOTA_GEMINI_GROUP_ID`、`MEOW_QUOTA_ANTIGRAVITY_CLAUDE_GPT_GROUP_ID`
+及对应 `MEOW_QUOTA_*_ACCOUNT_REF`。组显示名、进程所属用户及 UI 数字无法证实绑定。
