@@ -235,10 +235,9 @@ async function loadQuotaCenter() {
     if (!authed || request !== quotaRequest) return;
     if (!Array.isArray(data.groups)) throw new Error("quota data");
     quotaState = { loaded: true, error: "", data };
-    const displayGroups = data.groups.filter(g => g.id !== "dot");
-    list.replaceChildren(...displayGroups.map(g => {
-      const isChatGPT = g.id === "work_codex";
-      const title = isChatGPT ? "Codex" : g.id === "gemini" ? "Gemini" : g.title;
+    list.replaceChildren(...data.groups.map(g => {
+      const isCodex = g.id === "work_codex";
+      const title = isCodex ? "Codex" : g.id === "gemini" ? "Gemini" : g.title;
       const card = el("article", undefined, "quota-card");
       const known = g.status === "snapshot" || g.status === "historical";
       const state = g.status === "snapshot" ? "最近核验快照" : g.status === "historical" ? "历史读数 · 当前未知" : "额度未知";
@@ -256,7 +255,7 @@ async function loadQuotaCenter() {
       card.append(
         el("h3", title),
         el("p", g.provider + " · " + g.plan, "muted"),
-        ...(isChatGPT || !g.models ? [] : [el("p", g.models, "muted")]),
+        ...(isCodex || !g.models ? [] : [el("p", g.models, "muted")]),
         el("p", state, "quota-state"),
         dl,
         el("p", (g.source || "未采集") + when, "muted")
@@ -2390,8 +2389,8 @@ const V2_MEMBER_CATALOG = [
     duty: "Leader · 整体规划与终审",
     provider: "OpenAI",
     clientLabel: "ChatGPT",
-    poolId: "work_codex",
-    poolLabel: "ChatGPT",
+    poolId: null,
+    poolLabel: "平台无该对话的额度数据",
   },
   {
     key: "deepseek-v4.1-flash-1017",
@@ -2465,7 +2464,7 @@ function resolveMemberSnapshot(spec) {
     ? (cm.active_conversation_id ? `已绑定（${cm.active_conversation_id.slice(0, 8)}）` : "未绑定")
     : (cockpitOverviewState.loaded ? "未绑定" : "未知");
 
-  let poolText = "未知";
+  let poolText = spec.poolId ? "未知" : spec.poolLabel;
   if (pool) {
     const ps = HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability;
     poolText = `${spec.poolLabel} · ${ps}`;

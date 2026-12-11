@@ -104,8 +104,11 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 通过 `python -m scripts.collect_codex_quota --secret-file <受保护的采集签名文件> --identify`
 在本机取得不含原始身份信息的账户引用。Owner 确认账号后，在工作台服务和采集器的进程环境中配置相同的
 `MEOW_QUOTA_WORK_CODEX_ACCOUNT_REF`。采集时用 `--observations <本机额度快照文件>`
-替换 `--identify`。加载正式工作台时，没有可信账户绑定的额度组显示为未知。此路径仅用于 Codex Plus 的
-5 小时和每周窗口，不更新其他 ChatGPT 产品或 Dot 的额度。签名文件仅交给本机可信采集器。
+替换 `--identify`。如需由正式工作台托管刷新，在同一个已登录 Codex 的本机用户下启动服务，
+同时设置 `MEOW_QUOTA_CODEX_REFRESH=1`。启用后会在启动时及每约 60 秒采集同一个已绑定账户，
+沿用 Hub 的签名密钥和快照文件。未配置账户引用时，托管刷新保持关闭。工作台读取额度不会主动发起账号或模型请求。
+没有可信账户绑定的额度组显示为未知。此路径仅用于 Codex Plus 的
+5 小时和每周窗口。普通 ChatGPT 会话及 Dot 协调会话没有 MeowAI 额度池。签名文件仅交给本机可信采集器。
 
 DeepSeek 钱包查询结果可以用于余额核对。放行 DSH 任务还需证明钱包和任务执行账号归属一致。
 Antigravity 的 Gemini 与 Claude/GPT 分别使用独立共享池，等待可验证的本机数据源。

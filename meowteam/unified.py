@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from contextlib import closing
+import asyncio
 import hashlib
 import json
 import logging
@@ -27,6 +28,7 @@ from .quota_center import read_quota_center
 from .server import STATIC, Problem, integer, payload
 
 logger = logging.getLogger(__name__)
+CODEX_QUOTA_REFRESH_SECONDS = 60
 
 TID = re.compile(r"^[0-9a-f]{32}$")
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -272,6 +274,7 @@ def build_hub(
     v1_quota_observations_path: Path | None = None,
     v1_expected_pool_accounts: dict[str, str] | None = None,
     require_attested_quota: bool = False,
+    enable_codex_quota_refresh: bool = False,
     v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
@@ -845,6 +848,22 @@ def build_hub(
 
     from contextlib import asynccontextmanager
 
+    async def refresh_codex_quota(stop: asyncio.Event, account_ref: str) -> None:
+        from .v1.codex_quota import collect_codex_observation
+
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(
+                    collect_codex_observation, resolved_obs_path,
+                    secret=effective_collector_secret, expected_account_ref=account_ref,
+                )
+            except (OSError, ValueError, TimeoutError):
+                logger.warning("Codex quota refresh could not write a snapshot")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=CODEX_QUOTA_REFRESH_SECONDS)
+            except TimeoutError:
+                pass
+
     @asynccontextmanager
     async def lifespan(_app):
         if v1_engine is not None:
@@ -861,9 +880,17 @@ def build_hub(
                     logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
             except Exception:
                 logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
+        stop = asyncio.Event()
+        codex_account = (quota_bindings or {}).get("work_codex")
+        worker = None
+        if enable_codex_quota_refresh and codex_account and effective_collector_secret:
+            worker = asyncio.create_task(refresh_codex_quota(stop, codex_account))
         try:
             yield
         finally:
+            if worker is not None:
+                stop.set()
+                await worker
             if gate is not None:
                 gate.close()
             if org is not None:
@@ -975,8 +1002,13 @@ def main():
         pool: ref for pool in IDENTITY_BASES
         if (ref := os.getenv(f"MEOW_QUOTA_{pool.upper()}_ACCOUNT_REF", "").strip())
     }
-    uvicorn.run(build_hub(tuple(mounts), v1_expected_pool_accounts=accounts, require_attested_quota=True),
-                host="127.0.0.1", port=8770, access_log=False)
+    uvicorn.run(
+        build_hub(
+            tuple(mounts), v1_expected_pool_accounts=accounts, require_attested_quota=True,
+            enable_codex_quota_refresh=os.getenv("MEOW_QUOTA_CODEX_REFRESH") == "1",
+        ),
+        host="127.0.0.1", port=8770, access_log=False,
+    )
 
 
 if __name__ == "__main__":

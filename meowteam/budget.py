@@ -54,16 +54,14 @@ DENY_HTTP_STATUS = {
     "CONFLICT": 409,
 }
 
-POOLS = ("gemini", "antigravity_claude_gpt", "deepseek", "work_codex", "dot")
+POOLS = ("gemini", "antigravity_claude_gpt", "deepseek", "work_codex")
 
 # Static assignee -> default pool mapping.
-# Note: `gpt` is intentionally mapped to `dot` (no assumed sharing with Claude) unless
-# verified account_evidence explicitly confirms `gpt` shares `antigravity_claude_gpt`.
+# Legacy GPT assignment requires a verified Owner binding to Antigravity.
 ASSIGNEE_POOL = {
     "gemini-neon": "gemini",
     "gemini-hydrogen": "gemini",
     "claude": "antigravity_claude_gpt",
-    "gpt": "dot",
     "codex": "work_codex",
     "deepseek": "deepseek",
 }
@@ -73,7 +71,6 @@ POOL_UNITS = {
     "antigravity_claude_gpt": "pct",
     "work_codex": "pct",
     "deepseek": "cny",
-    "dot": "unknown",
 }
 
 DEFAULT_ASSIGNEE_ENABLED = {
@@ -91,14 +88,12 @@ DEFAULTS = {
         "antigravity_claude_gpt": 1.0,
         "deepseek": 0.05,
         "work_codex": 0.5,
-        "dot": 1.0,
     },
     "daily_cap": {
         "gemini": 100.0,
         "antigravity_claude_gpt": 100.0,
         "deepseek": 10.0,
         "work_codex": 100.0,
-        "dot": 0.0,
     },
     "member_daily_cap": 20.0,
     "task_cap": 5.0,
@@ -433,7 +428,7 @@ class BudgetGate:
         """Persist Owner-confirmed account sharing evidence (cannot be self-asserted via JSON)."""
         if confirmed_by != "owner":
             raise PermissionError("only owner can confirm account bindings")
-        if assignee not in ASSIGNEE_POOL:
+        if assignee not in ASSIGNEE_POOL and assignee != "gpt":
             raise ValueError(f"unknown assignee {assignee!r}")
         if pool not in POOLS:
             raise ValueError(f"unknown pool {pool!r}")
@@ -555,7 +550,7 @@ class BudgetGate:
             if row is not None and row["pool"] == "antigravity_claude_gpt":
                 if self._expected_pool_accounts is None or row["account_id"] == self._expected_pool_accounts.get(row["pool"]):
                     return "antigravity_claude_gpt"
-            return "dot"
+            return None
         return ASSIGNEE_POOL.get(assignee)
 
     def _check(self, *, assignee, model, execution_id, estimated_cost, require_approval,

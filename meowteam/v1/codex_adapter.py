@@ -428,6 +428,12 @@ class CodexCliAdapter:
                 "code": "ATTEMPT_NOT_LAUNCHABLE",
                 "reason": f"attempt pool_id {att.get('pool_id')} != work_codex",
             }
+        if self.engine.require_attested_quota and att.get("client_entrypoint") != "codex_cli_exec":
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": "attempt was not admitted for the Codex CLI entrypoint",
+            }
         status = str(att.get("status") or "").upper()
         if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
             return None, {
@@ -462,6 +468,10 @@ class CodexCliAdapter:
             return {"allowed": False, "code": f"QUOTA_{eff}", "reason": f"work_codex pool is {eff}", "v1_pool": pool}
 
         if eff == "UNKNOWN":
+            if self.engine.require_attested_quota:
+                code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"
+                return {"allowed": False, "code": code, "reason": "fresh verified Codex quota required",
+                        "v1_pool": pool}
             if att is None:
                 return {
                     "allowed": False,

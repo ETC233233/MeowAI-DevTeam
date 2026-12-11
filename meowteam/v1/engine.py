@@ -7,6 +7,7 @@ and append-only event records commit atomically inside BEGIN IMMEDIATE transacti
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -826,6 +827,11 @@ class V1ControlEngine:
                 status = 403 if code == "CAPABILITY_UNSUPPORTED" else 422
                 self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
                 raise EngineError(status, code, msg) from exc
+
+        if profile.client_app == "chatgpt":
+            if clean_entrypoint != "codex_cli_exec":
+                raise EngineError(403, "QUOTA_NOT_GOVERNED", "普通 ChatGPT 对话没有受控额度池")
+            profile = replace(profile, pool="work_codex")
 
         req_hash = _canonical_hash(
             {
@@ -2136,7 +2142,7 @@ class V1ControlEngine:
     def list_pool_states(self) -> list[dict[str, Any]]:
         now = self._now()
         with self._lock:
-            rows = self._conn.execute("SELECT pool_id FROM pool_states ORDER BY pool_id").fetchall()
+            rows = self._conn.execute("SELECT pool_id FROM pool_states WHERE pool_id != 'dot' ORDER BY pool_id").fetchall()
             return [self._effective_pool_state(self._conn, str(r["pool_id"]), now) for r in rows]
 
     def list_overrides(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -3009,6 +3015,12 @@ class V1ControlEngine:
                         "UNSUPPORTED_EFFORT",
                         f"模型 {prof.model_id} 不支持档位 {resolved_effort}（禁止静默降档）",
                     )
+
+            if reject_info is None and prof.client_app == "chatgpt":
+                if target_ep == "codex_cli_exec":
+                    prof = replace(prof, pool="work_codex")
+                else:
+                    reject_info = (403, "QUOTA_NOT_GOVERNED", "普通 ChatGPT 对话没有受控额度池")
 
             if reject_info is None and target_ep:
                 req_caps: tuple[str, ...] = ("new_session", "select_model")

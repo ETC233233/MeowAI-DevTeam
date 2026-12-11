@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import shutil
@@ -42,6 +43,8 @@ def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: f
     proc = subprocess.Popen(
         [cli, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        env={key: value for key, value in os.environ.items()
+             if not key.upper().startswith(("MEOW_", "MEOWTEAM_")) and key.upper() != "DEEPSEEK_API_KEY"},
     )
     replies = Queue()
 

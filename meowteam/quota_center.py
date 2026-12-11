@@ -41,10 +41,8 @@ GROUPS = (
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
      "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
-    ("work_codex", "Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
-     "OpenAI 账户用量读取", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
-    ("dot", "Dot · 独立额度", "OpenAI", "未核实", "Dot（协调入口）",
-     "未接入独立额度来源；不使用 Work / Codex 数字", ()),
+    ("work_codex", "Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Codex 产品额度",
+     "Codex App Server", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
 )
 
 MAX_AGE_SECONDS = 900
@@ -56,7 +54,6 @@ TRUSTED_COLLECTOR_SOURCES = {
     "antigravity_claude_gpt": frozenset({"collector:antigravity_usage"}),
     "deepseek": frozenset({"collector:deepseek_wallet"}),
     "work_codex": frozenset({"collector:openai_usage"}),
-    "dot": frozenset(),
 }
 
 # Required metric fields per pool (all must be present and valid for status="snapshot").
@@ -65,7 +62,6 @@ REQUIRED_FIELDS = {
     "antigravity_claude_gpt": ("five_hour_pct", "weekly_pct"),
     "deepseek": ("balance_cny",),
     "work_codex": ("five_hour_pct", "weekly_pct"),
-    "dot": (),
 }
 
 
