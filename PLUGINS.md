@@ -2,14 +2,26 @@
 
 MeowAI 的 Windows 服务保存任务、请示、审计和结构化报告。Dot 是团队协调入口，Codex、DeepSeek Harness、Antigravity 的 Gemini 和 Claude 是任务执行成员。各 Agent 通过 MCP 工具直接与平台交换结果，平台通过现有的角色、状态机和审批规则验证每项操作。
 
-## 启动平台
+## 8770 会话舱 MCP
+
+工作台的「MCP 接入」生成 stdio 配置，入口是 `python -m meowteam.v1.mcp_v1`。MCP 工具依赖 `requirements-mcp.txt`。用 Owner 凭据通过 `POST /api/v1/cockpit/mcp/bindings` 为每个客户端、模型、会话签发独立短期凭据，替换配置中的示例会话与 `MEOW_COCKPIT_TOKEN`。也可通过 `--token-file` 让 MCP 进程从本机私有文件读取凭据。服务只保存凭据哈希。先用 MCP `initialize` 和 `tools/list` 验证连接，心跳、消息租约和 ACK 可独立于模型调用执行。
+
+恢复现有工作台时，从同一个仓库运行：
+
+```powershell
+python -B -m meowteam.unified --state-dir <state-dir> --bootstrap-dir <bootstrap-dir> --v1-db <existing-db> --owner-token-file <owner-token-file>
+```
+
+传入现有的绝对路径，沿用部署的 `MEOW_HUB_NEON_DATA_DIR` 和 `MEOW_HUB_DEEPSEEK_DATA_DIR`。升级前用 SQLite 一致性备份保存原库。schema 7 添加可空的回执关联列，已有消息保留原样。只有后续新建的回复具备确定的接收记录关联。
+
+## 启动旧版任务桥
 
 在本项目目录运行：
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
-.\Start-MeowAI.cmd --config config.plugin.json
+.\Start-MeowAI.ps1 -DevServer -Config config.plugin.json
 ```
 
 已经有 `.venv` 时可复用。任务服务默认监听 `127.0.0.1:8765`。第一次启动在 `.meowteam/roles.local.json` 生成平台角色令牌。每个 MCP 进程只注入自己的令牌，环境变量名为 `MEOWTEAM_MCP_TOKEN`。令牌由部署者保存在本机的凭据管理器或受保护的私有配置中，公开模板里保持空白。平台令牌只用于 MeowAI，厂商模型凭据仍由原应用管理。旧数据目录的令牌不变，首次升级会补发一个独立的 `codex` 令牌。

@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -948,9 +949,29 @@ def build_hub(
 
 
 def main():
+    import argparse
+    from dataclasses import replace
+
     import uvicorn
 
-    from dataclasses import replace
+    parser = argparse.ArgumentParser(description="Run the local MeowAI 8770 workbench.")
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--bootstrap-dir", type=Path)
+    parser.add_argument("--v1-db", type=Path)
+    parser.add_argument("--owner-token-file", type=Path)
+    args = parser.parse_args()
+    if args.v1_db is not None and (not args.v1_db.is_absolute() or not args.v1_db.is_file()):
+        parser.error("--v1-db must be an existing absolute file path")
+
+    owner_token = None
+    if args.owner_token_file is not None:
+        try:
+            verify_role_file(args.owner_token_file)
+            owner_token = args.owner_token_file.read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            parser.error("Owner credential file is missing, unreadable, or not private")
+        if len(owner_token) < 32 or not owner_token.isascii():
+            parser.error("Invalid Owner credential file")
 
     mounts = []
     for mount in MOUNTS:
@@ -961,7 +982,14 @@ def main():
                 raise ValueError("An explicit absolute bridge data directory is required")
             mount = replace(mount, data_dir=directory)
         mounts.append(mount)
-    uvicorn.run(build_hub(tuple(mounts)), host="127.0.0.1", port=8770, access_log=False)
+    app = build_hub(
+        tuple(mounts),
+        state_dir=args.state_dir,
+        bootstrap_dir=args.bootstrap_dir,
+        v1_db_path=args.v1_db,
+        owner_token=owner_token,
+    )
+    uvicorn.run(app, host="127.0.0.1", port=8770, access_log=False)
 
 
 if __name__ == "__main__":

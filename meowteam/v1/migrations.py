@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -334,6 +334,11 @@ CREATE INDEX IF NOT EXISTS idx_runner_stop_creds_attempt
     ON runner_stop_credentials(attempt_id, dispatch_id);
 """
 
+_MIGRATION_V7_SQL = """
+ALTER TABLE cockpit_messages
+    ADD COLUMN target_message_id TEXT REFERENCES cockpit_messages(message_id);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
@@ -341,6 +346,7 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (4, "p2_reader_cursors_table", _MIGRATION_V4_SQL),
     (5, "p2_reply_to_source_columns", _MIGRATION_V5_SQL),
     (6, "v1_client_handoff_and_param_audit", _MIGRATION_V6_SQL),
+    (7, "v1_cockpit_reply_delivery_link", _MIGRATION_V7_SQL),
 )
 
 

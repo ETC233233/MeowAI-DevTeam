@@ -111,7 +111,7 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
         eng = V1ControlEngine(db_path)
         self.addCleanup(eng.close)
         self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
-        self.assertEqual(CURRENT_SCHEMA_VERSION, 6)
+        self.assertGreaterEqual(CURRENT_SCHEMA_VERSION, 6)
 
         att_cols = {r["name"] for r in eng._conn.execute("PRAGMA table_info(attempts)").fetchall()}
         for col in (
