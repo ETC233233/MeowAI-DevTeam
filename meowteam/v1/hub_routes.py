@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
-import secrets
 import subprocess
 import tempfile
 import threading
@@ -258,32 +257,17 @@ def build_v1_engine_routes(
     resolve_auth: Callable[[Request], tuple[str, Any]],
     owner_only: Callable[[str, Any], None],
     idem_regex,
-    owner_token: str | None = None,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
     deepseek_adapter=None,
 ) -> list[Route]:
-    def require_owner(bearer: str, sess: Any) -> None:
-        owner_only(bearer, sess)
-        if owner_token:
-            _, _, supplied = bearer.partition(" ")
-            if not secrets.compare_digest(supplied, owner_token):
-                raise Problem(403, "Owner 令牌无效")
-
     def require_settings_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None:
             if getattr(sess, "role", None) not in ("owner", "leader"):
                 raise Problem(403, "仅限 Owner 或 Leader 会话访问 DeepSeek 设置")
             return bearer, sess
-        scheme, _, supplied = bearer.partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not supplied
-            or not owner_token
-            or not secrets.compare_digest(supplied, owner_token)
-        ):
-            raise Problem(403, "仅限已授权本机会话或 Owner 令牌访问 DeepSeek 设置")
+        owner_only(bearer, sess)
         return bearer, None
 
     default_ds_cred_state = {"lock": threading.Lock(), "generation": 0}
@@ -780,7 +764,7 @@ def build_v1_engine_routes(
             task_id = r.query_params.get("task_id") or None
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
             actor="owner",
@@ -801,7 +785,7 @@ def build_v1_engine_routes(
 
     async def approve_merge_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ApproveMergeInput)
         task = engine.approve_merge(
             actor="owner",
@@ -816,7 +800,7 @@ def build_v1_engine_routes(
 
     async def close_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1CloseTaskInput)
         task = engine.close_task(
             actor="owner",
@@ -827,7 +811,7 @@ def build_v1_engine_routes(
 
     async def unfreeze_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ReasonInput)
         task = engine.unfreeze_task(
             actor="owner",
@@ -838,7 +822,7 @@ def build_v1_engine_routes(
 
     async def reopen_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ReasonInput)
         task = engine.reopen_verified_task(
             actor="owner",

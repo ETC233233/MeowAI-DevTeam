@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -31,6 +32,8 @@ logger = logging.getLogger(__name__)
 TID = re.compile(r"^[0-9a-f]{32}$")
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 COOKIE_NAME = "meow_hub_session"
+OWNER_TOKEN_FILE_ENV = "MEOW_HUB_OWNER_TOKEN_FILE"
+OWNER_TOKEN_FORMAT = re.compile(r"[A-Za-z0-9_-]{32,128}")
 SESSION_TTL = 900
 IDEMPOTENCY_TTL = 86400
 IN_FLIGHT_STALE_SECONDS = 30
@@ -230,14 +233,35 @@ class DispatchDedupStore:
             conn.execute("COMMIT")
 
 
+def _load_owner_token() -> str | None:
+    """Load only an independently provisioned credential from a private local file."""
+    configured = os.environ.get(OWNER_TOKEN_FILE_ENV)
+    path = Path(configured) if configured is not None else default_state_dir() / "owner_token.local.txt"
+    try:
+        verify_role_file(path)
+        with path.open("rb") as stream:
+            raw = stream.read(1025)
+        if len(raw) <= 1024:
+            token = raw.decode("utf-8-sig").strip()
+            if OWNER_TOKEN_FORMAT.fullmatch(token) and not token.lower().startswith("mcp-"):
+                return token
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        pass
+    logger.warning("Owner 凭据文件缺失、无效或权限不安全，Owner 写操作已禁用。")
+    return None
+
+
 def _load_leader_tokens(
     mounts,
     explicit_tokens: dict[str, str] | None,
     *,
     require_default_leader: bool = True,
-) -> dict[str, str]:
+    owner_token: str | None = None,
+) -> tuple[dict[str, str], bool]:
+    owner_conflict = False
     if explicit_tokens is not None:
         loaded = dict(explicit_tokens)
+        owner_conflict = bool(owner_token and owner_token in loaded.values())
     else:
         loaded = {}
         for m in mounts:
@@ -248,7 +272,10 @@ def _load_leader_tokens(
                 continue
             verify_role_file(roles_file)
             data = json.loads(roles_file.read_text(encoding="utf-8"))
-            tok = data.get("leader") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                continue
+            owner_conflict = owner_conflict or bool(owner_token and owner_token in data.values())
+            tok = data.get("leader")
             if isinstance(tok, str) and tok.isascii() and len(tok) >= 32:
                 loaded[m.id] = tok
     if require_default_leader:
@@ -256,7 +283,7 @@ def _load_leader_tokens(
         tok = loaded.get(default_bridge)
         if not isinstance(tok, str) or not tok.isascii() or len(tok) < 32:
             raise RuntimeError(f"默认队列 {default_bridge} 缺少有效的 leader 角色配置，拒绝静默启动")
-    return loaded
+    return loaded, owner_conflict
 
 
 def build_hub(
@@ -285,7 +312,14 @@ def build_hub(
     enable_deepseek_dispatch: bool | None = None,
 ):
     by_id = {m.id: m for m in mounts}
-    leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
+    leader_tokens, owner_conflict = _load_leader_tokens(
+        mounts, bridge_tokens, require_default_leader=require_default_leader, owner_token=owner_token,
+    )
+    if owner_token and (
+        not OWNER_TOKEN_FORMAT.fullmatch(owner_token) or owner_token.lower().startswith("mcp-") or owner_conflict
+    ):
+        logger.warning("Owner 凭据无效或与现有客户端凭据重复，Owner 写操作已禁用。")
+        owner_token = None
     hub_state_dir = state_dir or default_state_dir()
     otp_dir = bootstrap_dir or (hub_state_dir / "bootstrap")
     protect_directory(hub_state_dir)
@@ -678,6 +712,9 @@ def build_hub(
             raise Problem(403, "该操作仅限 Owner 令牌，禁止使用本机会话")
         if not bearer:
             raise Problem(401, "需要 Owner 令牌")
+        supplied = bearer.partition(" ")[2]
+        if not owner_token or not secrets.compare_digest(supplied, owner_token):
+            raise Problem(403, "需要已配置的有效 Owner 令牌")
 
     async def budget_preflight(r: Request):
         _, sess = resolve_auth(r)
@@ -730,8 +767,6 @@ def build_hub(
     async def org_member_create(r: Request):
         bearer, sess = resolve_auth(r)
         owner_only(bearer, sess)
-        if not owner_token or not secrets.compare_digest(bearer.partition(" ")[2], owner_token):
-            raise Problem(403, "需要已配置的 Owner 令牌")
         if org is None:
             raise Problem(503, "组织模型未启用")
         body = await payload(r, OrgMemberInput)
@@ -905,7 +940,6 @@ def build_hub(
         resolve_auth=resolve_auth,
         owner_only=owner_only,
         idem_regex=IDEMPOTENCY_KEY,
-        owner_token=owner_token,
         orchestrator=v1_orchestrator,
         deepseek_adapter=resolved_dsh_adapter,
     )
@@ -914,7 +948,6 @@ def build_hub(
         resolve_auth=resolve_auth,
         owner_only=owner_only,
         port=port,
-        mcp_token=owner_token,
         on_mcp_heartbeat=sync_org_heartbeat,
     )
     app = Starlette(
@@ -987,9 +1020,16 @@ def build_hub(
 
 
 def main():
+    import argparse
+    from dataclasses import replace
+
     import uvicorn
 
-    from dataclasses import replace
+    parser = argparse.ArgumentParser(description="Run the local MeowAI workbench.")
+    parser.add_argument("--port", type=int, default=8770)
+    args = parser.parse_args()
+    if not 1024 <= args.port <= 65535:
+        parser.error("--port must be between 1024 and 65535")
 
     mounts = []
     for mount in MOUNTS:
@@ -1000,7 +1040,8 @@ def main():
                 raise ValueError("An explicit absolute bridge data directory is required")
             mount = replace(mount, data_dir=directory)
         mounts.append(mount)
-    uvicorn.run(build_hub(tuple(mounts)), host="127.0.0.1", port=8770, access_log=False)
+    app = build_hub(tuple(mounts), port=args.port, owner_token=_load_owner_token())
+    uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 
 
 if __name__ == "__main__":

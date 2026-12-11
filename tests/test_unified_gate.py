@@ -148,7 +148,9 @@ class UnifiedGateTests(unittest.TestCase):
         self.assertEqual(denied.json()["code"], "APPROVAL_REQUIRED")
         auth = {"Authorization": f"Bearer {self.nt['owner']}", "Origin": "http://127.0.0.1:8770"}
         self.assertEqual(self.hub.post("/api/hub/approvals", json={"assignee": "claude"}, headers=sess).status_code, 403)
-        created = self.hub.post("/api/hub/approvals", json={"assignee": "claude"}, headers=auth)
+        self.assertEqual(self.hub.post("/api/hub/approvals", json={"assignee": "claude"}, headers=auth).status_code, 403)
+        owner = {**auth, "Authorization": f"Bearer {TEST_OWNER_TOKEN}"}
+        created = self.hub.post("/api/hub/approvals", json={"assignee": "claude"}, headers=owner)
         self.assertEqual(created.status_code, 201, created.text)
         allowed = self._dispatch(sess, model="claude", key="idem-gate-0003", complex_engineering=True)
         self.assertEqual(allowed.status_code, 201, allowed.text)

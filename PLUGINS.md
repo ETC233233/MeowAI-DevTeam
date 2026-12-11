@@ -101,6 +101,10 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 
 ## 将 MCP 会话登记为组织成员
 
+统一工作台从 `MEOW_HUB_OWNER_TOKEN_FILE` 指定的绝对本地路径加载 Owner 凭据；未设置时读取工作台状态目录中的 `owner_token.local.txt`。例如，Windows 默认位置是 `%LOCALAPPDATA%\MeowAI\hub\owner_token.local.txt`。
+文件由 Owner 单独配置，内容为 32–128 个 URL 安全字符，使用独立随机值。Windows 会校验本地文件、ACL 及上级目录，Unix 要求文件由服务用户拥有，且组和其他用户没有权限。链接及共享服务凭据不适用。无效、不可读或缺失时，正式启动会记录通用提示并关闭 Owner 写权限。
+令牌只通过本机 API 的 Authorization 请求头使用，工作台配置、组织库和日志不包含它。更换文件后需重启工作台。
+
 使用现有 `POST /api/hub/org/members`，通过同源请求提供已配置的 Owner Bearer 凭据。
 工作台浏览器会话只读组织数据。登记时提交 `member_id`、`name`、`provider`、`role`、`group_id`，
 以及来自现有 MCP 绑定的 `mcp_binding_id`、`client_kind`（绑定的 `client_app`）、
@@ -108,6 +112,7 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 显示名称可以重复，成员身份由 Owner 指定，匹配使用完整客户端、模型、会话及其绑定 ID。
 
 每条绑定和每个客户端、模型、会话组合只归属于一个成员。保留身份的编辑可省略绑定字段。
-更换凭据时显式提交新绑定 ID，解除绑定时提交 `mcp_binding_id: null`。更换后需要下一次新心跳。
+更换凭据时显式提交新绑定 ID，解除组织映射时提交 `mcp_binding_id: null`。更换后需要下一次新心跳。
+使用同一 Owner 凭据调用 `DELETE /api/v1/cockpit/mcp/bindings/{binding_id}` 可以撤销 MCP 凭据。撤销会保留绑定与成员历史，立即阻止该凭据进行新的认证。
 团队成员页读取 `GET /api/hub/org`。仅通过作用域核验的 MCP 心跳更新有效状态，沿用会话舱 120 秒有效期。
 离线时保留最近一次心跳来源及时间。首次启动只在现有 `org.sqlite3` 内新增映射表，不为已有成员自动匹配会话。

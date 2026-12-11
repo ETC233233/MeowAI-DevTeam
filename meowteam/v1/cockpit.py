@@ -1664,6 +1664,17 @@ class CockpitService:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def revoke_mcp_binding(self, binding_id: str) -> dict[str, str]:
+        """Disable a credential in place while retaining its binding history."""
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "UPDATE cockpit_mcp_bindings SET status='REVOKED' WHERE binding_id=?", (binding_id,)
+            )
+            if row.rowcount == 0:
+                raise EngineError(404, "MCP_BINDING_NOT_FOUND", "MCP 绑定不存在")
+            self.engine._conn.commit()
+        return {"binding_id": binding_id, "status": "REVOKED"}
+
     def active_mcp_bindings(self, *, now: float, binding_id: str | None = None) -> list[dict[str, Any]]:
         """Active binding metadata for server-side organization checks."""
         query = (
