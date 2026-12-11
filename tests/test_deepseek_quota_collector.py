@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from meowteam.budget import BudgetGate
-from meowteam.quota_center import read_quota_center, update_signed_pool_observation
+from meowteam.quota_center import read_quota_center, sign_observation, update_signed_pool_observation
 from meowteam.v1.engine import EngineError, V1ControlEngine
 from meowteam.v1.profiles import ModelProfilesRegistry, load_model_profiles
 from meowteam.v1.quota_collector import (
@@ -162,6 +162,73 @@ class DeepSeekQuotaCollectorTests(unittest.TestCase):
 
     def _new_task(self, title: str = "DeepSeek task") -> dict:
         return self.engine.create_task(actor="owner", objective=title, verify_cmd_id="test_resource_filters")
+
+    def _collect_from_truncated_http_fixture(self, *, failed_attempts: int):
+        attempts = 0
+
+        def respond(handler):
+            nonlocal attempts
+            attempts += 1
+            handler.send_response(200)
+            if attempts <= failed_attempts:
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                handler.wfile.write(b"40\r\nfixture-partial-body")
+                handler.close_connection = True
+                return
+            body = b'{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"19.50"}]}'
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        server, thread, requests = _start_mock_server(respond)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        result = collect_and_write_deepseek_observation(
+            self.obs_path, api_key=TEST_API_KEY, secret=COLLECTOR_SECRET,
+            checked_at=self.clock.dt(), timeout_seconds=3,
+            api_url=f"http://127.0.0.1:{server.server_address[1]}/user/balance",
+        )
+        self.assertEqual(len(requests), 2)
+        return result
+
+    def test_incomplete_http_read_then_success_on_single_retry(self):
+        result = self._collect_from_truncated_http_fixture(failed_attempts=1)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["row"]["balance_cny"], 19.5)
+
+    def test_two_incomplete_http_reads_replace_positive_balance_and_block_budget_gate(self):
+        collect_and_write_deepseek_observation(
+            self.obs_path, api_key=TEST_API_KEY, secret=COLLECTOR_SECRET, checked_at=self.clock.dt(),
+            fetcher=lambda *_a, **_kw: {"is_available": True, "balance_infos": [
+                {"currency": "CNY", "total_balance": "19.50"},
+            ]},
+        )
+        self.assertTrue(self.gate.preflight(assignee="deepseek", estimated_cost=0.05)["allow"])
+        self.clock.advance(1)
+        result = self._collect_from_truncated_http_fixture(failed_attempts=2)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["persisted"])
+        self.assertEqual(result["code"], "QUOTA_PROVIDER_UNAVAILABLE")
+        self.assertEqual(result["error"], "DeepSeek balance response was incomplete")
+        self.assertNotIn("balance_cny", result["row"])
+        self.assertNotIn("balances", result["row"])
+        stored = self.obs_path.read_text(encoding="utf-8")
+        self.assertNotIn(TEST_API_KEY, stored)
+        self.assertNotIn("fixture-partial-body", stored)
+        row = result["row"]
+        self.assertEqual(row["signature"], sign_observation("deepseek", row, COLLECTOR_SECRET))
+        snapshot = read_and_validate_pool_snapshot(
+            self.obs_path, pool_id="deepseek", collector_secret=COLLECTOR_SECRET,
+            now_ts=self.clock.now, expected_account_ref="deepseek:wallet",
+        )
+        self.assertFalse(snapshot["ok"])
+        self.assertEqual(snapshot["code"], "QUOTA_UNKNOWN")
+        self.assertIn("collector error", snapshot["detail"])
+        decision = self.gate.preflight(assignee="deepseek", estimated_cost=0.05)
+        self.assertFalse(decision["allow"])
+        self.assertEqual(decision["code"], "QUOTA_UNKNOWN")
 
     def test_http_collector_preserves_gemini_and_syncs_engine_and_budget_gate(self) -> None:
         # Pre-seed sibling gemini pool observation

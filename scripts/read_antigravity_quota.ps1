@@ -1,4 +1,6 @@
 # Only the native language-server quota RPC. Never return hub metadata or credentials.
+param([switch]$SchemaOnly)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -18,24 +20,41 @@ function Assert-GoogleBinary([string]$Path) {
     }
 }
 
+function Assert-HubAcl([Security.AccessControl.FileSystemSecurity]$Acl, [string]$UserSid) {
+    $trusted = @($UserSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
+    if ($trusted -notcontains $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'untrusted_hub_owner' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $descriptor.DiscretionaryAcl) { throw 'untrusted_hub_access' }
+
+    # CreateFiles/CreateDirectories are also WriteData/AppendData on a file.
+    $mutating = [Security.AccessControl.FileSystemRights]::CreateFiles -bor
+        [Security.AccessControl.FileSystemRights]::CreateDirectories -bor
+        [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+        [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    # An ACE can carry unmapped Win32 generic bits, which FileSystemRights does not name.
+    $genericWrite = 0x40000000
+    $genericAll = 0x10000000
+    foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and
+            !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            $trusted -notcontains $rule.IdentityReference.Value -and
+            ([int]$rule.FileSystemRights -band ([int]$mutating -bor $genericWrite -bor $genericAll))) {
+            throw 'untrusted_hub_access'
+        }
+    }
+}
+
 function Assert-HubAccess([string]$Path, [string]$UserSid) {
     Assert-LocalPath $Path
-    $trusted = @($UserSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
     $item = Get-Item -LiteralPath $Path -Force
     if ($item -isnot [IO.FileInfo] -or $item.Length -gt 4096) { throw 'unsafe_hub' }
-    $file = $true
-    while ($null -ne $item) {
-        $acl = $item.GetAccessControl()
-        if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'untrusted_hub_owner' }
-        $mask = if ($file) { 0x1F01FF } else { 0xD0150 }
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -eq 'Allow' -and
-                !($rule.PropagationFlags -band 'InheritOnly') -and
-                $trusted -notcontains $rule.IdentityReference.Value -and
-                ([int]$rule.FileSystemRights -band $mask)) { throw 'untrusted_hub_access' }
-        }
-        $item = if ($file) { $item.Directory } else { $item.Parent }
-        $file = $false
+    Assert-HubAcl (Get-Acl -LiteralPath $item.FullName) $UserSid
+    for ($dir = $item.Directory; $null -ne $dir; $dir = $dir.Parent) {
+        Assert-HubAcl (Get-Acl -LiteralPath $dir.FullName) $UserSid
     }
 }
 
@@ -45,6 +64,21 @@ function Assert-LoopbackListener([int]$Port, [int]$OwnerId) {
         $listeners[0].OwningProcess -ne $OwnerId) { throw 'untrusted_listener' }
 }
 
+function Get-QuotaFieldTypes($Object, [string[]]$Fields) {
+    $shape = [ordered]@{}
+    foreach ($field in $Fields) {
+        $property = if ($null -ne $Object) { $Object.PSObject.Properties[$field] }
+        $shape[$field] = if ($null -eq $property) { 'absent' }
+            elseif ($null -eq $property.Value) { 'null' }
+            else { $property.Value.GetType().Name }
+    }
+    return $shape
+}
+
+# Dot-sourcing exposes the validation functions to the offline Windows tests.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$stage = 'desktop_identity'
 try {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -54,6 +88,7 @@ try {
     $paths = @($desktop | Select-Object -ExpandProperty ExecutablePath -Unique)
     if ($paths.Count -ne 1) { throw 'desktop_missing_or_ambiguous' }
     Assert-GoogleBinary $paths[0]
+    $stage = 'server_identity'
     $binary = Join-Path (Split-Path $paths[0]) 'resources/bin/language_server.exe'
     $servers = @(Get-CimInstance Win32_Process -Filter "Name='language_server.exe' AND SessionId=$session" |
         Where-Object { $_.ExecutablePath -eq $binary -and $_.ParentProcessId -in $desktop.ProcessId } |
@@ -62,6 +97,7 @@ try {
     Assert-GoogleBinary $binary
     $serverId = $servers[0].ProcessId
     $started = (Get-Process -Id $serverId).StartTime.ToUniversalTime()
+    $stage = 'hub_validation'
     $dir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.gemini/antigravity/daemon'
     Assert-LocalPath $dir
     $hubs = @()
@@ -76,9 +112,11 @@ try {
     $port = 0
     if (![int]::TryParse([string]$hub.httpPort, [ref]$port) -or ($port -lt 1 -or $port -gt 65535) -or
         $hub.csrfToken -isnot [string] -or !$hub.csrfToken -or $hub.csrfToken.Length -gt 512) { throw 'invalid_hub' }
+    $stage = 'listener_validation'
     Assert-LoopbackListener $port $serverId
     if ((Get-Process -Id $serverId).StartTime.ToUniversalTime() -ne $started) { throw 'server_replaced' }
 
+    $stage = 'quota_request'
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
@@ -95,7 +133,24 @@ try {
         if ($result.StatusCode -ne [Net.HttpStatusCode]::OK) { throw 'quota_request_failed' }
         Assert-LoopbackListener $port $serverId
         if ((Get-Process -Id $serverId).StartTime.ToUniversalTime() -ne $started) { throw 'server_replaced' }
-        $quota = ($result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json).response
+        $stage = 'response_projection'
+        $document = $result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        $quota = $document.response
+        if ($SchemaOnly) {
+            [ordered]@{
+                envelope = Get-QuotaFieldTypes $document @('response')
+                response = Get-QuotaFieldTypes $quota @('accountId', 'groups')
+                groups = @($quota.groups | Where-Object { $null -ne $_ } | ForEach-Object {
+                    [ordered]@{
+                        fields = Get-QuotaFieldTypes $_ @('id', 'displayName', 'buckets')
+                        buckets = @($_.buckets | Where-Object { $null -ne $_ } | ForEach-Object {
+                            Get-QuotaFieldTypes $_ @('window', 'remainingFraction', 'resetTime', 'applicable')
+                        })
+                    }
+                })
+            } | ConvertTo-Json -Depth 8 -Compress
+            return
+        }
         # Project only quota and a candidate provider account identifier, never raw RPC output.
         $groups = @($quota.groups | ForEach-Object {
             $g = $_
@@ -120,6 +175,8 @@ try {
     if ($reason -notmatch '^(desktop_missing_or_ambiguous|server_missing_or_ambiguous|hub_missing_or_ambiguous|invalid_hub|unsafe_path|unsafe_hub|untrusted_hub_owner|untrusted_hub_access|untrusted_binary|untrusted_listener|server_replaced|quota_request_failed|process_identity_unavailable)$') {
         $reason = 'local_quota_unavailable'
     }
-    @{error=$reason} | ConvertTo-Json -Compress
+    $diagnostic = @{ error = $reason }
+    if ($SchemaOnly) { $diagnostic.stage = $stage }
+    $diagnostic | ConvertTo-Json -Compress
     exit 1
 }

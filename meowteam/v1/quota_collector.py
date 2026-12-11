@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from http.client import IncompleteRead
 import json
 import math
 import socket
@@ -234,7 +235,7 @@ def _retryable_deepseek_read(exc: Exception) -> bool:
     if isinstance(exc, HTTPError):
         return exc.code in (500, 502, 503, 504)
     cause = exc.reason if isinstance(exc, URLError) else exc
-    return isinstance(cause, (TimeoutError, ConnectionError)) or (
+    return isinstance(cause, (TimeoutError, ConnectionError, IncompleteRead)) or (
         isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
     )
 
@@ -254,6 +255,8 @@ def _deepseek_read_error(exc: Exception) -> tuple[str, str]:
     cause = exc.reason if isinstance(exc, URLError) else exc
     if isinstance(cause, TimeoutError):
         return "QUOTA_TIMEOUT", "Balance request timed out"
+    if isinstance(cause, IncompleteRead):
+        return "QUOTA_PROVIDER_UNAVAILABLE", "DeepSeek balance response was incomplete"
     return "QUOTA_PROVIDER_UNAVAILABLE", "DeepSeek balance request failed"
 
 
@@ -298,7 +301,7 @@ def fetch_deepseek_balance_http(
                 if len(raw) > MAX_DEEPSEEK_RESPONSE_BYTES:
                     raise ValueError("response body exceeds maximum size")
             return json.loads(raw.decode("utf-8"))
-        except (URLError, OSError) as exc:
+        except (URLError, OSError, IncompleteRead) as exc:
             if isinstance(exc, HTTPError):
                 exc.close()
             if attempt or not _retryable_deepseek_read(exc) or deadline - time.monotonic() <= 0.5:
@@ -363,7 +366,7 @@ def collect_and_write_deepseek_observation(
             timeout_seconds=timeout_seconds,
         )
         parsed = parse_deepseek_balance_payload(raw_payload, target_currency=currency)
-    except (HTTPError, URLError, TimeoutError, OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RuntimeError, IncompleteRead) as exc:
         err_code, err_msg = _deepseek_read_error(exc)
         err_row = {
             **base_row,
