@@ -19,6 +19,7 @@ from meowteam.private_directory import protect_directory
 MEMBERS = "/api/hub/org/members"
 BINDINGS = "/api/v1/cockpit/mcp/bindings"
 HEARTBEAT = "/api/v1/cockpit/mcp/heartbeat"
+TASKS = "/api/v1/engine/tasks"
 MODEL = "gpt-6.2-sol"
 SESSION = "r1-startup-test-session"
 REPO = Path(__file__).resolve().parents[1]
@@ -35,6 +36,8 @@ class OwnerStartupTests(unittest.TestCase):
     def start(self, mode):
         # Windows can grant sandbox users Modify rights on the default Temp directory.
         parent = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" else None
+        if os.name != "nt" and mode in {"explicit", "unsafe-explicit-parent"}:
+            parent = Path.home().resolve()
         with tempfile.TemporaryDirectory(prefix="r1-owner-", dir=parent, ignore_cleanup_errors=True) as temp:
             root = Path(temp)
             state = root / "MeowAI" / "hub"
@@ -51,12 +54,19 @@ class OwnerStartupTests(unittest.TestCase):
             default_file = state / "owner_token.local.txt"
             if mode == "default":
                 write_private(default_file, owner)
-            elif mode in {"explicit", "missing-explicit"}:
-                explicit = state / "separate-owner.txt"
+            elif mode in {"explicit", "missing-explicit", "unsafe-explicit-parent"}:
+                explicit_parent = state
+                if mode == "unsafe-explicit-parent":
+                    shared = root / "shared"
+                    shared.mkdir()
+                    shared.chmod(0o777)
+                    explicit_parent = shared / "private"
+                    protect_directory(explicit_parent)
+                explicit = explicit_parent / "separate-owner.txt"
                 default_owner = owner if mode == "missing-explicit" else secrets.token_urlsafe(36)
                 write_private(default_file, default_owner)
                 env["MEOW_HUB_OWNER_TOKEN_FILE"] = str(explicit)
-                if mode == "explicit":
+                if mode != "missing-explicit":
                     write_private(explicit, owner)
             elif mode == "malformed":
                 owner = "too-short"
@@ -164,6 +174,44 @@ class OwnerStartupTests(unittest.TestCase):
             self.assertEqual((member["role"], member["status"], member["mcp_binding_id"]), ("leader", "OFFLINE", bid))
             self.assertFalse(owner in client.get("/api/v1/cockpit/mcp-config").text)
             self.assertFalse(owner.encode() in (state / "org.sqlite3").read_bytes())
+
+    def test_formal_task_create_and_control_auth(self):
+        with self.start("default") as (client, origin, owner, browser, _):
+            owner_auth = self.bearer(origin, owner)
+            issued = client.post(BINDINGS, headers=owner_auth, json=self.issue())
+            self.assertEqual(issued.status_code, 201)
+            mcp_auth = self.bearer(origin, issued.json()["mcp_token"])
+            body = {"objective": "Exercise formal task authorization"}
+            no_cookie = httpx.Client(base_url=origin, trust_env=False, timeout=2)
+            with no_cookie:
+                self.assertEqual(no_cookie.post(TASKS, headers={"Origin": origin}, json=body).status_code, 401)
+                malformed = {"Origin": origin, "Authorization": "Basic ignored"}
+                self.assertEqual(no_cookie.post(TASKS, headers=malformed, json=body).status_code, 401)
+            for rejected in (self.bearer(origin, secrets.token_urlsafe(36)), mcp_auth):
+                self.assertEqual(client.post(TASKS, headers=rejected, json=body).status_code, 403)
+                # Authorization precedes payload parsing or state changes on control routes.
+                for path in ("qa/dispatch", "tasks/t/handoffs", "handoffs/h/reconcile",
+                             "handoffs/h/resume", "handoffs/h/cancel", "reconcile-timeouts", "pools/p/sync"):
+                    with self.subTest(path=path):
+                        denied = client.post(f"/api/v1/engine/{path}", headers=rejected, json={})
+                        self.assertEqual(denied.status_code, 403, denied.text)
+            self.assertEqual(client.post(TASKS, headers={"Origin": origin}, json=body).status_code, 403)
+            self.assertEqual(client.get(TASKS).json()["tasks"], [])
+            created = {}
+            for role, headers in (("owner", owner_auth), ("leader", browser)):
+                response = client.post(TASKS, headers=headers, json=body)
+                self.assertEqual(response.status_code, 201, response.text)
+                created[response.json()["task_id"]] = role
+            events = client.get("/api/v1/engine/events").json()["events"]
+            sources = {e["task_id"]: e["source"] for e in events if e["event_type"] == "task.created"}
+            self.assertEqual(sources, created)
+
+    @unittest.skipUnless(os.name != "nt", "Unix directory modes")
+    def test_formal_unsafe_explicit_unix_ancestor_fails_closed(self):
+        with self.start("unsafe-explicit-parent") as (client, origin, owner, browser, _):
+            supplied = self.bearer(origin, owner)
+            self.assertEqual(client.post(TASKS, headers=supplied, json={"objective": "Rejected"}).status_code, 403)
+            self.assertEqual(client.get(TASKS, headers=browser).json()["tasks"], [])
 
     def test_formal_explicit_private_path(self):
         with self.start("explicit") as (client, origin, owner, _, _):

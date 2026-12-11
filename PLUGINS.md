@@ -103,6 +103,7 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 
 统一工作台从 `MEOW_HUB_OWNER_TOKEN_FILE` 指定的绝对本地路径加载 Owner 凭据；未设置时读取工作台状态目录中的 `owner_token.local.txt`。例如，Windows 默认位置是 `%LOCALAPPDATA%\MeowAI\hub\owner_token.local.txt`。
 文件由 Owner 单独配置，内容为 32–128 个 URL 安全字符，使用独立随机值。Windows 会校验本地文件、ACL 及上级目录，Unix 要求文件由服务用户拥有，且组和其他用户没有权限。链接及共享服务凭据不适用。无效、不可读或缺失时，正式启动会记录通用提示并关闭 Owner 写权限。
+Unix: for an explicit `MEOW_HUB_OWNER_TOKEN_FILE`, each parent directory must be owned by root or the service user and must not be writable by group or other users. Do not place it under a shared temporary directory.
 令牌只通过本机 API 的 Authorization 请求头使用，工作台配置、组织库和日志不包含它。更换文件后需重启工作台。
 
 使用现有 `POST /api/hub/org/members`，通过同源请求提供已配置的 Owner Bearer 凭据。

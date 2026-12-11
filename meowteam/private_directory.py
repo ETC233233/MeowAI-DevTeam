@@ -49,12 +49,16 @@ def protect_directory(path: Path) -> None:
             raise PermissionError("Unsafe private directory permissions")
 
 
-def verify_role_file(path: Path) -> None:
+def verify_role_file(path: Path, *, require_safe_unix_parents: bool = False) -> None:
     """Validate an existing service credential without changing it."""
     if not path.is_absolute() or ".." in path.parts or (os.name == "nt" and path.drive.startswith("\\\\")):
         raise PermissionError("Expected a local absolute bridge configuration")
     for entry in (*reversed(path.parents), path):
         info = entry.lstat()
+        if require_safe_unix_parents and os.name != "nt" and entry != path:
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                    or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                raise PermissionError("Unsafe credential parent directory")
         if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
             raise PermissionError("Unsafe bridge configuration path")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

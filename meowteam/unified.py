@@ -238,7 +238,7 @@ def _load_owner_token() -> str | None:
     configured = os.environ.get(OWNER_TOKEN_FILE_ENV)
     path = Path(configured) if configured is not None else default_state_dir() / "owner_token.local.txt"
     try:
-        verify_role_file(path)
+        verify_role_file(path, require_safe_unix_parents=configured is not None)
         with path.open("rb") as stream:
             raw = stream.read(1025)
         if len(raw) <= 1024:
