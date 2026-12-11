@@ -118,6 +118,7 @@ class OrgMemberInput(StrictModel):
     session_id: str = ""
     pool_id: str = ""
     status: str = "OFFLINE"
+    mcp_binding_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ApprovalInput(StrictModel):
@@ -334,7 +335,9 @@ def build_hub(
             collector_secret=effective_collector_secret,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
+    from .org import OrgBindingConflict
     from .v1.cockpit import (
+        COCKPIT_HEARTBEAT_TTL_SECONDS,
         AntigravityTranscriptReader,
         CockpitService,
         CodexTranscriptReader,
@@ -720,17 +723,30 @@ def build_hub(
             raise Problem(401, "需要本机授权会话")
         if org is None:
             raise Problem(503, "组织模型未启用")
-        return JSONResponse(org.tree())
+        now = time.time()
+        active_ids = {b["binding_id"] for b in cockpit.active_mcp_bindings(now=now)}
+        return JSONResponse(org.tree(active_mcp_ids=active_ids, now=now, heartbeat_ttl=COCKPIT_HEARTBEAT_TTL_SECONDS))
 
     async def org_member_create(r: Request):
         bearer, sess = resolve_auth(r)
         owner_only(bearer, sess)
+        if not owner_token or not secrets.compare_digest(bearer.partition(" ")[2], owner_token):
+            raise Problem(403, "需要已配置的 Owner 令牌")
         if org is None:
             raise Problem(503, "组织模型未启用")
         body = await payload(r, OrgMemberInput)
+        if body.status != "OFFLINE":
+            raise Problem(422, "成员状态由 MCP 心跳决定，登记时只允许 OFFLINE")
+        if body.mcp_binding_id is not None:
+            bindings = cockpit.active_mcp_bindings(now=time.time(), binding_id=body.mcp_binding_id)
+            if not bindings:
+                raise Problem(422, "MCP 绑定不存在、已过期或已停用")
+            binding = bindings[0]
+            if (body.client_kind, body.model, body.session_id) != (
+                binding["client_app"], binding["model_id"], binding["session_id"]
+            ):
+                raise Problem(422, "成员的客户端、模型与会话必须与 MCP 绑定一致")
         try:
-            if body.group_id:
-                org.upsert_group(body.group_id, body.group_id)
             member = org.upsert_member(
                 body.member_id,
                 body.name,
@@ -746,10 +762,32 @@ def build_hub(
                 session_id=body.session_id,
                 pool_id=body.pool_id,
                 status=body.status,
+                mcp_binding_id=body.mcp_binding_id,
+                keep_mcp_binding="mcp_binding_id" not in body.model_fields_set,
             )
+        except OrgBindingConflict as exc:
+            raise Problem(409, str(exc)) from exc
         except (ValueError, KeyError) as exc:
             raise Problem(422, str(exc)) from exc
-        return JSONResponse(member or {"member_id": body.member_id}, status_code=201)
+        # Registration is not presence evidence. Read the tree for effective status.
+        return JSONResponse({**member, "status": "OFFLINE", "status_source": None, "status_at": None}, status_code=201)
+
+    def sync_org_heartbeat(binding: dict, live_status: str, observed_at: float) -> None:
+        if org is None:
+            return
+        status = {
+            "ACTIVE": "ONLINE", "ONLINE": "ONLINE", "IDLE": "IDLE",
+            "RUNNING_TOOL": "BUSY", "THINKING": "BUSY", "BUSY": "BUSY",
+            "WAITING_USER": "IDLE", "WAITING_APPROVAL": "NEEDS_APPROVAL",
+            "NEEDS_APPROVAL": "NEEDS_APPROVAL", "SLEEPING": "SLEEPING",
+            "OFFLINE": "OFFLINE", "ERROR": "ERROR",
+        }.get(live_status.strip().upper())
+        if status is not None:
+            org.record_mcp_heartbeat(
+                binding_id=binding["binding_id"], client_app=binding["client_app"],
+                model_id=binding["model_id"], session_id=binding["session_id"],
+                status=status, observed_at=observed_at,
+            )
 
     async def approvals_create(r: Request):
         bearer, sess = resolve_auth(r)
@@ -877,6 +915,7 @@ def build_hub(
         owner_only=owner_only,
         port=port,
         mcp_token=owner_token,
+        on_mcp_heartbeat=sync_org_heartbeat,
     )
     app = Starlette(
         exception_handlers={

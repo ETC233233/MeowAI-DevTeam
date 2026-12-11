@@ -29,6 +29,8 @@ from uuid import uuid4
 from .engine import EngineError, V1ControlEngine
 from .neon_bridge import RealAgentApiClient
 
+COCKPIT_HEARTBEAT_TTL_SECONDS = 120.0
+
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _SECRET_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|X-Session-Token:\s*\S+|s1\d{2}-[a-z]+-[0-9a-f]{12,}|mcp-[a-z0-9_-]{16,})", re.I)
@@ -1662,6 +1664,19 @@ class CockpitService:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def active_mcp_bindings(self, *, now: float, binding_id: str | None = None) -> list[dict[str, Any]]:
+        """Active binding metadata for server-side organization checks."""
+        query = (
+            "SELECT binding_id, client_app, model_id, session_id FROM cockpit_mcp_bindings "
+            "WHERE status='ACTIVE' AND (expires_at IS NULL OR expires_at>?)"
+        )
+        params = (now,)
+        if binding_id is not None:
+            query += " AND binding_id=?"
+            params += (binding_id,)
+        with self.engine._lock:
+            return [dict(row) for row in self.engine._conn.execute(query, params)]
+
     def verify_mcp_binding(self, raw_token: str) -> dict[str, Any]:
         tok = (raw_token or "").strip()
         if not tok:
@@ -1791,7 +1806,7 @@ class CockpitService:
             sel_info = latest_selected_by_model.get(mid)
             bound = active_binding_by_model.get(mid)
 
-            mcp_online = bool(pres and (now - float(pres.get("last_seen_at") or 0)) <= 120.0)
+            mcp_online = bool(pres and (now - float(pres.get("last_seen_at") or 0)) <= COCKPIT_HEARTBEAT_TTL_SECONDS)
             if prof.get("status") == "PAUSED":
                 live_status = "PAUSED"
                 activity = "本周已暂停（服务端禁止新建/发送/唤醒；选定历史会话仅可只读）"

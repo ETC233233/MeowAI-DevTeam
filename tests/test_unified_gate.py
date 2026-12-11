@@ -18,6 +18,7 @@ from meowteam.unified import MOUNTS, build_hub
 
 ORIGIN = "http://127.0.0.1:8770"
 TEST_COLLECTOR_SECRET = b"s0-unified-gate-test-secret-0123456789"
+TEST_OWNER_TOKEN = "s0-unified-gate-test-owner-0123456789"
 
 
 def write_snapshot(path: Path, **overrides) -> None:
@@ -84,6 +85,7 @@ class UnifiedGateTests(unittest.TestCase):
                 bootstrap_dir=self.bootstrap,
                 require_default_leader=False,
                 collector_secret=TEST_COLLECTOR_SECRET,
+                owner_token=TEST_OWNER_TOKEN,
             ),
             base_url="http://127.0.0.1:8770",
         )
@@ -157,7 +159,9 @@ class UnifiedGateTests(unittest.TestCase):
         sess = self._session()
         body = {"member_id": "neon-1", "name": "Neon", "model": "gemini-neon", "provider": "antigravity", "group_id": "dev"}
         self.assertEqual(self.hub.post("/api/hub/org/members", json=body, headers=sess).status_code, 403)
-        created = self.hub.post("/api/hub/org/members", json=body, headers=auth)
+        self.assertEqual(self.hub.post("/api/hub/org/members", json=body, headers=auth).status_code, 403)
+        owner = {**auth, "Authorization": f"Bearer {TEST_OWNER_TOKEN}"}
+        created = self.hub.post("/api/hub/org/members", json=body, headers=owner)
         self.assertEqual(created.status_code, 201, created.text)
         tree = self.hub.get("/api/hub/org", headers=sess)
         self.assertEqual(tree.status_code, 200, tree.text)

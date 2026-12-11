@@ -98,3 +98,16 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 ```
 
 端到端测试会启动实际本地 HTTP 平台和独立 MCP 子进程。它以合成内容检验协调员派单、Codex 领取、请示、恢复、提交、验收和越权拦截。部署验收还需从真实 Harness、Antigravity 及 Dot 分别调用工具，并查证相应事件来源。
+
+## 将 MCP 会话登记为组织成员
+
+使用现有 `POST /api/hub/org/members`，通过同源请求提供已配置的 Owner Bearer 凭据。
+工作台浏览器会话只读组织数据。登记时提交 `member_id`、`name`、`provider`、`role`、`group_id`，
+以及来自现有 MCP 绑定的 `mcp_binding_id`、`client_kind`（绑定的 `client_app`）、
+`model`（绑定的 `model_id`）和 `session_id`。绑定元数据可从 `GET /api/v1/cockpit/mcp/bindings` 核对。
+显示名称可以重复，成员身份由 Owner 指定，匹配使用完整客户端、模型、会话及其绑定 ID。
+
+每条绑定和每个客户端、模型、会话组合只归属于一个成员。保留身份的编辑可省略绑定字段。
+更换凭据时显式提交新绑定 ID，解除绑定时提交 `mcp_binding_id: null`。更换后需要下一次新心跳。
+团队成员页读取 `GET /api/hub/org`。仅通过作用域核验的 MCP 心跳更新有效状态，沿用会话舱 120 秒有效期。
+离线时保留最近一次心跳来源及时间。首次启动只在现有 `org.sqlite3` 内新增映射表，不为已有成员自动匹配会话。

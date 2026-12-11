@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import time
 from typing import Any, Callable
 
 from pydantic import Field
@@ -115,6 +116,7 @@ def build_cockpit_routes(
     owner_only: Callable[[str, Any], None] | None = None,
     port: int = 8770,
     mcp_token: str | None = None,
+    on_mcp_heartbeat: Callable[[dict[str, Any], str, float], None] | None = None,
 ) -> list[Route]:
     def require_owner_or_session(r: Request) -> tuple[str, Any]:
         return resolve_auth(r)
@@ -262,6 +264,7 @@ def build_cockpit_routes(
     async def mcp_heartbeat(r: Request):
         binding = resolve_scoped_mcp_binding(r)
         body = await payload(r, McpHeartbeatInput)
+        observed_at = time.time()
         res = await asyncio.to_thread(
             cockpit.mcp_heartbeat,
             binding=binding,
@@ -274,6 +277,8 @@ def build_cockpit_routes(
             model_id=body.model_id,
             session_id=body.session_id,
         )
+        if on_mcp_heartbeat is not None:
+            await asyncio.to_thread(on_mcp_heartbeat, binding, body.live_status, observed_at)
         return JSONResponse(res, status_code=200)
 
     async def mcp_poll(r: Request):
