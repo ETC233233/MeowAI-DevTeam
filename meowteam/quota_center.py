@@ -41,7 +41,7 @@ GROUPS = (
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
      "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
-    ("work_codex", "Work / Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
+    ("work_codex", "Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
      "OpenAI 账户用量读取", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("dot", "Dot · 独立额度", "OpenAI", "未核实", "Dot（协调入口）",
      "未接入独立额度来源；不使用 Work / Codex 数字", ()),
@@ -241,11 +241,30 @@ def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
     return hmac.compare_digest(expected, sig)
 
 
+IDENTITY_BASES = {
+    "gemini": "antigravity_local_account",
+    "antigravity_claude_gpt": "antigravity_local_account",
+    "work_codex": "codex_app_server",
+}
+
+
+def matches_quota_binding(pool: str, row: dict, expected: str | None) -> bool:
+    """Match an operator-pinned account and an implemented identity-bearing source."""
+    ref = row.get("account_ref")
+    basis = IDENTITY_BASES.get(pool)
+    return bool(
+        expected and isinstance(ref, str)
+        and hmac.compare_digest(ref.encode("utf-8"), expected.encode("utf-8"))
+        and basis and row.get("identity_basis") == basis
+    )
+
+
 def read_quota_center(
     path: Path,
     *,
     now: datetime | None = None,
     collector_secret: bytes | None = None,
+    expected_pool_accounts: dict[str, str] | None = None,
 ) -> dict:
     """Read and validate quota observations from disk (strictly fail-closed).
 
@@ -321,13 +340,25 @@ def read_quota_center(
 
         required = REQUIRED_FIELDS.get(key, ())
         has_all_required = bool(required) and all(f in valid_fields for f in required)
-
+        strict = expected_pool_accounts is not None
+        if strict and key in IDENTITY_BASES:
+            for (field, _, unit), metric in zip(fields, metrics):
+                if unit == "%":
+                    name = field.removesuffix("_pct") + "_reset_at"
+                    reset = _parse_iso(row.get(name))
+                    if reset is not None:
+                        metric["reset_at"] = reset.isoformat()
+                        expires_dt = min(expires_dt, reset) if expires_dt else reset
+                    else:
+                        has_all_required = False
         if ttl_invalid or expires_invalid:
             status = "invalid_ttl"
         elif not has_all_required:
             status = "unknown"
         elif trusted_src is None or not sig_valid:
             status = "unverified"
+        elif strict and not matches_quota_binding(key, row, expected_pool_accounts.get(key)):
+            status = "unknown"
         elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
             status = "historical"
         else:

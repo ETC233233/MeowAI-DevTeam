@@ -103,6 +103,7 @@ class V1ControlEngine:
         quota_observations_path: Path | str | None = None,
         collector_secret: bytes | None = None,
         expected_pool_accounts: dict[str, str] | None = None,
+        require_attested_quota: bool = False,
         pool_low_policies: dict[str, dict[str, Any]] | None = None,
         low_threshold_pct: float = 20.0,
         enable_deepseek_dispatch: bool = False,
@@ -113,6 +114,7 @@ class V1ControlEngine:
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
         self.quota_observations_path = Path(quota_observations_path) if quota_observations_path is not None else None
         self.collector_secret = collector_secret
+        self.require_attested_quota = require_attested_quota
         self.expected_pool_accounts = dict(expected_pool_accounts or {})
         self.pool_low_policies = {k: dict(v) for k, v in (pool_low_policies or {}).items()}
         self.low_threshold_pct = float(low_threshold_pct)
@@ -417,7 +419,8 @@ class V1ControlEngine:
         """
         path = Path(observations_path) if observations_path is not None else self.quota_observations_path
         secret = collector_secret if collector_secret is not None else self.collector_secret
-        exp_acct = expected_account_ref if expected_account_ref is not None else self.expected_pool_accounts.get(pool_id)
+        quota_pool = self._quota_pool_id(pool_id)
+        exp_acct = expected_account_ref if expected_account_ref is not None else self.expected_pool_accounts.get(quota_pool)
         now = self._now()
         now_iso = _iso_from_ts(now)
 
@@ -426,10 +429,11 @@ class V1ControlEngine:
 
         verdict = read_and_validate_pool_snapshot(
             path,
-            pool_id=pool_id,
+            pool_id=quota_pool,
             collector_secret=secret,
             now_ts=now,
             expected_account_ref=exp_acct,
+            require_attested_identity=self.require_attested_quota,
             low_threshold_pct=self.low_threshold_pct,
         )
         low_max_slots, _ = self._low_policy_for(pool_id)
@@ -524,6 +528,11 @@ class V1ControlEngine:
             pool_out = self._effective_pool_state(conn, pool_id, now)
             return {"synced": False, "code": fail_code, "detail": str(verdict.get("detail") or ""), "pool": pool_out}
 
+    def _quota_pool_id(self, pool_id: str) -> str:
+        if self.require_attested_quota and pool_id == "claude":
+            return "antigravity_claude_gpt"
+        return pool_id
+
     def _effective_pool_state(self, conn: sqlite3.Connection, pool_id: str, now: float) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
         if row is None:
@@ -539,11 +548,14 @@ class V1ControlEngine:
                 "expires_at": None,
                 "source": "unregistered",
             }
-        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        quota_pool = self._quota_pool_id(pool_id)
+        members = ("claude", quota_pool) if self.require_attested_quota and quota_pool == "antigravity_claude_gpt" else (pool_id,)
+        status_marks = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        pool_marks = ",".join("?" for _ in members)
         in_use = int(
             conn.execute(
-                f"SELECT COUNT(*) FROM attempts WHERE pool_id=? AND status IN ({placeholders})",
-                (pool_id, *ACTIVE_ATTEMPT_STATUSES),
+                f"SELECT COUNT(*) FROM attempts WHERE pool_id IN ({pool_marks}) AND status IN ({status_marks})",
+                (*members, *ACTIVE_ATTEMPT_STATUSES),
             ).fetchone()[0]
         )
         raw_avail = str(row["availability"])
@@ -554,6 +566,17 @@ class V1ControlEngine:
             and raw_avail in ("AVAILABLE", "LOW", "COOLDOWN", "UNKNOWN")
         )
         effective = "UNKNOWN" if expired else raw_avail
+        if self.require_attested_quota:
+            verdict = read_and_validate_pool_snapshot(
+                self.quota_observations_path, pool_id=quota_pool, collector_secret=self.collector_secret,
+                now_ts=now, expected_account_ref=self.expected_pool_accounts.get(quota_pool),
+                require_attested_identity=True, low_threshold_pct=self.low_threshold_pct,
+            ) if self.quota_observations_path is not None else {"ok": False}
+            if not verdict["ok"]:
+                effective = "UNKNOWN"
+                expired = verdict.get("code") == "QUOTA_EXPIRED"
+            elif effective in ("AVAILABLE", "LOW") and verdict["availability"] != "AVAILABLE":
+                effective = verdict["availability"]
         raw_slots = int(row["max_slots"])
         low_max_slots, low_min_interval = self._low_policy_for(pool_id)
         if effective in ("EXHAUSTED", "COOLDOWN"):
@@ -577,7 +600,8 @@ class V1ControlEngine:
         }
 
     def get_pool_state(self, pool_id: str, *, auto_sync: bool = True) -> dict[str, Any]:
-        if auto_sync and self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
+        if (auto_sync and self.quota_observations_path is not None and self.collector_secret is not None
+                and (self.require_attested_quota or pool_id in ("gemini", "deepseek"))):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         with self._lock:
@@ -813,7 +837,8 @@ class V1ControlEngine:
             }
         )
 
-        if self.quota_observations_path is not None and self.collector_secret is not None and profile.pool in ("gemini", "deepseek"):
+        if (self.quota_observations_path is not None and self.collector_secret is not None
+                and (self.require_attested_quota or profile.pool in ("gemini", "deepseek"))):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(profile.pool)
 
@@ -847,9 +872,10 @@ class V1ControlEngine:
                     elif eff_avail == "EXHAUSTED":
                         reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
                     elif eff_avail == "UNKNOWN":
-                        if not override_id:
+                        if self.require_attested_quota or not override_id:
                             code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                            detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; {detail}")
                         else:
                             ov = conn.execute(
                                 "SELECT * FROM audit_overrides WHERE override_id=?",
@@ -1079,9 +1105,10 @@ class V1ControlEngine:
                     elif eff_avail == "EXHAUSTED":
                         reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
                     elif eff_avail == "UNKNOWN":
-                        if not override_id:
+                        if self.require_attested_quota or not override_id:
                             code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                            detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; {detail}")
                         else:
                             ov = conn.execute(
                                 "SELECT * FROM audit_overrides WHERE override_id=?",
@@ -3069,9 +3096,10 @@ class V1ControlEngine:
                 elif eff_avail == "EXHAUSTED":
                     reject_info = (409, "QUOTA_EXHAUSTED", f"pool {prof.pool} is EXHAUSTED")
                 elif eff_avail == "UNKNOWN":
-                    if not override_id:
+                    if self.require_attested_quota or not override_id:
                         code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                        reject_info = (403, code, f"pool {prof.pool} is {code}; Owner audit override required")
+                        detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                        reject_info = (403, code, f"pool {prof.pool} is {code}; {detail}")
                     else:
                         ov = conn.execute("SELECT * FROM audit_overrides WHERE override_id=?", (override_id,)).fetchone()
                         if (

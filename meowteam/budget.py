@@ -208,12 +208,14 @@ class BudgetGate:
 
     def __init__(self, db_path: Path | str, observations_path: Path | str,
                  config: dict | None = None, *, clock=time.time,
-                 collector_secret: bytes | None = None):
+                 collector_secret: bytes | None = None,
+                 expected_pool_accounts: dict[str, str] | None = None):
         self.db_path = str(db_path)
         self.observations_path = Path(observations_path)
         self.config = _merge_config(config)
         self._clock = clock
         self._collector_secret = bytes(collector_secret) if collector_secret else None
+        self._expected_pool_accounts = expected_pool_accounts
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -259,6 +261,18 @@ class BudgetGate:
                     self._needs_approval(assignee, False), observation,
                 )
                 return {**result, "reservation_id": None}
+
+            if self._expected_pool_accounts is not None:
+                pool = self._resolve_pool(assignee, now)
+                duplicate = self._conn.execute(
+                    "SELECT 1 FROM reservations WHERE pool=? AND execution_id=?"
+                    " AND state IN ('reserved', 'committed') LIMIT 1",
+                    (pool, execution_id),
+                ).fetchone()
+                if duplicate:
+                    result = self._result(False, "CONFLICT", "execution already reserved for the pool",
+                                          pool, 0.0, False, {})
+                    return {**result, "reservation_id": None}
 
             row = self._conn.execute(
                 "SELECT * FROM reservations WHERE assignee = ? AND execution_id = ?",
@@ -535,11 +549,12 @@ class BudgetGate:
         """Resolve pool strictly from server-owned account_bindings (never observation JSON)."""
         if assignee == "gpt":
             row = self._conn.execute(
-                "SELECT pool FROM account_bindings"
+                "SELECT pool, account_id FROM account_bindings"
                 " WHERE assignee = 'gpt' AND confirmed_by = 'owner' AND revoked_at IS NULL"
             ).fetchone()
             if row is not None and row["pool"] == "antigravity_claude_gpt":
-                return "antigravity_claude_gpt"
+                if self._expected_pool_accounts is None or row["account_id"] == self._expected_pool_accounts.get(row["pool"]):
+                    return "antigravity_claude_gpt"
             return "dot"
         return ASSIGNEE_POOL.get(assignee)
 
@@ -710,6 +725,7 @@ class BudgetGate:
                 self.observations_path,
                 now=now_dt,
                 collector_secret=self._collector_secret,
+                expected_pool_accounts=self._expected_pool_accounts,
             )
         except (OSError, ValueError):
             data = {"groups": []}

@@ -271,6 +271,7 @@ def build_hub(
     v1_db_path: Path | None = None,
     v1_quota_observations_path: Path | None = None,
     v1_expected_pool_accounts: dict[str, str] | None = None,
+    require_attested_quota: bool = False,
     v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
@@ -321,6 +322,7 @@ def build_hub(
                     raise
             effective_collector_secret = loaded_hex.encode("utf-8")
     resolved_obs_path = v1_quota_observations_path or (hub_state_dir / "quota-observations.json")
+    quota_bindings = (v1_expected_pool_accounts or {}) if require_attested_quota else None
     gate_enabled = os.environ.get("MEOW_HUB_BUDGET_GATE", "1") != "0"
     gate = None
     org = None
@@ -332,6 +334,7 @@ def build_hub(
             hub_state_dir / "budget.sqlite3",
             resolved_obs_path,
             collector_secret=effective_collector_secret,
+            expected_pool_accounts=quota_bindings,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
     from .v1.cockpit import (
@@ -359,6 +362,7 @@ def build_hub(
         quota_observations_path=resolved_obs_path,
         collector_secret=effective_collector_secret,
         expected_pool_accounts=v1_expected_pool_accounts,
+        require_attested_quota=require_attested_quota,
         pool_low_policies=v1_pool_low_policies,
         enable_deepseek_dispatch=resolved_enable_dsh,
     )
@@ -546,6 +550,7 @@ def build_hub(
         data = read_quota_center(
             resolved_obs_path,
             collector_secret=effective_collector_secret,
+            expected_pool_accounts=quota_bindings,
         )
         if gate is not None:
             data["budget"] = gate.budget_view()
@@ -634,6 +639,9 @@ def build_hub(
             raise Problem(409, "上次派发结果未明，禁止重复提交；请先刷新任务列表确认后再用新 Idempotency-Key")
         if outcome == "completed":
             return JSONResponse(cached_body, status_code=cached_status)
+        if require_attested_quota and gate is None:
+            dedup.release(idem_key)
+            raise Problem(503, "额度门禁未启用")
         reservation_id = None
         if gate is not None:
             decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
@@ -961,7 +969,14 @@ def main():
                 raise ValueError("An explicit absolute bridge data directory is required")
             mount = replace(mount, data_dir=directory)
         mounts.append(mount)
-    uvicorn.run(build_hub(tuple(mounts)), host="127.0.0.1", port=8770, access_log=False)
+    from .quota_center import IDENTITY_BASES
+
+    accounts = {
+        pool: ref for pool in IDENTITY_BASES
+        if (ref := os.getenv(f"MEOW_QUOTA_{pool.upper()}_ACCOUNT_REF", "").strip())
+    }
+    uvicorn.run(build_hub(tuple(mounts), v1_expected_pool_accounts=accounts, require_attested_quota=True),
+                host="127.0.0.1", port=8770, access_log=False)
 
 
 if __name__ == "__main__":

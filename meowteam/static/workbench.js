@@ -235,10 +235,10 @@ async function loadQuotaCenter() {
     if (!authed || request !== quotaRequest) return;
     if (!Array.isArray(data.groups)) throw new Error("quota data");
     quotaState = { loaded: true, error: "", data };
-    const displayGroups = data.groups.filter(g => g.id !== "antigravity_claude_gpt" && g.id !== "dot");
+    const displayGroups = data.groups.filter(g => g.id !== "dot");
     list.replaceChildren(...displayGroups.map(g => {
       const isChatGPT = g.id === "work_codex";
-      const title = isChatGPT ? "ChatGPT" : g.id === "gemini" ? "Gemini" : g.title;
+      const title = isChatGPT ? "Codex" : g.id === "gemini" ? "Gemini" : g.title;
       const card = el("article", undefined, "quota-card");
       const known = g.status === "snapshot" || g.status === "historical";
       const state = g.status === "snapshot" ? "最近核验快照" : g.status === "historical" ? "历史读数 · 当前未知" : "额度未知";
@@ -247,7 +247,10 @@ async function loadQuotaCenter() {
         const value = known && Number.isFinite(m.value)
           ? m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(2)
           : "未知";
-        dl.append(el("dt", m.label), el("dd", value));
+        const reset = known && m.reset_at
+          ? " · 重置 " + new Date(m.reset_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
+          : "";
+        dl.append(el("dt", m.label), el("dd", value + reset));
       }
       const when = g.checked_at ? " · " + new Date(g.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
       card.append(
@@ -673,7 +676,7 @@ const HUMAN_TASK_STATUS = {
 
 const HUMAN_POOL_NAMES = {
   gemini: "Gemini 订阅",
-  work_codex: "ChatGPT",
+  work_codex: "Codex",
   deepseek: "DeepSeek 按量钱包",
   claude: "Claude 订阅池（本周暂停）",
 };

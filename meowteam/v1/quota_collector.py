@@ -29,6 +29,7 @@ from ..quota_center import (
     _trusted_source,
     _valid_metric_value,
     _verify_signature,
+    matches_quota_binding,
     sign_observation,
     update_signed_pool_observation,
 )
@@ -49,6 +50,7 @@ MAX_DEEPSEEK_RESPONSE_BYTES = 65536
 
 POOL_IDENTITY_EXPECTATIONS: dict[str, tuple[str, str]] = {
     "gemini": ("google_ai_pro", "antigravity"),
+    "antigravity_claude_gpt": ("google_ai_pro", "antigravity"),
     "work_codex": ("openai_plus", "chatgpt"),
     "deepseek": ("deepseek_api", "deepseek_harness"),
 }
@@ -379,6 +381,7 @@ def validate_pool_snapshot_row(
     collector_secret: bytes | None,
     now_ts: float,
     expected_account_ref: str | None = None,
+    require_attested_identity: bool = False,
     low_threshold_pct: float = 20.0,
     low_threshold_cny: float = 5.0,
 ) -> dict[str, Any]:
@@ -439,6 +442,8 @@ def validate_pool_snapshot_row(
             "code": "QUOTA_POOL_MISMATCH",
             "detail": "signed snapshot missing non-empty account_ref",
         }
+    if require_attested_identity and not matches_quota_binding(pool_id, row, expected_account_ref):
+        return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": "missing verified quota account binding"}
     if expected_account_ref and account_ref != expected_account_ref.strip():
         return {
             "ok": False,
@@ -472,6 +477,13 @@ def validate_pool_snapshot_row(
         snapshot_expires_ts = min(exp_ts, max_allowed_exp)
     else:
         snapshot_expires_ts = max_allowed_exp
+
+    if require_attested_identity:
+        for field in ("five_hour_reset_at", "weekly_reset_at"):
+            reset = _parse_iso(row.get(field))
+            if reset is None:
+                return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"missing {field}"}
+            snapshot_expires_ts = min(snapshot_expires_ts, reset.timestamp())
 
     # 4. DeepSeek collector error / is_available flag checks & required metric fields validation
     if pool_id == DEEPSEEK_POOL_ID:
@@ -572,6 +584,7 @@ def read_and_validate_pool_snapshot(
     collector_secret: bytes | None,
     now_ts: float,
     expected_account_ref: str | None = None,
+    require_attested_identity: bool = False,
     low_threshold_pct: float = 20.0,
     low_threshold_cny: float = 5.0,
 ) -> dict[str, Any]:
@@ -589,6 +602,7 @@ def read_and_validate_pool_snapshot(
         collector_secret=collector_secret,
         now_ts=now_ts,
         expected_account_ref=expected_account_ref,
+        require_attested_identity=require_attested_identity,
         low_threshold_pct=low_threshold_pct,
         low_threshold_cny=low_threshold_cny,
     )

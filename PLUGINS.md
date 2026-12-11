@@ -98,3 +98,14 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 ```
 
 端到端测试会启动实际本地 HTTP 平台和独立 MCP 子进程。它以合成内容检验协调员派单、Codex 领取、请示、恢复、提交、验收和越权拦截。部署验收还需从真实 Harness、Antigravity 及 Dot 分别调用工具，并查证相应事件来源。
+
+## 本机 Codex 额度采集
+
+通过 `python -m scripts.collect_codex_quota --secret-file <受保护的采集签名文件> --identify`
+在本机取得不含原始身份信息的账户引用。Owner 确认账号后，在工作台服务和采集器的进程环境中配置相同的
+`MEOW_QUOTA_WORK_CODEX_ACCOUNT_REF`。采集时用 `--observations <本机额度快照文件>`
+替换 `--identify`。加载正式工作台时，没有可信账户绑定的额度组显示为未知。此路径仅用于 Codex Plus 的
+5 小时和每周窗口，不更新其他 ChatGPT 产品或 Dot 的额度。签名文件仅交给本机可信采集器。
+
+DeepSeek 钱包查询结果可以用于余额核对。放行 DSH 任务还需证明钱包和任务执行账号归属一致。
+Antigravity 的 Gemini 与 Claude/GPT 分别使用独立共享池，等待可验证的本机数据源。
