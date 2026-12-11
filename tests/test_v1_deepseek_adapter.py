@@ -748,7 +748,8 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
     def test_wake_readiness_probe_mjs_parses_structured_trigger_and_rejects_effort(self) -> None:
         probe = Path(__file__).resolve().parents[1] / "integrations" / "deepseek" / "wake-readiness-probe.mjs"
         script = (
-            f"import {{ parseTriggerPayload }} from {json.dumps(probe.as_uri())};\n"
+            f"import {{ apply, parseTriggerPayload }} from {json.dumps(probe.as_uri())};\n"
+            "apply(new Proxy({}, {get() { throw new Error('disabled plugin accessed a live API'); }}));\n"
             "const a = parseTriggerPayload('0123456789abcdef0123456789abcdef');\n"
             "const b = parseTriggerPayload(JSON.stringify({task_id:'0123456789abcdef0123456789abcdef', attempt_id:'att-1', effort:'high'}));\n"
             "const c = parseTriggerPayload(JSON.stringify({task_id:'0123456789abcdef0123456789abcdef', attempt_id:'att-2', provider:'deepseek-account', model:'deepseek-flash'}));\n"

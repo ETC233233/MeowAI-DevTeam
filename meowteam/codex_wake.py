@@ -8,7 +8,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -194,39 +193,7 @@ def main(argv=None):
     if not args.enable:
         print("Codex canary disabled.")
         return 0
-    if os.name != "nt":
-        parser.error("the canary requires Windows")
-    if args.task_id is None or not TASK_ID.fullmatch(args.task_id):
-        parser.error("--task-id must contain exactly 32 lowercase hex characters")
-    exe = args.codex_exe
-    if exe is None or not exe.is_absolute() or exe.name.lower() != "codex.exe":
-        parser.error("--codex-exe must identify the absolute bundled codex.exe path")
-    try:
-        exe = exe.resolve(strict=True)
-    except OSError:
-        parser.error("bundled executable is unavailable")
-    if not exe.is_file() or exe.name.lower() != "codex.exe" or not PROJECT.is_dir():
-        parser.error("bundled executable or fixed project directory is unavailable")
-    token = os.environ.get(TOKEN_NAME, "")
-    if not TOKEN.fullmatch(token):
-        parser.error(f"set {TOKEN_NAME} to the scoped Codex bridge token")
-    try:
-        asyncio.run(check_target(args.task_id, token))
-        state = launch(exe, args.task_id, token, STATE_FILE)
-    except PreflightError as exc:
-        print(f"Canary blocked. {exc}", file=sys.stderr)
-        return 1
-    except (OSError, sqlite3.Error):
-        print("Canary stopped. Local state or launch setup failed.", file=sys.stderr)
-        return 1
-
-    messages = {
-        "suppressed": "Existing launch record. Relaunch suppressed.",
-        "uncertain": "Child outcome uncertain. Relaunch suppressed.",
-        "child_exited": "Child exited successfully. Check the exact task audit to confirm claim.",
-    }
-    print(messages[state])
-    return 0 if state == "child_exited" else 1
+    parser.error("Codex 自动唤醒缺少受控执行授权，已关闭")
 
 
 if __name__ == "__main__":

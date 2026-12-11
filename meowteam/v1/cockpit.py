@@ -1308,18 +1308,8 @@ class LiveAntigravityDriver:
         model: str | None = None,
         title: str | None = None,
     ) -> dict[str, Any]:
-        args = ["new-conversation"]
-        if model:
-            args.append(f"--model={model}")
-        if title:
-            args.append(f"--title={title}")
-        args.append(prompt)
-        proc = self._base._run(*args)
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", combined, re.I)
-        if not m:
-            raise EngineError(502, "UNAVAILABLE", f"agentapi new-conversation returned no conversation_id: {combined[:240]}")
-        return {"conversation_id": m.group(0), "stdout": combined.strip()}
+        raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                          "Antigravity 新会话需要受控执行授权和可验证的额度上限")
 
 
 class CockpitService:

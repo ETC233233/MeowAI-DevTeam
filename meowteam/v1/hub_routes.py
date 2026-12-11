@@ -385,9 +385,17 @@ def build_v1_engine_routes(
         ).strip().startswith("deepseek_harness_")
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
 
-        if is_deepseek and active_dsh_adapter is not None:
+        if is_deepseek and active_dsh_adapter is None:
+            engine.fail_attempt(
+                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                reason="managed DeepSeek adapter unavailable", source="orchestrator",
+            )
+            raise Problem(503, "DeepSeek 派单需要启用受额度门禁管理的执行适配器")
+
+        if is_deepseek:
             task = engine.get_task(body.task_id)
             prepared_wt_path: str | None = None
+            launch_started = False
             try:
                 if orchestrator is not None:
                     wt_info = await asyncio.to_thread(
@@ -435,6 +443,7 @@ def build_v1_engine_routes(
                     else (attempt.get("effort") or body.effort)
                 )
 
+                launch_started = True
                 dsh_res = await asyncio.to_thread(
                     active_dsh_adapter.trigger_attempt,
                     task_id=task["task_id"],
@@ -468,7 +477,7 @@ def build_v1_engine_routes(
                     )
                     status_code = (
                         403
-                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED")
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
                         else 409
                     )
                     return JSONResponse(
@@ -535,18 +544,10 @@ def build_v1_engine_routes(
                             },
                             source="deepseek_adapter",
                         )
-                elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN"):
-                    result["report"] = engine.receive_client_report(
-                        task_id=task["task_id"],
+                elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                    engine.hold_uncertain_dispatch(
                         attempt_id=attempt["attempt_id"],
                         dispatch_id=attempt["dispatch_id"],
-                        report_id=report_id,
-                        event_type="PROGRESS",
-                        payload={
-                            "entrypoint": entrypoint,
-                            "outcome": outcome,
-                            "budget_state": dsh_res.get("budget_state") or "",
-                        },
                         source="deepseek_adapter",
                     )
                 else:
@@ -583,7 +584,14 @@ def build_v1_engine_routes(
                     **dsh_res,
                 }
                 return JSONResponse(result, status_code=201)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if launch_started:
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="deepseek_adapter",
+                    )
+                    raise
                 if prepared_wt_path and orchestrator is not None:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,

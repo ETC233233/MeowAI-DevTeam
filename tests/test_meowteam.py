@@ -114,17 +114,22 @@ class ApiTest(unittest.TestCase):
             outcome_url = "/api/v1/agent" + url.removeprefix("/api/v1") + "/outcome"
             self.assertEqual(client.get(url, headers=wrong_agent).status_code, 404)
             self.assertEqual(client.get("/api/v1/events", headers=wrong_agent).json()["events"], [])
-            self.assertEqual(client.post(claim_url, headers=wrong_agent).status_code, 204)
-            claim = client.post(claim_url, headers=assigned).json()
-            self.assertEqual(client.post(claim_url, headers=assigned).status_code, 204)
+            self.assertEqual(client.post(claim_url, headers=wrong_agent).status_code, 403)
+            self.assertEqual(client.post(claim_url, headers=assigned).status_code, 403)
+            store = client.app.state.store
+            task_id = url.rsplit("/", 1)[1]
+            _, run_id = store.claim("gemini-neon", 60, runner="bridge", task_id=task_id)
+            claim = {"run_id": run_id}
             ask = {"run_id": claim["run_id"], "outcome": {"kind": "decision_request",
                    "request": {"question": "Which order?", "options": ["A", "B"]}}}
             self.assertEqual(client.post(outcome_url, headers=wrong_agent, json=ask).status_code, 404)
             pending = client.post(outcome_url, headers=assigned, json=ask).json()["pending_decision"]
             decision = {"request_id": pending["request_id"], "answer": "Start with B"}
             self.assertEqual(client.post(url + "/decision", headers=leader, json=decision).status_code, 200)
-            resumed = client.post(claim_url, headers=assigned).json()
-            self.assertEqual(resumed["task"]["decisions"][0]["answer"], "Start with B")
+            self.assertEqual(client.post(claim_url, headers=assigned).status_code, 403)
+            task, resumed_run_id = store.claim("gemini-neon", 60, runner="bridge", task_id=task_id)
+            resumed = {"run_id": resumed_run_id}
+            self.assertEqual(task["decisions"][0]["answer"], "Start with B")
             self.assertEqual(client.post(outcome_url, headers=assigned, json=ask).status_code, 409)
             report = {"run_id": resumed["run_id"], "outcome": {
                 "kind": "report", "summary": "Test report",

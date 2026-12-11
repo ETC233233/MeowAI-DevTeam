@@ -344,7 +344,7 @@ class DeepSeekHarnessAdapter:
         self.budget_gate = budget_gate
         self.dsh_bin = dsh_bin or default_dsh_binary()
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
-        self._runner = runner or subprocess.run
+        self._runner = runner
 
     def _validate_launchable_attempt(
         self,
@@ -612,6 +612,18 @@ class DeepSeekHarnessAdapter:
                 "dispatch_id": dispatch_id,
             }
 
+        if self._runner is None:
+            return {
+                "outcome": "GATE_BLOCKED",
+                "dispatched": False,
+                "gate": {
+                    "allowed": False,
+                    "gate": "execution_admission",
+                    "code": "EXECUTION_ADMISSION_REQUIRED",
+                    "reason": "DeepSeek Harness account and enforceable cost limit are unverified",
+                },
+            }
+
         resolved_effort = (effort or "low").strip().lower()
         # 3. Persistent at-most-once local launch reservation keyed by (task_id, attempt_id) AND dispatch_id
         reserved_local, existing_rec = self.store.reserve(
@@ -661,7 +673,7 @@ class DeepSeekHarnessAdapter:
         reservation_id = str(resv["reservation_id"])
         # If another process/store already reserved or committed this exact dispatch_id in BudgetGate,
         # suppress duplicate launch and NEVER release that pre-existing reservation!
-        if resv.get("reason") == "reservation already exists for this execution":
+        if resv.get("replayed"):
             self.store.delete_unlaunched(task_id=task_id, attempt_id=attempt_id)
             return {
                 "outcome": "SUPPRESSED_DUPLICATE",
@@ -935,12 +947,9 @@ class DeepSeekHarnessAdapter:
                     "budget_reservation_preserved": bool(resv_id),
                 })
             else:
-                # Still active/unknown in engine -> move attempt to RECONCILING via engine, NEVER relaunch & NEVER release budget!
-                with self.engine._tx() as conn:
-                    conn.execute(
-                        "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=? AND status IN ('QUEUED', 'DISPATCHING', 'RUNNING')",
-                        (_utc_now_iso(), aid),
-                    )
+                self.engine.hold_uncertain_dispatch(
+                    attempt_id=aid, dispatch_id=rec["dispatch_id"], source="deepseek_adapter",
+                )
                 updated = self.store.update(
                     task_id=tid,
                     attempt_id=aid,

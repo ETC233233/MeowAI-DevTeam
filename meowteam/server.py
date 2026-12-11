@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
 from .protocol import AGENTS, ROLES, ClaimRequest, Config, Decision, Submission, TaskInput, Verdict
@@ -224,22 +224,9 @@ def build_app(
         return role
 
     async def claim(request):
-        role = bridge_actor(request)
-        body = await payload(request, ClaimRequest, allow_empty=True)
-        work = await asyncio.to_thread(
-            request.app.state.store.claim, role, config.bridge_lease_seconds,
-            runner="bridge", task_id=body.task_id,
-        )
-        if work is None:
-            return Response(status_code=204)
-        selected, run_id = work
-        runner = request.app.state.runner
-        try:
-            prepared = await runner.prepare(selected, run_id)
-        except Exception as exc:
-            await runner.fail(selected, run_id, type(exc).__name__)
-            raise Problem(503, "准备执行环境失败") from exc
-        return JSONResponse({"run_id": run_id, "task": prepared})
+        bridge_actor(request)
+        await payload(request, ClaimRequest, allow_empty=True)
+        raise Problem(403, "旧桥领取无法验证逐任务执行授权，真实任务须经受控 V1 派发")
 
     async def outcome(request):
         role = bridge_actor(request)

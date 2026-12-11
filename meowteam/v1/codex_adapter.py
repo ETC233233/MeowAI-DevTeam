@@ -336,7 +336,7 @@ class CodexCliAdapter:
         self.store = state_store
         self.codex_exe = Path(codex_exe) if codex_exe is not None else find_bundled_codex_exe()
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
-        self._runner = runner or subprocess.run
+        self._runner = runner
 
     def _verify_engine_override(
         self,
@@ -524,6 +524,9 @@ class CodexCliAdapter:
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
+        if self._runner is None:
+            raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                              "Codex 自动子进程缺少受控执行授权")
         req_caps: list[str] = ["active_wake", "select_model", "select_effort"]
         req_caps.append("resume_session" if resume_thread_id.strip() else "new_session")
         try:
