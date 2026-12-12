@@ -113,6 +113,11 @@ class V1ReasonInput(StrictModel):
     reason: ShortText
 
 
+class V1ReopenInput(V1ReasonInput):
+    attempt_id: str | None = Field(default=None, min_length=1, max_length=64)
+    commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class V1ParamEvidenceInput(StrictModel):
     dispatch_id: str = Field(min_length=1, max_length=128)
     observed_model: str | None = Field(default=None, max_length=128)
@@ -847,9 +852,11 @@ def build_v1_engine_routes(
     async def reopen_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
         owner_only(bearer, sess)
-        body = await payload(r, V1ReasonInput)
+        body = await payload(r, V1ReopenInput)
         task = engine.reopen_verified_task(
             actor="owner",
+            attempt_id=body.attempt_id,
+            commit_sha=body.commit_sha,
             task_id=r.path_params["task_id"],
             reason=body.reason,
         )

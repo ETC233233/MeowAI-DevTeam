@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
@@ -29,6 +32,8 @@ OWNER_TOKEN = "s105-wiring-owner-token-" + "a" * 24
 def _run_git(repo: Path, *args: str) -> str:
     env = dict(os.environ)
     env.update(
+        GIT_AUTHOR_DATE="2026-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
         GIT_AUTHOR_NAME="MeowAI Test",
         GIT_AUTHOR_EMAIL="test@meowai.local",
         GIT_COMMITTER_NAME="MeowAI Test",
@@ -89,28 +94,32 @@ class S105E2EWiringTests(unittest.TestCase):
         (self.repo / "user_dirty_note.txt").write_text("do not touch\n", encoding="utf-8")
 
         self.v1_db = self.root / "shared_v1.sqlite3"
-        self.shared_engine = V1ControlEngine(self.v1_db)
-        self.addCleanup(self.shared_engine.close)
+        self.brain_dir = self.root / "fixture-brain"
+        self.agentapi = _FakeAgentApi()
+        self._start_services()
         self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
 
-        self.agentapi = _FakeAgentApi()
+    def _start_services(self):
+        self.services = ExitStack()
+        self.addCleanup(self.services.close)
+        self.shared_engine = V1ControlEngine(self.v1_db, agy_brain_dir=self.brain_dir)
+        self.services.callback(self.shared_engine.close)
         self.wt_root = self.root / "worktrees"
         self.ev_root = self.root / "evidence"
-        self.repo_paths = {"meowlauncher": self.repo}
+        self.repo_paths = {"meowlauncher": self.repo, "offline-fixture": self.repo}
 
         self.neon = build_app(
             self.root / "neon-8766",
             Config(mode="bridge"),
             port=8766,
             v1_engine=self.shared_engine,
+            brain_dir=self.brain_dir,
             agentapi_client=self.agentapi,
             repo_paths=self.repo_paths,
             worktrees_root=self.wt_root,
             evidence_root=self.ev_root,
         )
-        cm = TestClient(self.neon)
-        cm.__enter__()
-        self.addCleanup(cm.__exit__, None, None, None)
+        self.bridge = self.services.enter_context(TestClient(self.neon, base_url="http://127.0.0.1:8766"))
 
         async def disp(req: httpx.Request):
             async with httpx.AsyncClient(
@@ -131,16 +140,18 @@ class S105E2EWiringTests(unittest.TestCase):
             require_default_leader=False,
             v1_db_path=self.v1_db,
             owner_token=OWNER_TOKEN,
+            cockpit_brain_dir=self.brain_dir,
+            collector_secret=b"offline-test-collector-key-only-not-live",
             repo_paths=self.repo_paths,
             worktrees_root=self.wt_root,
             evidence_root=self.ev_root,
         )
         self.hub = TestClient(self.hub_app, base_url=ORIGIN)
-        self.addCleanup(self.hub.close)
+        self.services.callback(self.hub.close)
         for attr in ("gate", "org", "v1_engine"):
             obj = getattr(self.hub_app.state, attr, None)
             if obj is not None:
-                self.addCleanup(obj.close)
+                self.services.callback(obj.close)
 
     def _login(self, code: str) -> dict[str, str]:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -282,6 +293,234 @@ class S105E2EWiringTests(unittest.TestCase):
 
         # Original user repo remained untouched (only our initial user_dirty_note.txt)
         self.assertEqual(_run_git(self.repo, "status", "--porcelain"), "?? user_dirty_note.txt")
+
+    def _post(self, route, body, status=200, key=None):
+        headers = {"Origin": ORIGIN, "Authorization": f"Bearer {OWNER_TOKEN}"}
+        if key:
+            headers["Idempotency-Key"] = key
+        response = self.hub.post("/api/v1/engine/" + route, headers=headers, json=body)
+        self.assertEqual(response.status_code, status, route + ": " + str(response.json().get("code")))
+        return response.json()
+
+    def _fixture_task(self):
+        task = self._post("tasks", dict(objective="result.txt must contain green", repo_ref="offline-fixture",
+                                        base_sha=self.base_sha, verify_cmd_id="test_resource_filters"), 201)
+        self.tid = task["task_id"]
+        self.plan_req = dict(task_id=self.tid, mode="weighted", kind="regression_test")
+
+    def _preview(self, **opts):
+        return self._post("team/preview", dict(self.plan_req, **opts))
+
+    def _selection(self, plan):
+        self.assertFalse(plan["blockers"] + plan["runtime"])
+        return dict(self.plan_req, selected_model=plan["model"], selected_reviewer=plan["reviewer"],
+                    revision=plan["revision"])
+
+    @contextmanager
+    def _reserve_roster(self):
+        # Additional candidates exist ONLY in the preview registry, never on the test bridge.
+        reg = self.hub_app.state.v1_engine.profiles
+        profiles = {mid: replace(reg.get(template), model_id=mid, pool="fixture-reserve")
+                    for mid, template in (("reserve-dev", "gemini-neon"), ("reserve-qa", "gemini-hydrogen"))}
+        self.shared_engine.set_pool_state(pool_id="fixture-reserve", availability="AVAILABLE")
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(reg._profiles, profiles))
+            stack.enter_context(patch.object(reg, "active_route_models", reg.active_route_models + tuple(profiles)))
+            stack.enter_context(patch.object(reg, "qa_route_models", reg.qa_route_models + ("reserve-qa",)))
+            yield
+
+    def _dispatch(self, key, *, sha=None, replay=False):
+        body = dict(task_id=self.tid, model="gemini-hydrogen" if sha else "gemini-neon",
+                    effort="medium" if sha else "high",
+                    conversation_id="conv-offline-qa" if sha else "conv-offline-dev")
+        if sha:
+            body["target_commit_sha"] = sha
+        if not replay:
+            body["selection"] = self._selection(self._preview())
+        return self._post("qa/dispatch" if sha else "dispatch", body, 200 if replay else 201, key)
+
+    def _report(self, data, event, sha, *, status=200, token=None, direct=False):
+        attempt, bridge = data["attempt"], data["bridge_dispatch"]
+        payload = {"summary": "offline fixture: " + event}
+        if event.startswith("QA_"):
+            payload.update(checked_sha=sha, verdict=event[3:])
+        body = dict(task_id=self.tid, attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                    session_id=bridge["session"]["session_id"], report_id="report-" + attempt["dispatch_id"],
+                    event_type=event, commit_sha=sha, payload=payload)
+        if direct:
+            return self._post("reports", body, status)
+        headers = {"Origin": "http://127.0.0.1:8766", "X-Session-Token": token or bridge["session_token"]}
+        report = self.bridge.post("/api/v1/bridge/report", headers=headers, json=body)
+        self.assertEqual(report.status_code, status, str(report.json().get("code")))
+        return report.json()
+
+    def _candidate(self, key, value):
+        dev = self._dispatch(key)
+        work = Path(dev["attempt"]["workspace_path"])
+        (work / "result.txt").write_text(value, encoding="utf8")
+        _run_git(work, "add", "result.txt")
+        _run_git(work, "commit", "-m", "fixture: " + value)
+        sha = _run_git(work, "rev-parse", "HEAD")
+        report = self._report(dev, "SUBMITTED", sha)
+        self.assertEqual(report["verification"]["task_status"], "VERIFIED")
+        self.assertTrue(Path(report["verification"]["evidence_ref"]).is_file())
+        self.assertEqual(self._report(dev, "SUBMITTED", sha)["status"], "DUPLICATE")
+        return dev, sha
+
+    def _constraints(self):
+        return self.shared_engine.review_constraints(self.shared_engine.get_task(self.tid))
+
+    def _approval_denied(self, code, actor="owner"):
+        task = self.shared_engine.get_task(self.tid)
+        sha = task["verified_commit_sha"]
+        with self.assertRaises(EngineError) as err:
+            self.shared_engine.approve_merge(actor=actor, task_id=self.tid, attempt_id=task["verified_attempt_id"],
+                                             commit_sha=sha, evidence_ref=task["verified_evidence_ref"], merged_sha=sha)
+        self.assertEqual(err.exception.code, code)
+
+    def _review(self, key, dev, sha, verdict):
+        qa = self._dispatch(key, sha=sha)
+        self.assertNotEqual(qa["attempt"]["model_id"], dev["attempt"]["model_id"])
+        for field in ("session_id", "external_session_ref"):
+            self.assertNotEqual(qa["bridge_dispatch"]["session"][field], dev["bridge_dispatch"]["session"][field])
+        work = Path(qa["attempt"]["workspace_path"])
+        self.assertNotEqual(work, Path(dev["attempt"]["workspace_path"]))
+        self.assertEqual(_run_git(work, "rev-parse", "HEAD"), sha)
+        self.assertEqual(_run_git(work, "status", "--porcelain"), "")
+        event = "QA_PASSED" if _run_git(work, "show", "HEAD:result.txt") == "green" else "QA_FAILED"
+        self.assertEqual(event, verdict)
+        self._approval_denied("ATTEMPT_IN_FLIGHT")
+        self._report(qa, "SUBMITTED", sha, status=403)
+        self._report(qa, event, self.base_sha, status=409)
+        self._report(qa, event, sha, status=401, token=dev["bridge_dispatch"]["session_token"])
+        self._report(qa, event, sha, status=202)  # not evidence until the dispatch-scoped record exists
+        self.assertFalse(self._constraints()["rejected"] or self._constraints()["passed"])
+        log = self.brain_dir / "conv-offline-qa" / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf8") as stream:
+            for record in (dict(type="SYSTEM_MESSAGE", content="dispatch_id=" + qa["attempt"]["dispatch_id"]),
+                           dict(type="PLANNER_RESPONSE", model="gemini-4-hydrogen-medium")):
+                stream.write(json.dumps(record) + "\n")
+        self._report(qa, event, sha, status=403, direct=True)  # control bearer is not a QA session
+        self.assertEqual(self._report(qa, event, sha)["status"], "RECORDED")
+        self.assertEqual(self._report(qa, event, sha)["status"], "DUPLICATE")
+        return qa
+
+    def test_shared_pool_and_rework_loop(self):
+        self._fixture_task()
+        initial = self._preview()
+        self.assertEqual((initial["model"], initial["reviewer"]), ("gemini-neon", "gemini-hydrogen"))
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="EXHAUSTED")
+        paused = self._preview()
+        self.assertTrue(paused["blockers"])
+        self.assertFalse(paused["model"] or paused["reviewer"])
+        for role in ("execute", "qa"):
+            for row in paused["roster"]["queues"][role]:
+                if row["id"] in ("gemini-neon", "gemini-hydrogen"):
+                    self.assertIn("额度未就绪", row["skip"])
+        self._post("dispatch", dict(task_id=self.tid, model=initial["model"], conversation_id="conv-offline-dev",
+                                    selection=self._selection(initial)), 409, "offline-stale")
+        with self._reserve_roster():
+            alternate = self._preview()
+            self.assertFalse(alternate["blockers"])
+            self.assertEqual((alternate["model"], alternate["reviewer"]), ("reserve-dev", "reserve-qa"))
+            no_qa = self._preview(weights={"reserve-qa": dict(leader=0, execute=100, qa=0)})
+            self.assertTrue(no_qa["blockers"])
+            self.assertFalse(no_qa["model"] or no_qa["reviewer"])
+        self.assertFalse(self.shared_engine.list_attempts() or self.agentapi.sent)
+
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        first, red = self._candidate("offline-dev-01", "red")
+        self._post("qa/dispatch", dict(task_id=self.tid, model="gemini-hydrogen", target_commit_sha=red,
+                                       conversation_id="conv-offline-dev"), 403, "offline-self")
+        self._review("offline-qa-01", first, red, "QA_FAILED")
+        self.assertTrue(self._constraints()["rejected"])
+        self._approval_denied("QA_REJECTED")
+        self.assertTrue(self._preview()["blockers"])
+        self._post("qa/dispatch", dict(task_id=self.tid, model="gemini-hydrogen", target_commit_sha=red,
+                                       conversation_id="conv-offline-qa"), 409, "offline-repeat")
+        reopen = "tasks/" + self.tid + "/reopen"
+        reason = {"reason": "fixture owner returns failed candidate"}
+        self._post(reopen, reason, 409)
+        reason.update(attempt_id=first["attempt"]["attempt_id"], commit_sha=red)
+        self._post(reopen, dict(reason, commit_sha=self.base_sha), 409)
+        self.assertEqual(self._post(reopen, reason)["status"], "OPEN")
+        self.services.close()
+        self._start_services()
+        self._post(reopen, reason, 409)
+        self.assertEqual(self._dispatch("offline-dev-01", replay=True)["outcome"], "ALREADY_ACCEPTED")
+        self.assertEqual(len(self.agentapi.sent), 2)
+        self.assertEqual(self._constraints()["executor"], "gemini-neon")
+        self.assertTrue(self._preview(weights={"gemini-neon": dict(leader=0, execute=0, qa=0)})["blockers"])
+        with self.assertRaises(EngineError) as err:
+            self.shared_engine.dispatch_attempt(actor="owner", task_id=self.tid,
+                                                dispatch_id="offline-other-model", model="gemini-hydrogen")
+        self.assertEqual(err.exception.code, "REWORK_EXECUTOR_MISMATCH")
+
+        second, green = self._candidate("offline-dev-02", "green")
+        self.assertNotEqual(red, green)
+        self.assertNotEqual(first["attempt"]["attempt_id"], second["attempt"]["attempt_id"])
+        self.assertEqual(first["attempt"]["model_id"], second["attempt"]["model_id"])
+        self.assertEqual(first["bridge_dispatch"]["session"]["external_session_ref"],
+                         second["bridge_dispatch"]["session"]["external_session_ref"])
+        self._post("qa/dispatch", dict(task_id=self.tid, model="gemini-hydrogen", target_commit_sha=red,
+                                       conversation_id="conv-offline-qa"), 409, "offline-stale-review")
+        self._approval_denied("QA_REQUIRED")
+        self._review("offline-qa-02", second, green, "QA_PASSED")
+        self.services.close()
+        self._start_services()
+        self.assertEqual(self._dispatch("offline-qa-02", sha=green, replay=True)["outcome"], "ALREADY_ACCEPTED")
+        self._post(reopen, reason, 409)  # replay after a new candidate must NOT invalidate it
+        self.assertTrue(self._constraints()["passed"])
+        self.assertFalse(self._constraints()["rejected"])
+        self._approval_denied("AUTH_FAILED", actor="leader")
+        task = self.shared_engine.get_task(self.tid)
+        self.assertEqual((task["status"], task["verified_commit_sha"]), ("VERIFIED", green))
+        self.assertIsNone(task["active_attempt_id"])
+        attempts = self.shared_engine.list_attempts(task_id=self.tid)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(len({a["dispatch_id"] for a in attempts}), 4)
+        self.assertEqual(len(self.agentapi.sent), 4)
+        events = [e["event_type"] for e in self.shared_engine.list_events(task_id=self.tid)]
+        for event, expected in (("task.reopened", 1), ("qa.failed", 1), ("qa.passed", 1),
+                                ("attempt.dispatched", 2), ("qa.dispatched", 2)):
+            self.assertEqual(events.count(event), expected, event)
+        self.assertEqual(_run_git(self.repo, "status", "--porcelain"), "?? user_dirty_note.txt")
+        for attempt in sorted(attempts, key=lambda row: row["dispatch_id"]):
+            print("OFFLINE:", *(f"{k}={attempt[k]}" for k in (
+                "task_id", "attempt_id", "dispatch_id", "session_id", "model_id", "status", "commit_sha"
+            )))
+        print(f"OFFLINE: task={self.tid} QA_FAILED={red} OWNER_REOPEN=1 QA_PASSED={green} "
+              "attempts=4 dispatches=4 status=VERIFIED real_suppliers=0")
+
+    def test_ambiguous_start_freezes_reserve_selection_even_after_restart(self):
+        self._fixture_task()
+        attempt = self.shared_engine.dispatch_attempt(actor="owner", task_id=self.tid,
+                                                       dispatch_id="offline-uncertain")["attempt"]
+        self.shared_engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"],
+                                                   dispatch_id=attempt["dispatch_id"], source="offline")
+        self.services.close()
+        self._start_services()
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="EXHAUSTED")
+        with self._reserve_roster():
+            plan = self._preview()
+            self.assertTrue(plan["blockers"])
+            self.assertFalse(plan["model"] or plan["reviewer"])
+        self.assertEqual(self.shared_engine.get_attempt(attempt["attempt_id"])["status"], "RECONCILING")
+        self.assertEqual(len(self.shared_engine.list_attempts(task_id=self.tid)), 1)
+        self.assertFalse(self.agentapi.sent)
+
+    def test_qa_transport_failure_is_not_a_negative_verdict(self):
+        self._fixture_task()
+        _, sha = self._candidate("offline-transport-dev", "green")
+        self.agentapi.fail_send = True
+        self._post("qa/dispatch", dict(task_id=self.tid, model="gemini-hydrogen", target_commit_sha=sha,
+                                       conversation_id="conv-offline-qa"), 503, "offline-transport-qa")
+        constraints = self._constraints()
+        self.assertTrue(constraints["started"])
+        self.assertFalse(constraints["passed"] or constraints["rejected"] or constraints["executor"])
+        self._approval_denied("QA_REQUIRED")
+        self.assertEqual(len(self.agentapi.sent), 1)
 
     def test_failed_bridge_dispatch_cleans_up_worktree_and_releases_slot(self) -> None:
         sess = self._login("s105-wire-otp-0002")

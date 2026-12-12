@@ -779,6 +779,33 @@ class V1ControlEngine:
 
     # ------------------------------------------------------------ Dispatch & Lease
 
+    def review_constraints(self, task) -> dict:
+        """Only a scoped reviewer verdict can require rework. No new queue or launch authority."""
+        with self._lock:
+            prior = self._conn.execute(
+                "SELECT payload_summary FROM events WHERE task_id=? AND event_type='task.reopened' "
+                "ORDER BY seq DESC LIMIT 1", (task["task_id"],),
+            ).fetchone()
+            executor = json.loads(prior[0]).get("rework_executor") if prior else None
+            rejected = passed = started = False
+            if task["verified_attempt_id"]:
+                rows = self._conn.execute(
+                    "SELECT e.event_type,e.payload_summary FROM events e "
+                    "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
+                    "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
+                    "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
+                    (task["task_id"], task["verified_commit_sha"]),
+                ).fetchall()
+                for event, payload in rows:
+                    if event == "qa.dispatched":
+                        started, passed = True, False
+                        continue
+                    reviewed = json.loads(payload).get("model_verification", {}).get("reviewed_attempt_id")
+                    if reviewed:
+                        rejected |= event == "qa.failed"
+                        passed |= event == "qa.passed" and reviewed == task["verified_attempt_id"]
+        return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
+
     def dispatch_attempt(
         self,
         *,
@@ -865,6 +892,8 @@ class V1ControlEngine:
                     reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
                 elif task_row["status"] != "OPEN":
                     reject_info = (409, "TASK_NOT_OPEN", f"task status is {task_row['status']}, cannot dispatch")
+                elif self.review_constraints(task_row)["executor"] not in (None, profile.model_id):
+                    reject_info = (409, "REWORK_EXECUTOR_MISMATCH", "rework must return to the original executor")
                 elif int(task_row["dispatch_frozen"]) == 1:
                     reject_info = (409, "DISPATCH_FROZEN", task_row["freeze_reason"] or "historical task dispatch is frozen")
                 elif task_row["active_attempt_id"] is not None:
@@ -1096,6 +1125,12 @@ class V1ControlEngine:
                     reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
                 elif not effective_sha:
                     reject_info = (422, "INVALID_REQUEST", "QA review requires target_commit_sha (or task verified_commit_sha/base_sha)")
+                elif task_row["verified_attempt_id"] and effective_sha != task_row["verified_commit_sha"]:
+                    reject_info = (409, "QA_SHA_MISMATCH", "review must target the current verified SHA")
+                elif (review := self.review_constraints(task_row))["rejected"]:
+                    reject_info = (409, "QA_REJECTED", "this SHA was rejected; return it for rework")
+                elif not task_row["verified_attempt_id"] and review["executor"]:
+                    reject_info = (409, "REWORK_REQUIRED", "rework requires a new verified candidate before review")
                 elif task_row["status"] not in ("OPEN", "VERIFIED"):
                     reject_info = (409, "INVALID_STATE", f"task status is {task_row['status']}, cannot run QA review")
                 elif int(task_row["dispatch_frozen"]) == 1:
@@ -1487,6 +1522,11 @@ class V1ControlEngine:
                 if reject_info is None:
                     if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                         reject_info = (409, "INVALID_STATE", f"attempt already terminal: {att['status']}")
+                    elif ev_type == "SUBMITTED" and conn.execute(
+                        "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                        "AND event_type='qa.dispatched'", (task_id, attempt_id, dispatch_id),
+                    ).fetchone():
+                        reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "read-only QA cannot submit a candidate")
                     elif ev_type == "SUBMITTED":
                         sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
                         if not sha:
@@ -1562,7 +1602,28 @@ class V1ControlEngine:
                                     if bound_sid
                                     else None
                                 )
-                                if srow is None or not str(srow["external_session_ref"] or "").strip():
+                                candidate = conn.execute(
+                                    "SELECT t.active_attempt_id,t.verified_commit_sha,a.attempt_id,a.model_id,"
+                                    "s.external_session_ref FROM tasks t JOIN attempts a ON a.attempt_id=t.verified_attempt_id "
+                                    "LEFT JOIN sessions s ON s.session_id=a.session_id WHERE t.task_id=?", (task_id,),
+                                ).fetchone()
+                                if candidate and (
+                                    not srow or source != "antigravity-8766" or srow["adapter_id"] != source
+                                    or not session_id or session_id != att["session_id"]
+                                    or srow["status"] != "ACTIVE" or srow["trust_level"] not in ("L2", "L3")
+                                    or not srow["session_token_hash"] or (srow["token_expires_at"] or 0) <= now
+                                    or srow["requested_model"] != expected_family or not candidate["external_session_ref"]
+                                    or not srow["external_session_ref"]
+                                    or srow["external_session_ref"] == candidate["external_session_ref"]
+                                    or candidate["model_id"] == expected_family or candidate["active_attempt_id"] != attempt_id
+                                    or candidate["verified_commit_sha"] != reported_sha or reported_sha != expected_sha
+                                    or not conn.execute(
+                                        "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                                        "AND event_type='qa.dispatched'", (task_id, attempt_id, dispatch_id),
+                                    ).fetchone()
+                                ):
+                                    reject_info = (403, "SESSION_MISMATCH", "current candidate requires distinct bound QA")
+                                elif srow is None or not str(srow["external_session_ref"] or "").strip():
                                     reject_info = (
                                         403,
                                         "SESSION_MISMATCH",
@@ -1651,6 +1712,8 @@ class V1ControlEngine:
                                             "family_matched": True,
                                             "effort_deviation": effort_deviation,
                                         }
+                                        if candidate:
+                                            qa_model_verification["reviewed_attempt_id"] = candidate["attempt_id"]
                                         param_st = "DEVIATED" if effort_deviation else "MATCHED"
                                         obs_m_val = str(obs.get("primary_model") or "UNKNOWN")
                                         obs_e_val = str(obs.get("primary_effort") or "UNKNOWN")
@@ -2063,6 +2126,12 @@ class V1ControlEngine:
                 or task["verified_evidence_ref"] != evidence_ref
             ):
                 reject_info = (409, "STALE_APPROVAL", "approval binding does not match latest verified attempt/SHA/evidence")
+            elif task["active_attempt_id"]:
+                reject_info = (409, "ATTEMPT_IN_FLIGHT", "review has not completed")
+            elif (review := self.review_constraints(task))["rejected"]:
+                reject_info = (409, "QA_REJECTED", "independent reviewer rejected this SHA")
+            elif (review["started"] or review["executor"]) and not review["passed"]:
+                reject_info = (409, "QA_REQUIRED", "independent review of the current candidate is incomplete")
             else:
                 approval_id = uuid4().hex
                 conn.execute(
@@ -2210,7 +2279,10 @@ class V1ControlEngine:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
-    def reopen_verified_task(self, *, actor: str, task_id: str, reason: str) -> dict[str, Any]:
+    def reopen_verified_task(
+        self, *, actor: str, task_id: str, reason: str,
+        attempt_id: str | None = None, commit_sha: str | None = None,
+    ) -> dict[str, Any]:
         """Reopen a VERIFIED task to OPEN for a fresh attempt, invalidating prior verification binding."""
         if actor != "owner":
             self._audit_rejection(code="AUTH_FAILED", detail="only owner can reopen verified task", source=actor, task_id=task_id)
@@ -2223,6 +2295,16 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "task not found")
             if task["status"] != "VERIFIED":
                 raise EngineError(409, "INVALID_STATE", f"only VERIFIED tasks can be reopened, got {task['status']}")
+            if task["active_attempt_id"]:
+                raise EngineError(409, "ATTEMPT_IN_FLIGHT", "cannot reopen during an active review")
+            review = self.review_constraints(task)
+            if (review["rejected"] or review["executor"] or attempt_id is not None or commit_sha is not None) and (
+                attempt_id != task["verified_attempt_id"] or commit_sha != task["verified_commit_sha"]
+            ):
+                raise EngineError(409, "STALE_REWORK", "return requires the current verified attempt and SHA")
+            rework_executor = review["executor"] if not review["passed"] else None
+            if review["rejected"]:
+                rework_executor = self.get_attempt(task["verified_attempt_id"])["model_id"]
             conn.execute(
                 """
                 UPDATE tasks
@@ -2244,6 +2326,7 @@ class V1ControlEngine:
                     "reason": clean_reason,
                     "invalidated_attempt_id": task["verified_attempt_id"],
                     "invalidated_commit_sha": task["verified_commit_sha"],
+                    "rework_executor": rework_executor,
                 },
             )
             updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()

@@ -262,13 +262,27 @@ def plan(engine, task, req, proposal=None, leaders=()):
                   "按任务类型、可用额度与独立复核资格筛选，再参考 Terminal-Bench 4.1")
         if chosen and chosen["blockers"]:
             reason = "仅预选，等待额度或空闲名额。 " + reason
+    review = engine.review_constraints(task)
+    returned = review["executor"] if not verified else None
+    if verified and review["rejected"]:
+        blockers.append("独立复核未通过，请由 Owner 退回原执行者修改")
     roster = {}
     if req.mode == "weighted":
-        roster = weighted_plan(candidates, qa, leaders, requested if verified else "")
+        roster = weighted_plan(candidates, qa, leaders, requested if verified else returned or "")
+        unavailable = returned and not any(
+            row["id"] == returned and not row["skip"] for row in roster["queues"]["execute"]
+        )
+        if blockers or unavailable:
+            roster.update(model="", reviewer="", leader="")
         requested, reviewer = roster["model"], roster["reviewer"]
         reason = "保留已验证执行者，按权重选择复核者" if verified else "按岗位权重顺次递补"
         if not reviewer:
             blockers.append("暂无可用独立复核者")
+    if returned:
+        if requested != returned:
+            blockers.append("退回任务须由原执行者修改")
+        else:
+            reason = "退回原执行者，须提交新的候选 SHA"
     if not requested or requested not in by_id:
         blockers.append("当前无可用执行方案")
     elif not verified:
