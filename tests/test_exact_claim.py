@@ -62,12 +62,11 @@ class ExactClaimTests(unittest.IsolatedAsyncioTestCase):
         original_client = httpx.AsyncClient
         with patch("meowteam.mcp_gateway.httpx.AsyncClient", side_effect=lambda **kwargs:
                    original_client(transport=self.transport, **kwargs)):
-            exact = await registered["claim_task"](task_id=second)
-            duplicate = await registered["claim_task"](task_id=second)
-            legacy = await registered["claim_task"]()
-        self.assertEqual(exact["task"]["task_id"], second)
-        self.assertEqual(duplicate, {"claimed": False})
-        self.assertEqual(legacy["task"]["task_id"], first)
+            for args in ({"task_id": second}, {}):
+                with self.assertRaisesRegex(Exception, "旧桥领取"):
+                    await registered["claim_task"](**args)
+        self.assertEqual(self.store.get("codex", first)["attempts"], 0)
+        self.assertEqual(self.store.get("codex", second)["attempts"], 0)
 
     async def test_ineligible_id_never_falls_back(self):
         fallback = self.create()
@@ -75,7 +74,8 @@ class ExactClaimTests(unittest.IsolatedAsyncioTestCase):
         pending = self.create(risk="medium")
         for task_id in (foreign, pending, "0" * 32):
             with self.subTest(task_id=task_id):
-                self.assertEqual((await self.claim(task_id)).status_code, 204)
+                self.assertEqual((await self.claim(task_id)).status_code, 403)
+                self.assertIsNone(self.store.claim("codex", 60, runner="bridge", task_id=task_id))
         self.assertEqual((await self.claim("invalid")).status_code, 422)
         self.app.state.runner.prepare.assert_not_awaited()
         self.assertEqual(self.store.get("codex", fallback)["attempts"], 0)
@@ -92,25 +92,27 @@ class ExactClaimTests(unittest.IsolatedAsyncioTestCase):
             barrier.wait()
             return claim(*args, **kwargs)
 
-        with patch.object(self.store, "claim", side_effect=synchronized_claim):
-            pair = await asyncio.gather(self.claim(target), self.claim(target))
-        self.assertEqual(sorted(response.status_code for response in pair), [200, 204])
-        winner = next(response for response in pair if response.status_code == 200)
-        self.assertEqual(winner.json()["task"]["task_id"], target)
-        self.assertEqual((await self.claim(target)).status_code, 204)
-        self.app.state.runner.prepare.assert_awaited_once()
+        pair = await asyncio.gather(*(
+            asyncio.to_thread(synchronized_claim, "codex", 60, runner="bridge", task_id=target)
+            for _ in range(2)
+        ))
+        self.assertEqual(sum(result is not None for result in pair), 1)
+        result, run_id = next(result for result in pair if result is not None)
+        self.assertEqual(result["task_id"], target)
+        self.assertIsNone(self.store.claim("codex", 60, runner="bridge", task_id=target))
         self.assertEqual(self.store.get("codex", target)["attempts"], 1)
         self.assertEqual(self.store.get("codex", other)["status"], "queued")
         self.assertEqual(self.store.get("codex", other)["attempts"], 0)
         events = self.store.events("codex", 0, 100, target)["events"]
         claims = [event for event in events if event["type"] == "run.claimed"]
-        self.assertEqual([event["payload"]["run_id"] for event in claims], [winner.json()["run_id"]])
+        self.assertEqual([event["payload"]["run_id"] for event in claims], [run_id])
 
     async def test_claude_claim_requires_owner_approval(self):
         target = self.create("claude", complex_engineering=True)
-        self.assertEqual((await self.claim(target, role="claude")).status_code, 204)
+        self.assertIsNone(self.store.claim("claude", 60, runner="bridge", task_id=target))
         self.store.verdict("owner", target, "execution", Verdict(approve=True, reason="approved"))
-        self.assertEqual((await self.claim(target)).status_code, 204)
-        result = await self.claim(target, role="claude")
-        self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json()["task"]["task_id"], target)
+        self.assertIsNone(self.store.claim("codex", 60, runner="bridge", task_id=target))
+        self.assertEqual((await self.claim(target, role="claude")).status_code, 403)
+        result, run_id = self.store.claim("claude", 60, runner="bridge", task_id=target)
+        self.assertEqual(result["task_id"], target)
+        self.assertTrue(run_id)

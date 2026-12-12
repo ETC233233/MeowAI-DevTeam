@@ -68,7 +68,14 @@ class UnifiedGateTests(unittest.TestCase):
             self.addCleanup(cm.__exit__, None, None, None)
         apps = {"127.0.0.1:8766": self.neon, "127.0.0.1:18765": self.ds}
 
+        self.drop_task_receipt = False
+        self.task_sends = 0
+
         async def disp(req: httpx.Request):
+            if req.method == "POST" and req.url.path == "/api/v1/tasks":
+                self.task_sends += 1
+                if self.drop_task_receipt:
+                    return httpx.Response(502, json={"detail": "fixture transport result unknown"})
             base = f"http://{req.url.host}:{req.url.port}"
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=apps[f"{req.url.host}:{req.url.port}"]), base_url=base) as c:
                 return await c.request(req.method, req.url.raw_path.decode(), headers=dict(req.headers), content=req.content)
@@ -126,6 +133,18 @@ class UnifiedGateTests(unittest.TestCase):
         gemini = quotas["budget"]["pools"]["gemini"]
         self.assertGreater(gemini["committed"], 0)
         self.assertEqual(gemini["reserved"], 0)
+
+    def test_unknown_legacy_receipt_holds_budget_and_denies_fresh_key(self):
+        write_snapshot(self.state / "quota-observations.json")
+        sess = self._session()
+        self.drop_task_receipt = True
+        self.assertEqual(self._dispatch(sess).status_code, 502)
+        reserved = self.hub.app.state.gate.list_active_reservations()
+        self.assertEqual(len(reserved), 1)
+        self.assertEqual(self._dispatch(sess).status_code, 409)
+        self.assertEqual(self._dispatch(sess, key="idem-gate-other").status_code, 409)
+        self.assertEqual(self.task_sends, 1)
+        self.assertEqual(self.hub.app.state.gate.list_active_reservations(), reserved)
 
     def test_budget_preflight_endpoint(self):
         write_snapshot(self.state / "quota-observations.json")

@@ -106,19 +106,8 @@ class RealAgentApiClient:
         title: str = "MeowAI Neon Task",
         as_user: bool = False,
     ) -> dict[str, Any]:
-        binary = self._resolve_bin()
-        safe_content = content
-        # Windows .bat/.cmd shims truncate argv strings at embedded newlines via cmd.exe (%*).
-        if binary.lower().endswith((".bat", ".cmd")):
-            safe_content = " | ".join(line.strip() for line in content.splitlines() if line.strip())
-        args = ["send-message"]
-        if as_user:
-            args.append("--as-user")
-        elif title:
-            args.append(f"--title={title}")
-        args.extend([conversation_id, safe_content])
-        proc = self._run(*args)
-        return {"ok": True, "stdout": (proc.stdout or "").strip()}
+        raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                          "Antigravity 发送需要受控执行授权和可验证的额度上限")
 
 
 def _canonical_hash(obj: Any) -> str:
@@ -367,6 +356,9 @@ class NeonBridgeAdapter:
         dispatch_mode: str = "dev",
         target_commit_sha: str = "",
     ) -> dict[str, Any]:
+        if isinstance(self.agentapi, RealAgentApiClient):
+            raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                              "8766 派单缺少可验证的执行授权和额度上限")
         canonical_model = self._resolve_antigravity_model(model)
         mode = (dispatch_mode or "dev").strip().lower()
         if mode not in ("dev", "qa_readonly"):

@@ -1460,6 +1460,12 @@ class V1ControlEngine:
             ).fetchone()
             if att is None:
                 reject_info = (404, "NOT_FOUND", "attempt/task/dispatch triplet not found")
+            elif att["status"] == "RECONCILING" and source == "bridge_client" and conn.execute(
+                "SELECT 1 FROM events WHERE attempt_id=? AND dispatch_id=?"
+                " AND event_type='attempt.dispatch_uncertain' LIMIT 1",
+                (attempt_id, dispatch_id),
+            ).fetchone():
+                reject_info = (409, "DISPATCH_UNCERTAIN", "dispatch requires verified runner reconciliation")
             else:
                 # Duplicate / conflict check on (task_id, attempt_id, dispatch_id, report_id)
                 dup = conn.execute(
@@ -1725,6 +1731,40 @@ class V1ControlEngine:
         raise EngineError(st, cd, dt)
 
     # ---------------------------------------------- Timeout, Cancel & Reconciliation
+
+    def hold_uncertain_dispatch(self, *, attempt_id: str, dispatch_id: str, source: str) -> dict[str, Any]:
+        """Keep the original attempt and worktree occupied until the runner can be reconciled."""
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found")
+            if att["status"] in ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING"):
+                held = conn.execute(
+                    "SELECT 1 FROM events WHERE attempt_id=? AND dispatch_id=?"
+                    " AND event_type='attempt.dispatch_uncertain' LIMIT 1",
+                    (attempt_id, dispatch_id),
+                ).fetchone()
+                if att["status"] == "RECONCILING" and held:
+                    return self._attempt_dict(att)
+                conn.execute(
+                    "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=?",
+                    (self._now_iso(), attempt_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type="attempt.dispatch_uncertain",
+                    source=source,
+                    payload_summary={"previous_status": att["status"]},
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    dispatch_id=dispatch_id,
+                    session_id=att["session_id"],
+                )
+                att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            return self._attempt_dict(att)
 
     def reconcile_timeouts(self) -> list[dict[str, Any]]:
         """Move timed-out DISPATCHING/RUNNING attempts into RECONCILING while retaining slot & dispatch_id."""

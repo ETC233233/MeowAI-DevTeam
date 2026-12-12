@@ -10,12 +10,12 @@ and aligned to origin/main + Issue #11 + PR #12 review (B1, B2, B3):
   Owner-confirmed row exists in `account_bindings` (never self-asserted in observation JSON).
 - Server-side assignee policy: `gemini-hydrogen` (paused) and `codex` (disabled) are
   rejected by server policy regardless of request or preflight parameters.
-- Accounting note: `committed` currently records **estimated reservation units** because
-  `Store.complete()` does not receive real provider token/currency usage and real
-  providers remain `NOT_CONNECTED`.
+- Settlement distinguishes reported actual costs from estimated charges.
+  Historical untyped commit records still count toward caps.
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
@@ -228,8 +228,8 @@ class BudgetGate:
                   estimated_cost: float | None = None, require_approval: bool = False,
                   target_enabled: bool = True) -> dict:
         """Check only, never reserve."""
-        now = float(self._clock())
         with self._transaction():
+            now = float(self._clock())
             result, _approval_id = self._check(
                 assignee=assignee,
                 model=model,
@@ -246,8 +246,8 @@ class BudgetGate:
     def reserve(self, *, assignee: str, model: str = "", execution_id: str,
                 estimated_cost: float | None = None) -> dict:
         """Transactional reservation; idempotent per (assignee, execution_id)."""
-        now = float(self._clock())
         with self._transaction():
+            now = float(self._clock())
             if not execution_id or not isinstance(execution_id, str):
                 observation = {"status": "unknown", "checked_at": None, "source": None, "expires_at": None}
                 result = self._result(
@@ -274,6 +274,10 @@ class BudgetGate:
                 (assignee, execution_id),
             ).fetchone()
             if row is not None and row["state"] in ("reserved", "committed"):
+                if row["model"] != model:
+                    result = self._result(False, "CONFLICT", "execution already reserved for a different model",
+                                          row["pool"], float(row["estimated"]), False, {})
+                    return {**result, "reservation_id": None, "replayed": True}
                 group = self._read_observation(row["pool"], now)
                 observation = self._obs_summary(group)
                 result = self._result(
@@ -281,7 +285,7 @@ class BudgetGate:
                     row["pool"], float(row["estimated"]),
                     self._needs_approval(assignee, False), observation,
                 )
-                return {**result, "reservation_id": row["reservation_id"]}
+                return {**result, "reservation_id": row["reservation_id"], "replayed": True}
 
             result, approval_id = self._check(
                 assignee=assignee,
@@ -318,7 +322,7 @@ class BudgetGate:
                     " estimated, state, created_at, updated_at) VALUES(?,?,?,?,?,?, 'reserved', ?, ?)",
                     (reservation_id, assignee, model, pool, execution_id, estimated, now, now),
                 )
-            return {**result, "reservation_id": reservation_id}
+            return {**result, "reservation_id": reservation_id, "replayed": False}
 
     def commit(self, reservation_id: str, actual_cost: float | None = None) -> dict:
         """Confirm consumption; idempotent for the same reservation."""
@@ -335,16 +339,21 @@ class BudgetGate:
                         "reason": "reservation was released"}
             if row["state"] == "committed":
                 recorded = self._conn.execute(
-                    "SELECT units FROM ledger WHERE reservation_id = ? AND kind = 'commit'"
+                    "SELECT units, kind FROM ledger WHERE reservation_id = ?"
+                    " AND kind IN ('commit', 'commit_actual', 'commit_estimated')"
                     " ORDER BY id DESC LIMIT 1", (reservation_id,)
                 ).fetchone()
-                actual = float(recorded["units"]) if recorded is not None else float(row["estimated"])
-                return {"committed": True, "actual_cost": actual}
+                return {
+                    "committed": True,
+                    "estimated_cost": float(row["estimated"]),
+                    "actual_cost": float(recorded["units"]) if recorded and recorded["kind"] == "commit_actual" else None,
+                }
 
             if actual_cost is None:
                 actual = float(row["estimated"])
             elif (isinstance(actual_cost, bool)
                   or not isinstance(actual_cost, (int, float))
+                  or not math.isfinite(actual_cost)
                   or actual_cost < 0):
                 return {"committed": False, "actual_cost": 0.0, "code": "CONFIG_INVALID",
                         "reason": "actual_cost must be a non-negative number"}
@@ -357,10 +366,11 @@ class BudgetGate:
             )
             self._conn.execute(
                 "INSERT INTO ledger(reservation_id, assignee, pool, units, kind, at)"
-                " VALUES(?,?,?,?, 'commit', ?)",
-                (reservation_id, row["assignee"], row["pool"], actual, now),
+                " VALUES(?,?,?,?,?,?)",
+                (reservation_id, row["assignee"], row["pool"], actual,
+                 "commit_estimated" if actual_cost is None else "commit_actual", now),
             )
-            return {"committed": True, "actual_cost": actual}
+            return {"committed": True, "estimated_cost": float(row["estimated"]), "actual_cost": actual_cost}
 
     def release(self, reservation_id: str, reason: str = "") -> dict:
         """Release a reservation (not executed / failed / orphan). Idempotent."""
@@ -483,20 +493,22 @@ class BudgetGate:
             pools = {}
             for pool in POOLS:
                 cap = float(self.config["daily_cap"][pool])
-                reserved = self._reserved_units(now=now, pool=pool)
+                reserved = self._reserved_units(pool=pool)
                 committed = self._committed_units(now=now, pool=pool)
                 pools[pool] = {
                     "unit": POOL_UNITS[pool],
                     "daily_cap": cap,
                     "reserved": reserved,
                     "committed": committed,
+                    "actual_committed": self._committed_units(now=now, pool=pool, actual=True),
+                    "estimated_or_legacy_committed": self._committed_units(now=now, pool=pool, actual=False),
                     "remaining": max(0.0, cap - reserved - committed),
                 }
             members = {}
             for assignee, default_pool in ASSIGNEE_POOL.items():
                 pool = self._resolve_pool(assignee, now) or default_pool
                 cap = float(self.config["member_daily_cap"])
-                reserved = self._reserved_units(now=now, assignee=assignee)
+                reserved = self._reserved_units(assignee=assignee)
                 committed = self._committed_units(now=now, assignee=assignee)
                 members[assignee] = {
                     "pool": pool,
@@ -507,7 +519,7 @@ class BudgetGate:
                     "remaining": max(0.0, cap - reserved - committed),
                 }
             return {
-                "accounting_mode": "estimated_reservation_units",
+                "accounting_mode": "separate_estimated_and_actual_settlements",
                 "provider_status": "NOT_CONNECTED",
                 "pools": pools,
                 "members": members,
@@ -568,7 +580,7 @@ class BudgetGate:
         cost = self._estimate(pool, estimated_cost)
         if cost is None:
             result = self._result(
-                False, "CONFIG_INVALID", "estimated_cost must be a non-negative number",
+                False, "CONFIG_INVALID", "estimated_cost must be a positive finite number",
                 pool, 0.0, needs_approval, empty_observation,
             )
             return result, None
@@ -634,11 +646,16 @@ class BudgetGate:
             )
             return result, None
 
-        pool_reserved = self._reserved_units(now=now, pool=pool)
-        if pool_reserved + cost > available + _TOLERANCE:
+        pool_reserved = self._reserved_units(pool=pool)
+        spent_since_observation = 0.0
+        if pool == "deepseek":
+            observed_at = datetime.fromisoformat(observation["checked_at"].replace("Z", "+00:00")).timestamp()
+            spent_since_observation = self._settled_units_since(observed_at, pool=pool)
+        if pool_reserved + spent_since_observation + cost > available + _TOLERANCE:
             result = self._result(
                 False, "QUOTA_EXHAUSTED",
-                f"reserved ({pool_reserved}) + estimated ({cost}) exceeds remaining quota {available} for {pool}",
+                f"reserved ({pool_reserved}) + settled after observation ({spent_since_observation}) "
+                f"+ estimated ({cost}) exceeds observed quota {available} for {pool}",
                 pool, cost, needs_approval, observation,
             )
             return result, None
@@ -678,10 +695,10 @@ class BudgetGate:
 
     def _estimate(self, pool: str, estimated_cost):
         if estimated_cost is None:
-            return float(self.config["default_reserve"][pool])
+            estimated_cost = self.config["default_reserve"][pool]
         if isinstance(estimated_cost, bool) or not isinstance(estimated_cost, (int, float)):
             return None
-        if estimated_cost < 0:
+        if not math.isfinite(estimated_cost) or estimated_cost <= 0:
             return None
         return float(estimated_cost)
 
@@ -759,12 +776,9 @@ class BudgetGate:
         ]
         return min(balances) if balances else None
 
-    def _reserved_units(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> float:
-        query = (
-            "SELECT COALESCE(SUM(estimated), 0) FROM reservations"
-            " WHERE state = 'reserved' AND created_at >= ?"
-        )
-        params = [_day_start(now)]
+    def _reserved_units(self, *, pool: str | None = None, assignee: str | None = None) -> float:
+        query = "SELECT COALESCE(SUM(estimated), 0) FROM reservations WHERE state = 'reserved'"
+        params: list[str] = []
         if pool is not None:
             query += " AND pool = ?"
             params.append(pool)
@@ -773,12 +787,21 @@ class BudgetGate:
             params.append(assignee)
         return float(self._conn.execute(query, params).fetchone()[0] or 0.0)
 
-    def _committed_units(self, *, now: float, pool: str | None = None, assignee: str | None = None) -> float:
+    def _committed_units(self, *, now: float, pool: str | None = None, assignee: str | None = None,
+                         actual: bool | None = None) -> float:
+        return self._settled_units_since(_day_start(now), pool=pool, assignee=assignee, actual=actual)
+
+    def _settled_units_since(self, since: float, *, pool: str | None = None, assignee: str | None = None,
+                             actual: bool | None = None) -> float:
         query = (
             "SELECT COALESCE(SUM(units), 0) FROM ledger"
-            " WHERE kind = 'commit' AND at >= ?"
+            " WHERE kind IN ('commit', 'commit_actual', 'commit_estimated') AND at >= ?"
         )
-        params = [_day_start(now)]
+        params: list[float | str] = [since]
+        if actual is True:
+            query += " AND kind = 'commit_actual'"
+        elif actual is False:
+            query += " AND kind IN ('commit', 'commit_estimated')"
         if pool is not None:
             query += " AND pool = ?"
             params.append(pool)
@@ -788,12 +811,12 @@ class BudgetGate:
         return float(self._conn.execute(query, params).fetchone()[0] or 0.0)
 
     def _member_used(self, assignee: str, now: float) -> float:
-        return self._reserved_units(now=now, assignee=assignee) + self._committed_units(
+        return self._reserved_units(assignee=assignee) + self._committed_units(
             now=now, assignee=assignee
         )
 
     def _pool_used(self, pool: str, now: float) -> float:
-        return self._reserved_units(now=now, pool=pool) + self._committed_units(
+        return self._reserved_units(pool=pool) + self._committed_units(
             now=now, pool=pool
         )
 

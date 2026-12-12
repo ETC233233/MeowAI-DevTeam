@@ -176,7 +176,7 @@ class DispatchDedupStore:
             ).fetchone()
             if row is not None:
                 stored_hash, state, status_code, response_json, updated_at, expires_at = row
-                if expires_at <= now:
+                if state == "completed" and expires_at <= now:
                     conn.execute("DELETE FROM dispatch_dedup WHERE idem_key = ?", (idem_key,))
                 else:
                     if stored_hash != req_hash:
@@ -199,6 +199,13 @@ class DispatchDedupStore:
                             return ("ambiguous", 409, None)
                         conn.execute("ROLLBACK")
                         return ("in_flight", 409, None)
+            unresolved = conn.execute(
+                "SELECT 1 FROM dispatch_dedup WHERE req_hash = ? AND state IN ('in_flight', 'ambiguous')",
+                (req_hash,),
+            ).fetchone()
+            if unresolved is not None:
+                conn.execute("ROLLBACK")
+                return ("ambiguous", 409, None)
             conn.execute(
                 "INSERT INTO dispatch_dedup (idem_key, req_hash, state, status_code, response_json, updated_at, expires_at) "
                 "VALUES (?, ?, 'in_flight', NULL, NULL, ?, ?)",
@@ -673,6 +680,8 @@ def build_hub(
         )
         if spec.assignee == "claude" and not spec.complex_engineering:
             raise Problem(403, "派发 Claude 必须开启 complex_engineering 并经 Owner 审批")
+        if gate is None:
+            raise Problem(503, "派单需要启用 BudgetGate")
         req_hash = hashlib.sha256(spec.model_dump_json().encode("utf-8")).hexdigest()
         outcome, cached_status, cached_body = dedup.acquire(idem_key, req_hash)
         if outcome == "conflict":
@@ -680,36 +689,31 @@ def build_hub(
         if outcome == "in_flight":
             raise Problem(409, "同一任务正在派发，请勿重复提交")
         if outcome == "ambiguous":
-            raise Problem(409, "上次派发结果未明，禁止重复提交；请先刷新任务列表确认后再用新 Idempotency-Key")
+            raise Problem(409, "上次派发结果未明，禁止重复提交；需先对账原任务和预算")
         if outcome == "completed":
             return JSONResponse(cached_body, status_code=cached_status)
-        if require_attested_quota and gate is None:
+        decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
+        if not decision.get("allow"):
             dedup.release(idem_key)
-            raise Problem(503, "额度门禁未启用")
-        reservation_id = None
-        if gate is not None:
-            decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
-            if not decision.get("allow"):
-                dedup.release(idem_key)
-                return JSONResponse(
-                    {"detail": decision.get("reason") or "额度门禁拒绝", "code": decision.get("code"), "gate": decision},
-                    status_code=403,
-                )
-            reservation_id = decision.get("reservation_id")
+            return JSONResponse(
+                {"detail": decision.get("reason") or "额度门禁拒绝", "code": decision.get("code"), "gate": decision},
+                status_code=403,
+            )
+        if decision.get("replayed"):
+            dedup.mark_ambiguous(idem_key)
+            raise Problem(409, "预算账本已有该派单记录，需先对账")
+        reservation_id = decision["reservation_id"]
         try:
             auth = bridge_auth_for(m, bearer, sess)
             status_code, data = await fwd_raw(m, "POST", "/api/v1/tasks", auth, body=spec.model_dump(mode="json"), check=True)
         except Problem as exc:
-            if reservation_id:
-                gate.release(reservation_id, reason=exc.detail)
             if exc.status >= 500:
                 dedup.mark_ambiguous(idem_key)
             else:
+                gate.release(reservation_id, reason=exc.detail)
                 dedup.release(idem_key)
             raise
         if status_code >= 500:
-            if reservation_id:
-                gate.release(reservation_id, reason="upstream_5xx")
             dedup.mark_ambiguous(idem_key)
             raise Problem(502, f"桥 {m.id} 返回上游错误({status_code})；结果未明，请先查任务列表")
         if status_code >= 400:
@@ -717,8 +721,10 @@ def build_hub(
                 gate.release(reservation_id, reason="upstream_4xx")
             dedup.release(idem_key)
             return JSONResponse(data, status_code=status_code)
-        if reservation_id:
-            gate.commit(reservation_id)
+        if status_code != 201 or not isinstance(data, dict) or not data.get("task_id"):
+            dedup.mark_ambiguous(idem_key)
+            raise Problem(502, "桥未返回可核对的任务回执，需对账原任务和预算")
+        gate.commit(reservation_id)
         dedup.complete(idem_key, status_code, data)
         return JSONResponse(data, status_code=status_code)
 

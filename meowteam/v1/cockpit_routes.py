@@ -116,15 +116,10 @@ def build_cockpit_routes(
     port: int = 8770,
     on_mcp_heartbeat: Callable[[dict[str, Any], str, float], None] | None = None,
 ) -> list[Route]:
-    def verify_owner_token(bearer: str) -> None:
-        _, _, supplied = bearer.partition(" ")
-        if not mcp_token or not secrets.compare_digest(supplied, mcp_token):
-            raise Problem(403, "需要已配置的 Owner 令牌")
-
     def require_owner_or_session(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is None:
-            verify_owner_token(bearer)
+            owner_only(bearer, sess)
         return bearer, sess
 
     def require_binding_owner(r: Request) -> None:
