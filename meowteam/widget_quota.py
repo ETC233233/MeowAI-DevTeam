@@ -49,8 +49,10 @@ def windows(doc, now, gemini):
         row = result.setdefault(pool, {"source": "Gemini 娘" if gemini else "GPT 娘 · Codex",
                                        "at": at.isoformat(), "metrics": []})
         label = {300: "5 小时", 10080: "每周", 43200: "30 天"}.get(minutes, f"{minutes} 分钟")
-        row["metrics"].append({"label": label, "value": remaining, "unit": "%",
+        row["metrics"].append({"minutes": minutes, "label": label, "value": remaining, "unit": "%",
                                "historical": historical, "reset": reset.isoformat() if reset else None})
+    for row in result.values():
+        row["metrics"].sort(key=lambda metric: metric["minutes"])
     return result
 
 

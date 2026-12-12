@@ -28,6 +28,12 @@ class Widgets(unittest.TestCase):
         self.assertIsNone(r["gemini"]["metrics"][0]["reset"])
         self.assertEqual(r["gemini"]["metrics"][0]["value"], 0)
 
+    def test_short_windows_first(self):
+        self.doc["windows"] = [dict(self.w, minutes=m) for m in (10080, 43200, 300)]
+        for gemini, pool in [(True, "gemini"), (False, "work_codex")]:
+            rows = windows(self.doc, self.now, gemini)[pool]["metrics"]
+            self.assertEqual([r["label"] for r in rows], ["5 小时", "每周", "30 天"])
+
     def test_dynamic_codex(self):
         metric = windows(self.doc, self.now, False)["work_codex"]["metrics"][0]
         self.assertEqual(metric["label"], "30 天")
