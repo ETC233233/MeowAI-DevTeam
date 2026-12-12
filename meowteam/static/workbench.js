@@ -160,6 +160,7 @@ function showLocked(reason, mode = "no_session") {
   renderTeamOverview([], true);
   authed = false;
   csrfToken = "";
+  orgOverview = { loaded: false, error: "", members: [] };
   const cfg = UNLOCK_MODES[mode] || UNLOCK_MODES.no_session;
   setConnStatus(mode === "expired" ? "链接已失效" : "未解锁", mode === "expired" ? "st-bad" : "st-warn");
   const badge = byId("unlock-badge");
@@ -176,6 +177,8 @@ function showLocked(reason, mode = "no_session") {
 let sessionState = { authenticated: false, role: "" };
 let v1OverviewState = { loaded: false, error: "", updatedAt: null };
 let cockpitOverviewState = { loaded: false, error: "", updatedAt: null };
+let orgOverview = { loaded: false, error: "", members: [] };
+let orgLoading = false;
 let quotaState = { loaded: false, error: "", data: null };
 let bridgeSummaryState = { loaded: false, complete: false, error: "", tasks: [] };
 let v1CachedEvents = [];
@@ -200,6 +203,7 @@ function showReady(info) {
   void loadQuotaCenter();
   void loadV1Overview();
   void loadCockpitOverview();
+  void loadOrgOverview();
   void loadBridgeSummaryForOverview();
   void loadDeepSeekSettings();
   startCockpitStream();
@@ -1690,7 +1694,11 @@ byId("v1-reconcile-btn")?.addEventListener("click", async () => {
 
 applyPrefs();
 setTimeout(() => { if (authed) loadV1Overview(); }, 350);
-setInterval(() => { if (authed) loadV1Overview(); }, 5000);
+setInterval(() => {
+  if (!authed) return;
+  void loadV1Overview();
+  void loadOrgOverview();
+}, 5000);
 
 // ==========================================================================
 // Phase 2A: Live Multi-Model Cockpit & MCP Setup Modal
@@ -1786,7 +1794,6 @@ async function loadCockpitOverview() {
   } catch (err) {
     cockpitOverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = "?";
-    if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
     cockpitNotice(`读取会话舱状态失败：${err.message}`, "err");
     renderV2Pages();
   }
@@ -2420,103 +2427,51 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && activeConfirmResolve) closeConfirmModal(false);
 });
 
-const V2_MEMBER_CATALOG = [
-  {
-    key: "gpt-6.2-sol",
-    matchIds: ["gpt-6.2-sol", "gpt-6.2", "gpt"],
-    name: "GPT-6.2 Sol",
-    duty: "Leader · 整体规划与终审",
-    provider: "OpenAI",
-    clientLabel: "ChatGPT",
-    poolId: null,
-    poolLabel: "平台无该对话的额度数据",
-  },
-  {
-    key: "deepseek-v4.1-flash-1017",
-    matchIds: ["deepseek-v4.1-flash-1017", "deepseek"],
-    name: "DeepSeek v4.1 Flash",
-    duty: "协调员 · 任务组织与跟进",
-    provider: "DeepSeek",
-    clientLabel: "DeepSeek Harness",
-    poolId: "deepseek",
-    poolLabel: "DeepSeek 按量钱包（CNY）",
-  },
-  {
-    key: "gemini-neon",
-    matchIds: ["gemini-neon"],
-    name: "Gemini Neon",
-    duty: "开发执行 · 隔离实现与回归",
-    provider: "Google",
-    clientLabel: "Antigravity",
-    poolId: "gemini",
-    poolLabel: "Gemini 订阅",
-  },
-  {
-    key: "gemini-hydrogen",
-    matchIds: ["gemini-hydrogen"],
-    name: "Gemini Hydrogen",
-    duty: "独立复核 · 只读 QA 核验",
-    provider: "Google",
-    clientLabel: "Antigravity",
-    poolId: "gemini",
-    poolLabel: "Gemini 订阅",
-  },
-  {
-    key: "claude-sonnet-5.5",
-    matchIds: ["claude-sonnet-5.5", "claude"],
-    name: "Claude Sonnet 5.5",
-    duty: "高级顾问 · 按需逐单审批",
-    provider: "Anthropic",
-    clientLabel: "Antigravity",
-    poolId: "claude",
-    poolLabel: "Claude 订阅池（按需审批）",
-  },
-];
+const ORG_STATUS_META = {
+  ONLINE: ["在线", "st-ok"],
+  IDLE: ["在线待命", "st-ok"],
+  BUSY: ["忙碌", "st-run"],
+  SLEEPING: ["休眠", ""],
+  OFFLINE: ["离线", ""],
+  NEEDS_APPROVAL: ["等待授权", "st-warn"],
+  ERROR: ["异常", "st-bad"],
+};
+const ORG_ONLINE_STATES = new Set(["ONLINE", "IDLE", "BUSY", "NEEDS_APPROVAL"]);
 
-function resolveMemberSnapshot(spec) {
-  const cm = cockpitModels.find(m => spec.matchIds.includes(m.model_id));
-  const prof = (v1CachedProfiles?.models || []).find(p => spec.matchIds.includes(p.model_id));
-  const pool = v1CachedPools.find(p => p.pool_id === (prof?.pool || spec.poolId));
-  const isPaused = Boolean(prof?.paused || cm?.live_status === "PAUSED");
+function collectOrgMembers(groups) {
+  return groups.flatMap(group => [...group.members, ...collectOrgMembers(group.children)]);
+}
 
-  let statusText = "未知";
-  let statusCls = "st-warn";
-  let isOnline = false;
-  let isStandby = false;
-  if (isPaused) {
-    statusText = "已暂停";
-    statusCls = "st-bad";
-  } else if (cm) {
-    [statusText, statusCls] = cockpitStatusMeta(cm);
-    isOnline = isCockpitOnline(cm);
-    isStandby = cm.live_status === "STANDBY";
-  } else if (cockpitOverviewState.loaded) {
-    statusText = "未连接";
-    statusCls = "";
+async function loadOrgOverview() {
+  if (!authed || orgLoading) return;
+  orgLoading = true;
+  try {
+    const data = await api("/api/hub/org");
+    if (authed) orgOverview = { loaded: true, error: "", members: collectOrgMembers(data.groups) };
+  } catch (err) {
+    if (authed) orgOverview = { loaded: false, error: err?.message || "读取组织成员失败", members: [] };
+  } finally {
+    orgLoading = false;
+    if (authed) renderV2Pages();
   }
+}
 
-  const sessionText = cm
-    ? (cm.active_conversation_id ? `已绑定（${cm.active_conversation_id.slice(0, 8)}）` : "未绑定")
-    : (cockpitOverviewState.loaded ? "未绑定" : "未知");
-
-  let poolText = spec.poolId ? "未知" : spec.poolLabel;
-  if (pool) {
-    const ps = HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability;
-    poolText = `${spec.poolLabel} · ${ps}`;
-  }
-
+function resolveMemberSnapshot(member) {
+  const [statusText, statusCls] = ORG_STATUS_META[member.status] || ["未知", "st-warn"];
+  const pool = v1CachedPools.find(p => p.pool_id === member.pool_id);
+  const poolStatus = pool && (HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability);
   return {
-    ...spec,
-    cockpit: cm || null,
-    profile: prof || null,
-    pool: pool || null,
+    ...member,
+    duty: [member.role, member.duties].filter(Boolean).join(" · "),
+    clientLabel: CLIENT_GROUP_TITLES[member.client_kind] || member.client_kind || "未绑定",
     statusText,
     statusCls,
-    isOnline,
-    isStandby,
-    sessionText,
-    poolText,
-    activity: cm?.activity || "暂无实时任务",
+    isOnline: member.mcp_binding_active && ORG_ONLINE_STATES.has(member.status),
+    sessionText: member.mcp_binding_active ? member.session_id
+      : member.mcp_binding_id ? `${member.session_id}（绑定已失效）` : "未绑定",
+    poolText: [member.pool_id, poolStatus].filter(Boolean).join(" · ") || "未知",
+    statusSource: member.status_source === "mcp_heartbeat" ? "MCP 心跳" : "暂无心跳",
+    observedAt: member.status_at === null ? "暂无" : new Date(member.status_at * 1000).toLocaleString(),
   };
 }
 
@@ -2605,17 +2560,14 @@ function renderOverviewDashboard() {
     }
   }
 
-  const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
-  if (!cockpitOverviewState.loaded) {
-    setKpi("ov-kpi-online", "ov-kpi-online-sub", "未知", cockpitOverviewState.error || "尚未同步客户端真实心跳");
+  const members = orgOverview.members.map(resolveMemberSnapshot);
+  if (!orgOverview.loaded) {
+    setKpi("ov-kpi-online", "ov-kpi-online-sub", "未知", orgOverview.error || "尚未读取组织成员");
     if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
   } else {
     const online = members.filter(m => m.isOnline).length;
-    const standby = members.filter(m => m.isStandby).length;
     if (byId("nav-team-online")) byId("nav-team-online").textContent = `${online}/${members.length}`;
-    const subText = online
-      ? `基于真实活跃心跳${standby ? ` · ${standby} 项直连就绪` : ""}`
-      : (standby ? `暂无活跃心跳 · ${standby} 项直连就绪` : "当前无已连接客户端心跳");
+    const subText = online ? "基于有效绑定与 MCP 心跳" : "暂无成员在线";
     setKpi("ov-kpi-online", "ov-kpi-online-sub", `${online} / ${members.length}`, subText);
   }
 
@@ -2668,10 +2620,12 @@ function renderOverviewDashboard() {
     }
   }
 
-  // 3. Team Members (5 Real AI Members) + Separate Execution Capabilities Strip
+  // 3. Organization members and execution capabilities
   const memBox = byId("ov-members-grid");
   if (memBox) {
-    memBox.replaceChildren(...members.map(m => {
+    memBox.replaceChildren(...(members.length ? [] : [
+      el("p", orgOverview.error || (orgOverview.loaded ? "暂无已注册成员" : "正在读取组织成员"), "muted"),
+    ]), ...members.map(m => {
       const card = el("article", undefined, "v2-member-card");
       const head = el("div", "", "v2-member-head");
       const titleWrap = el("div");
@@ -2824,8 +2778,10 @@ function renderProjectsPage() {
 function renderTeamPage() {
   const box = byId("team-members-grid");
   if (box) {
-    const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
-    box.replaceChildren(...members.map(m => {
+    const members = orgOverview.members.map(resolveMemberSnapshot);
+    box.replaceChildren(...(members.length ? [] : [
+      el("p", orgOverview.error || (orgOverview.loaded ? "暂无已注册成员" : "正在读取组织成员"), "muted"),
+    ]), ...members.map(m => {
       const card = el("article", undefined, "v2-member-card");
       const head = el("div", "", "v2-member-head");
       const tw = el("div");
@@ -2833,12 +2789,13 @@ function renderTeamPage() {
       head.append(tw, el("span", m.statusText, `pill ${m.statusCls}`));
       const kv = el("div", "", "v2-member-kv");
       for (const [k, v] of [
-        ["模型标识", m.profile?.model_id || m.key],
+        ["模型标识", m.model],
         ["Provider", m.provider],
         ["真实客户端", m.clientLabel],
         ["会话绑定", m.sessionText],
         ["额度池", m.poolText],
-        ["当前动态", m.activity],
+        ["状态来源", m.statusSource],
+        ["观测时间", m.observedAt],
       ]) {
         const row = el("div");
         row.append(el("span", k), el("strong", v));

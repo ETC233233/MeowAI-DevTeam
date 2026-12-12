@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
-import secrets
 import subprocess
 import tempfile
 import threading
@@ -258,32 +257,17 @@ def build_v1_engine_routes(
     resolve_auth: Callable[[Request], tuple[str, Any]],
     owner_only: Callable[[str, Any], None],
     idem_regex,
-    owner_token: str | None = None,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
     deepseek_adapter=None,
 ) -> list[Route]:
-    def require_owner(bearer: str, sess: Any) -> None:
-        owner_only(bearer, sess)
-        if owner_token:
-            _, _, supplied = bearer.partition(" ")
-            if not secrets.compare_digest(supplied, owner_token):
-                raise Problem(403, "Owner 令牌无效")
-
-    def require_settings_auth(r: Request) -> tuple[str, Any]:
+    def require_control_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None:
             if getattr(sess, "role", None) not in ("owner", "leader"):
-                raise Problem(403, "仅限 Owner 或 Leader 会话访问 DeepSeek 设置")
+                raise Problem(403, "This operation requires an Owner or Leader session")
             return bearer, sess
-        scheme, _, supplied = bearer.partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not supplied
-            or not owner_token
-            or not secrets.compare_digest(supplied, owner_token)
-        ):
-            raise Problem(403, "仅限已授权本机会话或 Owner 令牌访问 DeepSeek 设置")
+        owner_only(bearer, sess)
         return bearer, None
 
     default_ds_cred_state = {"lock": threading.Lock(), "generation": 0}
@@ -312,11 +296,12 @@ def build_v1_engine_routes(
         )
 
     async def tasks_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
         if r.method == "GET":
+            resolve_auth(r)
             status_filter = r.query_params.get("status")
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"tasks": engine.list_tasks(status=status_filter, limit=limit)})
+        _, sess = require_control_auth(r)
         body = await payload(r, V1TaskCreateInput)
         actor = sess.role if sess is not None else "owner"
         task = engine.create_task(
@@ -356,7 +341,7 @@ def build_v1_engine_routes(
         )
 
     async def dispatch_endpoint(r: Request):
-        bearer, sess = require_settings_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
@@ -647,7 +632,7 @@ def build_v1_engine_routes(
         return JSONResponse(result, status_code=201)
 
     async def qa_dispatch_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
@@ -766,9 +751,7 @@ def build_v1_engine_routes(
         return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
 
     async def pool_sync_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        if sess is None and not bearer:
-            raise Problem(401, "未认证")
+        require_control_auth(r)
         pool_id = r.path_params["pool_id"]
         res = engine.sync_pool_from_observations(pool_id)
         status_code = 200 if res.get("synced") else 409
@@ -780,7 +763,7 @@ def build_v1_engine_routes(
             task_id = r.query_params.get("task_id") or None
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
             actor="owner",
@@ -801,7 +784,7 @@ def build_v1_engine_routes(
 
     async def approve_merge_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ApproveMergeInput)
         task = engine.approve_merge(
             actor="owner",
@@ -816,7 +799,7 @@ def build_v1_engine_routes(
 
     async def close_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1CloseTaskInput)
         task = engine.close_task(
             actor="owner",
@@ -827,7 +810,7 @@ def build_v1_engine_routes(
 
     async def unfreeze_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ReasonInput)
         task = engine.unfreeze_task(
             actor="owner",
@@ -838,7 +821,7 @@ def build_v1_engine_routes(
 
     async def reopen_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ReasonInput)
         task = engine.reopen_verified_task(
             actor="owner",
@@ -848,7 +831,7 @@ def build_v1_engine_routes(
         return JSONResponse(task, status_code=200)
 
     async def reconcile_endpoint(r: Request):
-        resolve_auth(r)
+        require_control_auth(r)
         moved = engine.reconcile_timeouts()
         return JSONResponse({"reconciling": moved})
 
@@ -883,10 +866,11 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def task_handoffs_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
         tid = r.path_params["task_id"]
         if r.method == "GET":
+            resolve_auth(r)
             return JSONResponse({"handoffs": engine.list_handoffs(task_id=tid)})
+        _, sess = require_control_auth(r)
         body = await payload(r, V1HandoffRequestInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.request_handoff(
@@ -934,7 +918,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def handoff_reconcile_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         body = await payload(r, V1HandoffReconcileInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.reconcile_handoff_source(
@@ -949,7 +933,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def handoff_resume_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "handoff resume 必须提供有效的 Idempotency-Key")
@@ -974,7 +958,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=status_code)
 
     async def handoff_cancel_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         body = await payload(r, V1ReasonInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.cancel_handoff(
@@ -1082,7 +1066,7 @@ def build_v1_engine_routes(
         return _summarize_deepseek_collect(collect_raw, api_key), sync_res
 
     async def deepseek_quota_settings_get(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         cred_state = _get_ds_cred_state(r)
         with cred_state["lock"]:
             key, source = _resolve_deepseek_key(r)
@@ -1097,7 +1081,7 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_post(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         body = await payload(r, V1DeepSeekKeyInput)
         cleaned_key = _validate_deepseek_api_key(body.api_key)
         key_file = _get_deepseek_key_file(r)
@@ -1147,7 +1131,7 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_refresh(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         if engine.quota_observations_path is None or engine.collector_secret is None:
             raise Problem(503, "额度观测路径或签名密钥未初始化")
         balance_url = getattr(r.app.state, "deepseek_balance_url", None) or DEEPSEEK_BALANCE_URL
@@ -1195,7 +1179,7 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_delete(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         key_file = _get_deepseek_key_file(r)
         balance_url = getattr(r.app.state, "deepseek_balance_url", None) or DEEPSEEK_BALANCE_URL
         cred_state = _get_ds_cred_state(r)
