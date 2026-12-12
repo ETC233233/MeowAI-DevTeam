@@ -277,15 +277,22 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertEqual(r_self_conv.status_code, 403)
         self.assertEqual(r_self_conv.json()["code"], "SELF_REVIEW_FORBIDDEN")
 
-        # 3. Dispatch independent Hydrogen QA review on candidate_sha using Owner audit override
-        ov_qa = self._grant_override(tid)
+        # 3. Re-plan against the verified SHA with a fresh synthetic pool.
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
+        request = dict(task_id=tid, kind="regression_test")
+        preview = self.hub.post("/api/v1/engine/team/preview", json=request, headers=self._owner_headers()).json()
+        self.assertEqual(preview["stage"], "qa")
+        self.assertEqual(preview["sha"], self.candidate_sha)
+        self.assertEqual(preview["blockers"] + preview["runtime"], [])
+        selection = dict(request, revision=preview["revision"], selected_model=preview["model"],
+                         selected_reviewer=preview["reviewer"])
         d_qa = self.hub.post(
             "/api/v1/engine/qa/dispatch",
             json={
                 "task_id": tid,
                 "model": "gemini-hydrogen",
                 "effort": "medium",
-                "override_id": ov_qa,
+                "selection": selection, "target_commit_sha": preview["sha"],
                 "conversation_id": "conv-hydrogen-qa-01",
             },
             headers=self._owner_headers("m1-qa-disp-0001"),

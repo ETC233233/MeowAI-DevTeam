@@ -67,6 +67,33 @@ class OrgMcpTests(unittest.TestCase):
         self.assertNotIn("token_hash", r.text)
         return {m["member_id"]: m for g in tree["groups"] for m in g["members"]}
 
+    def test_leader_proposes_but_never_dispatches(self):
+        binding = self.issue("chatgpt", "gpt-6.2-sol", "leader-team")
+        engine = self.app.state.v1_engine
+        task = engine.create_task(actor="leader", objective="repair")
+        request = dict(task_id=task["task_id"], kind="bugfix", model="gemini-neon",
+                       reviewer="gemini-hydrogen", reason="独立复核")
+        path = "/api/v1/engine/team/"
+        headers = auth(binding["mcp_token"])
+        self.assertEqual(self.client.post(path+"propose", json=request, headers=headers).status_code, 403)
+        body = dict(self.member_body("bound-leader", binding), role="leader")
+        self.assertEqual(self.client.post(MEMBERS, json=body, headers=self.owner).status_code, 201)
+        result = self.client.post(path+"propose", json=request, headers=headers)
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertFalse(result.json()["executed"])
+        query = dict(task_id=task["task_id"], kind="bugfix", mode="leader")
+        self.assertEqual(self.client.post(path+"save", json=query, headers=headers).status_code, 403)
+        self.assertEqual(self.client.post(path+"save", json=query, headers=self.browser).status_code, 200)
+        preview = self.client.post(path+"preview", json=query, headers=self.browser).json()
+        self.assertEqual(preview["saved"]["mode"], "leader")
+        self.assertEqual(preview["reason"], request["reason"])
+        self.assertIn("额度未就绪", preview["blockers"])
+        self.assertNotIn(binding["mcp_token"], str(preview))
+        self.assertFalse(engine.list_attempts())
+        with patch.object(engine, "_now", return_value=time.time()+910):
+            expired = self.client.post(path+"preview", json=query, headers=self.browser).json()
+        self.assertFalse(expired["model"])
+
     def test_chatgpt_and_deepseek_update_only_explicit_members(self):
         gpt = self.issue("chatgpt", "gpt-6.2-sol", "chat-one")
         deepseek = self.issue("deepseek_harness", "deepseek-v4.1-flash-1017", "deepseek-one")

@@ -20,6 +20,7 @@ from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
 from .engine import V1ControlEngine
+from . import team_plan
 from .quota_collector import (
     DEEPSEEK_API_KEY_ENV,
     DEEPSEEK_BALANCE_URL,
@@ -46,6 +47,7 @@ class V1TaskCreateInput(StrictModel):
 
 
 class V1DispatchInput(StrictModel):
+    selection: team_plan.Selection | None = None
     task_id: str = Field(min_length=1, max_length=64)
     model: str = Field(default="gemini-neon", min_length=1, max_length=64)
     effort: str | None = Field(default=None, max_length=32)
@@ -59,6 +61,7 @@ class V1DispatchInput(StrictModel):
 
 
 class V1QaDispatchInput(StrictModel):
+    selection: team_plan.Selection | None = None
     task_id: str = Field(min_length=1, max_length=64)
     target_commit_sha: str | None = Field(default=None, max_length=64)
     model: str = Field(default="gemini-hydrogen", min_length=1, max_length=64)
@@ -346,6 +349,7 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1DispatchInput)
+        team_plan.check_selection(r, engine, orchestrator, body, "execute")
         actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_attempt(
             actor=actor,
@@ -645,6 +649,7 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1QaDispatchInput)
+        team_plan.check_selection(r, engine, orchestrator, body, "qa")
         actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_qa_review(
             actor=actor,
@@ -1226,6 +1231,7 @@ def build_v1_engine_routes(
         return JSONResponse(out, status_code=200)
 
     return [
+        *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_get, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_post, methods=["POST"]),

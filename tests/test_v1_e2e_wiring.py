@@ -169,6 +169,21 @@ class S105E2EWiringTests(unittest.TestCase):
         self.assertEqual(t_res.status_code, 201, t_res.text)
         tid = t_res.json()["task_id"]
 
+        request = {"task_id": tid, "mode": "ability", "kind": "regression_test"}
+        preview = self.hub.post("/api/v1/engine/team/preview", json=request, headers=sess)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        plan = preview.json()
+        self.assertEqual(plan["blockers"] + plan["runtime"], [])
+        self.assertEqual((plan["model"], plan["reviewer"]), ("gemini-neon", "gemini-hydrogen"))
+        self.assertFalse(self.agentapi.sent)
+        selection = dict(request, revision=plan["revision"], selected_model=plan["model"],
+                         selected_reviewer=plan["reviewer"])
+        stale = self.hub.post("/api/v1/engine/dispatch", headers={**sess, "Idempotency-Key": "stale-preview-001"},
+                              json=dict(task_id=tid, model=plan["model"], conversation_id="conv-neon-wired-001",
+                                        selection=dict(selection, revision="stale")))
+        self.assertEqual(stale.status_code, 409)
+        self.assertFalse(self.agentapi.sent)
+
         # 2. Single 8770 dispatch call creates isolated Worktree + binds L2 session + dispatches to 8766
         d_res = self.hub.post(
             "/api/v1/engine/dispatch",
@@ -176,7 +191,7 @@ class S105E2EWiringTests(unittest.TestCase):
                 "task_id": tid,
                 "model": "gemini-neon",
                 "effort": "high",
-                "conversation_id": "conv-neon-wired-001",
+                "conversation_id": "conv-neon-wired-001", "selection": selection,
             },
             headers={**sess, "Idempotency-Key": "s105-wire-disp-01"},
         )

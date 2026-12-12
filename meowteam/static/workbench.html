@@ -385,11 +385,7 @@
                     <select id="v1-project-picker" class="project-select" aria-label="选择目标项目"></select>
                   </label>
 
-                  <label class="project-select-wrap" title="选择目标执行成员（由后端 profiles 动态提供）">
-                    <select id="v1-dispatch-model" class="project-select" aria-label="选择目标执行成员">
-                      <option value="">等待读取可用模型…</option>
-                    </select>
-                  </label>
+
                 </div>
 
                 <div class="composer-tools-right">
@@ -450,6 +446,34 @@
                 </div>
                 <button id="v1-sel-dispatch-btn" type="button" class="btn-primary btn-sm">预览并派发执行</button>
               </div>
+
+              <section id="team-plan" aria-label="任务编制">
+                <div class="plan-head"><strong>任务编制</strong>
+                  <button id="team-save" type="button" class="btn-subtle btn-sm">保存本任务编制</button>
+                </div>
+                <div class="plan-fields">
+                  <label>选人方式<select id="team-mode">
+                    <option value="ability">按能力推荐</option>
+                    <option value="manual">手动指定</option>
+                    <option value="leader">AI Leader 提名</option>
+                  </select></label>
+                  <label>任务类型<select id="team-kind">
+                    <option value="bugfix">缺陷修复</option><option value="core_engine">核心开发</option>
+                    <option value="bridge">客户端接入</option><option value="integration">集成</option>
+                    <option value="regression_test">回归测试</option><option value="unit_test">单元测试</option>
+                    <option value="repo_scan">仓库检查</option>
+                  </select></label>
+                  <label>执行者<select id="v1-dispatch-model" aria-label="选择目标执行成员"></select></label>
+                  <label>独立复核<select id="team-qa"></select></label>
+                </div>
+                <p id="team-explain" aria-live="polite"></p>
+                <p id="team-blocks"></p>
+                <details><summary>查看候选成员与跑分依据</summary>
+                  <p class="muted">Terminal-Bench 仅同版比较。项目通过率取最近 200 次有证据的验证，所有候选各满 5 次才参与排序。</p>
+                  <div id="team-matrix"></div>
+                </details>
+                <label class="plan-session">本次目标会话 ID<input id="team-conversation" autocomplete="off" maxlength="128" placeholder="填写客户端会话 ID，不要填令牌"></label>
+              </section>
 
               <div class="stepper" id="v1-sel-stepper">
                 <div class="step-node" data-step="OPEN">

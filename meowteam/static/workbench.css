@@ -2658,3 +2658,23 @@ select:focus {
     grid-template-columns: 1fr;
   }
 }
+
+/* Team planning, scoped to the selected task. */
+#team-plan { display:grid; gap:12px; padding:16px; border:1px solid var(--hairline); border-radius:14px; background:var(--surface); min-width:0; }
+.plan-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+.plan-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,158px),1fr)); gap:12px; }
+#team-plan label { display:grid; gap:5px; color:var(--muted); font-size:.81rem; min-width:0; }
+#team-plan select, #team-plan input { padding:8px; width:100%; min-width:0; color:var(--text); background:var(--surface); border:1px solid var(--hairline-strong); border-radius:8px; font:inherit; }
+#team-plan select:disabled { opacity:1; background:var(--accent-soft); }
+#team-plan p { font-size:.83rem; line-height:1.6; overflow-wrap:anywhere; }
+#team-blocks { color:var(--text-secondary); border-left:3px solid var(--accent); padding-left:10px; }
+#team-blocks:empty { display:none; }
+#team-plan summary { cursor:pointer; color:var(--accent); font-size:.85rem; }
+#team-matrix .plan-row { display:grid; grid-template-columns:1.4fr 1fr 1fr 2fr; gap:10px; padding:9px 0; border-top:1px solid var(--hairline); font-size:.8rem; overflow-wrap:anywhere; }
+#team-matrix a { color:var(--accent); }
+#team-plan { container-type:inline-size; scroll-margin-top:72px; }
+@container (max-width:590px) {
+  #team-matrix .plan-row { grid-template-columns:1fr 1fr; }
+  #team-matrix .plan-row:first-child { display:none; }
+  #team-matrix .plan-row > :nth-child(3)::before { content:"本仓验证 "; color:var(--muted); }
+}

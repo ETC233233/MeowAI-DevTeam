@@ -161,6 +161,9 @@ function showLocked(reason, mode = "no_session") {
   authed = false;
   ++quotaRequest;
   ++overviewRequest;
+  ++teamEpoch;
+  teamTask = "";
+  teamReady = false;
   quotaState = { loaded: false, error: "", data: null };
   v1OverviewState = { loaded: false, error: "", updatedAt: null };
   v1CachedPools = [];
@@ -1211,28 +1214,122 @@ function v1Notice(msg, tone = "") {
   node.className = "live-notice" + (tone ? ` notice-${tone}` : "");
 }
 
-function populateDispatchModelPicker(profilesData) {
-  const sel = byId("v1-dispatch-model");
-  if (!sel) return;
-  const activeModels = Array.isArray(profilesData?.active_route_models) ? profilesData.active_route_models : [];
-  const allModels = Array.isArray(profilesData?.models) ? profilesData.models : [];
-  const prev = sel.value;
-  if (!activeModels.length && !allModels.length) {
-    sel.replaceChildren(el("option", "暂无可用模型（未知）"));
-    return;
+let teamTarget = "", teamEpoch = 0, teamTask = "", teamReady = false, teamSubmitting = false;
+function populateDispatchModelPicker(profiles) {
+  for (const [id, ids] of [["v1-dispatch-model", profiles?.active_route_models], ["team-qa", profiles?.qa_route_models]]) {
+    const field = byId(id);
+    const old = field.value;
+    const opts = (ids || []).map(mid => {
+      const opt = el("option", NAMES[mid] || mid);
+      opt.value = mid;
+      return opt;
+    });
+    field.replaceChildren(...opts);
+    if (ids?.includes(old)) field.value = old;
   }
-  const opts = [];
-  const list = activeModels.length ? activeModels : allModels.filter(m => !m.paused).map(m => m.model_id);
-  for (const mid of list) {
-    const prof = allModels.find(m => m.model_id === mid);
-    const label = prof ? `${NAMES[mid] || mid}（${prof.default_effort || "默认档位"}）` : (NAMES[mid] || mid);
-    const o = el("option", label);
-    o.value = mid;
-    if (mid === prev) o.selected = true;
-    opts.push(o);
-  }
-  sel.replaceChildren(...opts);
 }
+
+function teamInput() {
+  const mode = byId("team-mode").value;
+  return { task_id: teamTask, mode, kind: byId("team-kind").value,
+    model: mode === "manual" ? byId("v1-dispatch-model").value : "",
+    reviewer: mode === "manual" ? byId("team-qa").value : "" };
+}
+
+function applyTeamInput(saved) {
+  byId("team-mode").value = saved?.mode || "ability";
+  byId("team-kind").value = saved?.kind || "bugfix";
+  for (const [id, key] of [["v1-dispatch-model","model"],["team-qa","reviewer"]]) {
+    const field = byId(id);
+    field.value = saved?.[key] || field.options[0]?.value || "";
+  }
+}
+
+function showTeam(result) {
+  const manual = result.mode === "manual";
+  const target = [result.task_id, result.stage, result.model, result.reviewer].join("/");
+  if (target !== teamTarget) byId("team-conversation").value = "";
+  teamTarget = target;
+  for (const [id, key] of [["v1-dispatch-model","model"], ["team-qa","reviewer"]]) {
+    const field = byId(id);
+    field.disabled = !manual || (key === "model" && result.stage === "qa");
+    if (!result[key] && !field.querySelector('option[value=""]')) {
+      field.prepend(new Option("待定", ""));
+    }
+    field.value = result[key];
+  }
+  const who = mid => NAMES[mid] || mid || "待定";
+  byId("team-explain").textContent = who(result.model) + " → " + who(result.reviewer) + " · " + result.reason;
+  const blocks = [...result.blockers, ...result.runtime];
+  byId("team-blocks").textContent = blocks.length ? "暂不可派发 · " + blocks.join("；") : "";
+  const button = byId("v1-sel-dispatch-btn");
+  button.textContent = result.stage === "qa" ? "预览独立复核" : "预览并派发执行";
+  button.disabled = teamSubmitting || blocks.length > 0;
+  const matrix = byId("team-matrix");
+  matrix.replaceChildren();
+  const row = (...cells) => {
+    const wrap = el("div", "", "plan-row");
+    wrap.append(...cells.map(c => typeof c === "string" ? el("span", c) : c));
+    matrix.append(wrap);
+  };
+  row("成员", "基准版本 / 成绩", "本仓通过 / 总数", "执行条件");
+  for (const c of result.candidates) {
+    let bench = "无同版数据";
+    if (c.benchmark) {
+      bench = el("a", c.benchmark.version + " · " + c.benchmark.score + "%");
+      bench.href = c.benchmark.url;
+      bench.target = "_blank";
+      bench.rel = "noopener noreferrer";
+    }
+    row(c.name, bench, c.samples ? c.passed + " / " + c.samples : "暂无样本",
+        c.blockers.join(" · ") || (c.id === result.reviewer ? "拟独立复核" : "通过初筛"));
+  }
+}
+
+async function previewTeam(restore = false) {
+  if (!authed || !teamTask || !v1OverviewState.loaded) return;
+  const epoch = ++teamEpoch;
+  const button = byId("v1-sel-dispatch-btn");
+  button.disabled = true;
+  try {
+    const result = await api("/api/v1/engine/team/preview", { method:"POST", body:teamInput() });
+    if (epoch !== teamEpoch || !authed || teamTask !== result.task_id || !v1OverviewState.loaded) return;
+    if (restore && result.saved) {
+      applyTeamInput(result.saved);
+      return previewTeam();
+    }
+    showTeam(result);
+    teamReady = true;
+    return result;
+  } catch (err) {
+    if (epoch !== teamEpoch) return;
+    byId("team-explain").textContent = "未能获取编制 · " + err.message;
+    byId("team-matrix").replaceChildren();
+    byId("team-blocks").textContent = "";
+  }
+}
+
+for (const id of ["team-mode", "team-kind", "v1-dispatch-model", "team-qa"]) {
+  byId(id)?.addEventListener("change", () => {
+    if (id === "team-mode" && byId(id).value === "manual") {
+      for (const key of ["v1-dispatch-model", "team-qa"]) {
+        byId(key).querySelector('option[value=""]')?.remove();
+        const field = byId(key);
+        if (!field.value) field.value = Array.from(field.options).find(o => o.value)?.value || "";
+      }
+    }
+    byId("team-conversation").value = "";
+    void previewTeam();
+  });
+}
+byId("team-save")?.addEventListener("click", async () => {
+  const input = teamInput();
+  if (!input.task_id || !teamReady) return;
+  try {
+    await api("/api/v1/engine/team/save", {method:"POST", body:input});
+    if (teamTask === input.task_id) v1Notice("已保存本任务编制，未派单。");
+  } catch (err) { v1Notice(err.message, "warn"); }
+});
 
 let overviewRequest = 0;
 async function loadV1Overview() {
@@ -1262,6 +1359,11 @@ async function loadV1Overview() {
     renderV2Pages();
   } catch (err) {
     if (!authed || request !== overviewRequest) return;
+    ++teamEpoch;
+    teamReady = false;
+    byId("v1-sel-dispatch-btn").disabled = true;
+    byId("team-explain").textContent = "任务服务不可用，暂停派单";
+    byId("team-matrix").replaceChildren();
     v1CachedPools = [];
     v1CachedOverrides = [];
     renderV1Pools([], []);
@@ -1383,7 +1485,14 @@ function renderV1Selected(task) {
 
   const dispBtn = byId("v1-sel-dispatch-btn");
   if (dispBtn) {
-    dispBtn.disabled = task.status !== "OPEN" || Boolean(task.dispatch_frozen) || Boolean(task.active_attempt_id);
+    const changed = teamTask !== task.task_id;
+    if (changed) {
+      teamTask = task.task_id;
+      teamReady = false;
+      byId("team-conversation").value = "";
+      applyTeamInput(null);
+    }
+    if (changed || v1ActiveView === "v1") void previewTeam(changed || !teamReady);
   }
 }
 
@@ -1558,43 +1667,41 @@ byId("v1-create-form")?.addEventListener("submit", async e => {
 });
 
 byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
-  if (!v1SelectedTaskId) return;
-  const task = v1CachedTasks.find(t => t.task_id === v1SelectedTaskId);
-  const selModel = byId("v1-dispatch-model")?.value?.trim() || "";
-  if (!selModel) {
-    v1Notice("请先在后端返回可用模型后再派发任务。", "warn");
-    return;
-  }
-  const prof = (v1CachedProfiles?.models || []).find(m => m.model_id === selModel);
-  const targetPool = prof?.pool || "未知";
-  const poolRow = v1CachedPools.find(p => p.pool_id === targetPool);
-  const poolAvail = poolRow ? (HUMAN_POOL_STATUS[poolRow.effective_availability]?.[0] || poolRow.effective_availability) : "未知";
-  const eff = prof?.default_effort || "high";
-  const ok = await requestActionConfirm({
-    title: "确认派发任务给 AI 成员",
-    badge: "真实派单确认",
-    okLabel: "确认派发执行",
-    rows: [
-      ["任务目标", task ? task.objective : v1SelectedTaskId],
-      ["目标成员", NAMES[selModel] || selModel],
-      ["执行档位", eff],
-      ["额度池与门禁", `${HUMAN_POOL_NAMES[targetPool] || targetPool} · ${poolAvail}`],
-    ],
-    warning: poolAvail !== "额度充足" ? "当前资源池额度未就绪或未知，后端额度门禁默认阻断（除非已有 Owner 短期审计放行）。" : "",
-  });
-  if (!ok) return;
+  if (!teamReady || teamSubmitting || !teamTask || teamTask !== v1SelectedTaskId) return;
+  const task = v1CachedTasks.find(t => t.task_id === teamTask);
+  if (!task) return;
+  const conversation = byId("team-conversation").value.trim();
+  if (!conversation) return v1Notice("请填写本次执行或复核的目标会话 ID。", "warn");
+  teamSubmitting = true;
   try {
-    const res = await api("/api/v1/engine/dispatch", {
-      method: "POST",
-      headers: { "Idempotency-Key": `ui-${newUuid().replace(/-/g, "").slice(0, 20)}` },
-      body: { task_id: v1SelectedTaskId, model: selModel, effort: eff },
+    const result = await previewTeam();
+    if (!result || result.blockers.length || result.runtime.length) return;
+    if (byId("team-conversation").value.trim() !== conversation)
+      return v1Notice("人选已变更，请确认目标会话。", "warn");
+    const qa = result.stage === "qa";
+    const model = qa ? result.reviewer : result.model;
+    const selection = { ...teamInput(), revision:result.revision,
+      selected_model:result.model, selected_reviewer:result.reviewer };
+    const confirmedTarget = teamTarget;
+    const ok = await requestActionConfirm({
+      title: qa ? "确认派发独立复核" : "确认派发任务给 AI 成员",
+      badge:"真实派单确认", okLabel:"确认派发",
+      rows:[["任务目标", task.objective], ["执行", NAMES[result.model] || result.model],
+            ["独立复核", NAMES[result.reviewer] || result.reviewer], ["选择依据", result.reason],
+            ["目标会话", conversation], ["提交", qa ? result.sha : task.base_sha]],
+      warning:"只派发本次操作，服务端将再次核验额度和权限。",
     });
-    v1Notice(`已派发给 ${NAMES[selModel] || selModel} 执行（${res.outcome}）。`);
-    await loadV1Overview();
-  } catch (err) {
-    v1Notice(`暂未启动：${err.message}`, "warn");
-    await loadV1Overview();
-  }
+    if (!ok || teamTask !== task.task_id || !authed || !v1OverviewState.loaded ||
+        teamTarget !== confirmedTarget || byId("team-conversation").value.trim() !== conversation) return;
+    const res = await api(qa ? "/api/v1/engine/qa/dispatch" : "/api/v1/engine/dispatch", {
+      method:"POST", headers:{"Idempotency-Key":"ui-"+newUuid().replace(/-/g,"").slice(0,20)},
+      body:{task_id:task.task_id, model, conversation_id:conversation, selection,
+            ...(qa ? {target_commit_sha:result.sha} : {})}
+    });
+    v1Notice(res.bridge_dispatch?.dispatch?.status === "ACCEPTED" ? "客户端桥已接收" : "尚未确认客户端接收，请核对派单记录。");
+    byId("team-conversation").value = "";
+  } catch (err) { v1Notice("暂未启动 · " + err.message, "warn"); }
+  finally { teamSubmitting = false; await loadV1Overview(); }
 });
 
 byId("v1-override-form")?.addEventListener("submit", async e => {
