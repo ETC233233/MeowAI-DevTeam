@@ -99,6 +99,50 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
     def _clean_env(self) -> dict[str, str]:
         return {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
 
+    def test_owner_statement_is_ephemeral_and_never_grants_admission(self):
+        srv, thr, _ = _start_fake_deepseek_server(lambda: {
+            "is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "20"}]})
+        self.addCleanup(thr.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+        base = "/api/v1/engine/settings/deepseek-quota"
+        url = base + "/confirmation"
+        owner = {"Origin": ORIGIN, "Authorization": f"Bearer {OWNER_TOKEN}"}
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            self.assertEqual(self.hub.get(url, headers=owner).status_code, 409)
+            key = "sk-test-secret-1234567890"
+            self.assertEqual(self.hub.post(base, headers=owner, json={"api_key": key}).status_code, 200)
+            before = self.hub.get(base, headers=owner).json()
+            def prepare():
+                res = self.hub.get(url, headers=owner)
+                self.assertNotIn(key, res.text)
+                return {"challenge": res.json()["challenge"]}
+            def confirm(data):
+                return self.hub.post(url, headers=owner, json=data).status_code
+            data = prepare()
+            self.assertEqual(confirm(data), 200)
+            self.assertEqual(confirm(data), 409)
+            after = self.hub.get(base, headers=owner).json()
+            self.assertTrue(after["owner_confirmed"])
+            self.assertEqual(before["wake_blockers"], after["wake_blockers"])
+            data = prepare()
+            self.assertEqual(self.hub.delete(url, headers=owner).status_code, 200)
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            self.assertEqual(confirm(prepare()), 200)
+            data = prepare()
+            self.assertEqual(self.hub.post(base + "/refresh", headers=owner, json={}).status_code, 200)
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            self.assertEqual(confirm(prepare()), 200)
+            data = prepare()
+            self.hub.post(base, headers=owner, json={"api_key": key + "2"})
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            sess = self._login_session()
+            self.assertEqual(self.hub.post(url, headers=sess, json=data).status_code, 403)
+
     def test_settings_deepseek_key_lifecycle_and_dual_sync(self) -> None:
         current_balance = ["88.50"]
         srv, thr, seen = _start_fake_deepseek_server(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ from .quota_collector import (
     DEEPSEEK_EXPECTED_PROVIDER,
     DEEPSEEK_POOL_ID,
     collect_and_write_deepseek_observation,
+    _wallet_tag,
     wallet_query_status,
     fetch_deepseek_balance_http,
 )
@@ -160,6 +162,10 @@ class V1HandoffResumeInput(StrictModel):
     to_session_id: str | None = Field(default=None, max_length=64)
     to_external_session_ref: str = Field(default="", max_length=256)
     require_new_session: bool = True
+
+
+class WalletConfirmation(StrictModel):
+    challenge: str = Field(pattern="^[a-f0-9]{32}$")
 
 
 class V1DeepSeekKeyInput(StrictModel):
@@ -1079,6 +1085,47 @@ def build_v1_engine_routes(
         sync_res = engine.sync_pool_from_observations(DEEPSEEK_POOL_ID)
         return _summarize_deepseek_collect(collect_raw, api_key), sync_res
 
+    # Process-local Owner statement only. Never an identity or admission input.
+    def wallet_statement(state, key, wallet):
+        if wallet["code"] != "CURRENT":
+            state.pop("statement", None)
+            return False
+        evidence = (_wallet_tag(engine.collector_secret, key), wallet["expires_at"],
+                    wallet["balance_cny"], wallet["availability"])
+        if state.get("statement") != evidence:
+            state.pop("statement", None)
+        return evidence
+
+    async def wallet_confirmation(r: Request):
+        owner_only(*resolve_auth(r))
+        body = await payload(r, WalletConfirmation) if r.method == "POST" else None
+        state = _get_ds_cred_state(r)
+        headers = {"Cache-Control": "no-store"}
+        with state["lock"]:
+            if r.method == "DELETE":
+                state.pop("statement", None)
+                state.pop("challenge", None)
+                return JSONResponse({"owner_confirmed": False}, headers=headers)
+            key, _ = _resolve_deepseek_key(r)
+            now = engine._now()
+            wallet = wallet_query_status(engine.quota_observations_path, key=key,
+                                         secret=engine.collector_secret, now=now)
+            evidence = wallet_statement(state, key, wallet)
+            if not evidence:
+                state.pop("challenge", None)
+                raise Problem(409, "请先刷新当前钱包余额")
+            if r.method in ("GET", "HEAD"):
+                challenge = secrets.token_hex(16)
+                state["challenge"] = (challenge, evidence, now + 60)
+                return JSONResponse({"challenge": challenge, "masked_key": _mask_api_key(key),
+                                     "wallet": wallet}, headers=headers)
+            pending = state.pop("challenge", None)
+            if not pending or pending[:2] != (body.challenge, evidence) or now >= pending[2]:
+                raise Problem(409, "确认已失效，请重新核对钱包")
+            state["statement"] = evidence
+            return JSONResponse({"owner_confirmed": True, "execution_verified": False,
+                                 "expires_at": evidence[1]}, headers=headers)
+
     async def deepseek_quota_settings_get(r: Request):
         require_control_auth(r)
         cred_state = _get_ds_cred_state(r)
@@ -1087,10 +1134,13 @@ def build_v1_engine_routes(
             pool = engine.get_pool_state(DEEPSEEK_POOL_ID)
             wallet = wallet_query_status(engine.quota_observations_path, key=key,
                                          secret=engine.collector_secret, now=engine._now())
+            wallet_statement(cred_state, key, wallet)
+            confirmed = "statement" in cred_state
         adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
         gate = getattr(adapter, "budget_gate", None) or getattr(r.app.state, "gate", None)
         return JSONResponse(
             {
+                "owner_confirmed": confirmed,
                 "wallet_query": wallet,
                 "wake_blockers": list(adapter.wake_blockers()) if adapter else ["ADAPTER_MISSING"],
                 "wallet_budget": gate.budget_view()["pools"][DEEPSEEK_POOL_ID] if gate else None,
@@ -1114,6 +1164,8 @@ def build_v1_engine_routes(
         cred_state = _get_ds_cred_state(r)
 
         with cred_state["lock"]:
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
             _, err_resp = _try_revoke_deepseek_observation(engine)
@@ -1181,6 +1233,8 @@ def build_v1_engine_routes(
                     },
                     status_code=409,
                 )
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             collect_summary, sync_res = _persist_fetched_deepseek(
                 api_key=key,
                 balance_url=balance_url,
@@ -1206,6 +1260,8 @@ def build_v1_engine_routes(
         cred_state = _get_ds_cred_state(r)
 
         with cred_state["lock"]:
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
             sync_res, err_resp = _try_revoke_deepseek_observation(engine)
@@ -1241,6 +1297,8 @@ def build_v1_engine_routes(
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/settings/deepseek-quota/confirmation", wallet_confirmation,
+              methods=["GET", "POST", "DELETE"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_get, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_post, methods=["POST"]),
         Route("/api/v1/engine/settings/deepseek-quota/refresh", deepseek_quota_settings_refresh, methods=["POST"]),

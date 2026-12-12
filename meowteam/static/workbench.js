@@ -161,7 +161,7 @@ function showLocked(reason, mode = "no_session") {
   authed = false;
   ++dsReadVersion;
   clearTimeout(dsExpiryTimer);
-  for (const id of ["v2-ds-query", "v2-ds-wake", "v2-ds-budget", "v2-ds-key-feedback"]) {
+  for (const id of ["v2-ds-owner", "v2-ds-query", "v2-ds-wake", "v2-ds-budget", "v2-ds-key-feedback"]) {
     byId(id)?.replaceChildren();
   }
   if (byId("v2-ds-api-key-input")) byId("v2-ds-api-key-input").value = "";
@@ -3160,6 +3160,8 @@ async function loadDeepSeekSettings() {
   const version = ++dsReadVersion;
   clearTimeout(dsExpiryTimer);
   const query = byId("v2-ds-query"), wake = byId("v2-ds-wake");
+  const statement = byId("v2-ds-owner");
+  statement.textContent = "";
   query.textContent = "钱包来源待核验";
   wake.textContent = "自动唤醒待检查";
   const budget = byId("v2-ds-budget");
@@ -3172,7 +3174,11 @@ async function loadDeepSeekSettings() {
     if (evidence.code === "CURRENT" && remaining > 0 && Number.isFinite(evidence.balance_cny)) {
       query.textContent = "当前查询密钥已核验 · 钱包余额 ¥" + evidence.balance_cny.toFixed(2) +
         (evidence.availability === "EXHAUSTED" ? " · 暂不可用" : "");
+      statement.textContent = data.owner_confirmed
+        ? "Owner 已声明本次钱包与登录账户一致 · 换号请手动撤销，执行身份仍待核验"
+        : "Owner 尚未确认本次钱包 · 可在本机运行 scripts/deepseek_wallet.py";
       dsExpiryTimer = setTimeout(() => {
+        if (version === dsReadVersion) statement.textContent = "";
         if (version === dsReadVersion) query.textContent = "余额已过期，请刷新";
       }, remaining);
     } else {
