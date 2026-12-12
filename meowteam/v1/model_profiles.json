@@ -63,15 +63,15 @@
       "escalation": {
         "on_consecutive_failures": 2,
         "next_effort": "high",
-        "fallback_model_id": "gpt-6.2-astra"
+        "fallback_model_id": "gpt-6.3-astra"
       },
       "allowed_task_types": ["design", "review", "task_planning"]
     },
     {
       "provider": "openai_plus",
       "client_app": "chatgpt",
-      "display_name": "GPT-6.2 Astra",
-      "model_id": "gpt-6.2-astra",
+      "display_name": "GPT-6.3 Astra",
+      "model_id": "gpt-6.3-astra",
       "pool": "",
       "role": "chief_escalation",
       "status": "STANDBY",

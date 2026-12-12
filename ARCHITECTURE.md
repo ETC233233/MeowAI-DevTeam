@@ -79,9 +79,22 @@ running → failed（运行失败或租约耗尽）
 | Antigravity Windows CLI | Google 提供独立 CLI 和 Windows 安装入口，命令 `agy`。本机 PATH 和已检查的常见目录中未找到该命令。用户提供的桌面设置显示 App 2.38.0 和 Remote Control；该设置属于桌面端。 | 安装后的实际 CLI 版本、Windows 环境权限、账号模型列表和运行结果。 [官方下载](https://antigravity.google/download) |
 | Antigravity 调用 | `agy models` 枚举模型；官方示例含 `gemini-4-neon-medium` 与 `gemini-4-hydrogen-medium`。`-p` 为无头单次执行，`--output-format json` 单对象、`stream-json` 为逐行事件，`--json-schema` 用于约束结果。`--print-timeout` 应显式设置，文档默认 `0s` 即无超时。成功须同时判断进程退出码、JSON 状态与报告结构。 | 同版本 CLI 实测 stdout/stderr、错误码、超时时能否退出、模型与权限开关；先以无敏感数据的只读任务进行。 [无头模式](https://antigravity.google/docs/cli/headless/) · [CLI 参数](https://antigravity.google/docs/cli/reference/) |
 | Antigravity 认证 | CLI 支持官方交互式登录并由 CLI 管理会话。自动桥接可采用单独授权的 Gemini API key 模式，需设置 `modelProvider: "gemini"` 和环境变量 `GEMINI_API_KEY`。也可直接调用 Gemini API，跳过桌面会话。 | 安装与认证需 Owner 授权。调度器不会提取、复制或复用 Antigravity OAuth 凭据。 [官方认证](https://antigravity.google/docs/install?tab=cli) |
-| OpenAI | 官方 `POST /v1/responses`、Bearer API key，模型目录有 `gpt-6.2-astra` 和 `gpt-6.2-sol`，可使用 Structured Outputs。 | 当前 API 项目的模型权限、配额和实际响应。建议先用 Sol 验证；费用与模型要由 Owner 确认。 [模型目录](https://developers.openai.com/api/docs/models) · [API 认证](https://developers.openai.com/api/reference/overview) · [结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses) |
+| OpenAI | 官方 `POST /v1/responses`、Bearer API key，模型与 Structured Outputs 能力按实际入口核验。 | 当前 API 项目的模型权限、配额和实际响应。建议先用 Sol 验证；费用与模型要由 Owner 确认。 [模型目录](https://developers.openai.com/api/docs/models) · [API 认证](https://developers.openai.com/api/reference/overview) · [结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses) |
 | DeepSeek | 官方 `https://api.deepseek.com/chat/completions` 接受 Bearer API key，`GET /models` 列模型。公开模型名 `deepseek-flash` 对应 DeepSeek-V4.1-Flash-1017。JSON Object 模式仍需校验空响应、截断和结构是否符合本地协议。 | 当前 API 项目权限、模型响应、费用和实测能力。 [模型版本](https://api-docs.deepseek.com/quick_start/pricing/) · [认证示例](https://api-docs.deepseek.com/) · [模型列表](https://api-docs.deepseek.com/api/list-models/) · [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) |
 | Gemini / Claude | Gemini API 官方模型代码是 `gemini-4-neon`、`gemini-4-hydrogen`，不同于 CLI 的推理档位名称。Anthropic 官方模型 ID 是 `claude-sonnet-5-5`。 | 用户项目权限、视觉输入、额度。Claude 默认不开启厂商调用。 [Gemini 模型](https://aistudio.google.com/docs/models) · [Claude 模型](https://platform.claude.com/docs/en/models/overview) |
+
+## Codex 多智能体工作流审查（2026-12-12）
+
+本次更新针对 MeowAI 维护的模型目录和 Codex CLI 适配器。Astra 的配置 ID 为 `gpt-6.3-astra`，Sol 保持 `gpt-6.2-sol`。Sol 的升级目标为 Astra。模型别名仅供选人使用，历史会话、授权记录和客户端证据保留原始 ID。旧会话不能据此获得新模型的身份。
+
+| 环节 | 已验证的行为 | 后续工作 |
+|---|---|---|
+| 模型目录 | 禁止重复 ID、失效引用和循环候补。入口与交接识别复用 Astra ID。 | 将配置文件和 Python 常量统一到带版本的模型目录，旧任务保留创建时的目录版本。 |
+| 候补与授权 | 权重处理可用候选，升级目标仅表示偏好。Astra 仍为 STANDBY，正常恢复接口不会放行。 | 给接替者创建独立受控授权，绑定模型、档位、入口、任务、预算和有效期。不要开放通用的待命模型放行开关。 |
+| 交接 | 测试中先核对原执行停止证据与仓库 SHA，再创建新尝试。启动前校验模型、档位和有效并发。 | 将准入检查与启动预留纳入同一事务，覆盖并发取消、授权过期与进程崩溃。 |
+| 真实执行 | 缺少受控执行器时拒绝自动启动。模拟执行器只验证参数传递和证据比对。 | 受控执行器接入后，用隔离仓库验收限额、回执、结算及重启不重复派发。 |
+
+优先完成授权与结算闭环，再扩大自动候补范围。桌面会话、CLI 子进程与原生子代理是不同入口，一个入口的模型可用性不能替代另一个入口的授权。
 
 ## 下一阶段
 

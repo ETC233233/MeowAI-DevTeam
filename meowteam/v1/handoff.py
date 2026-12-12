@@ -15,6 +15,8 @@ import hashlib
 import json
 from typing import Any
 
+from .profiles import ASTRA_ID
+
 HANDOFF_TRIGGER_REASONS = (
     "PHASE_COMPLETED",
     "CONTEXT_LIMIT",
@@ -178,7 +180,7 @@ def normalize_observed_model_family(raw_model: str | None) -> str:
         ("deepseek-flash", "deepseek-v4.1-flash-1017"),
         ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
         ("gpt-6.2-sol", "gpt-6.2-sol"),
-        ("gpt-6.2-astra", "gpt-6.2-astra"),
+        (ASTRA_ID, ASTRA_ID),
         ("gpt-6-luna", "gpt-6-luna"),
     )
     for pref, canon in prefixes:

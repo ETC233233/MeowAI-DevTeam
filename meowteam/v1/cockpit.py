@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from .engine import EngineError, V1ControlEngine
 from .neon_bridge import RealAgentApiClient
+from .profiles import ASTRA_LABEL
 
 COCKPIT_HEARTBEAT_TTL_SECONDS = 120.0
 
@@ -2816,7 +2817,7 @@ class CockpitService:
                 "mcpServers": {"meowai-antigravity": _entry("antigravity", "gemini-neon", "sess-agy-01")},
             },
             "chatgpt": {
-                "title": "ChatGPT 客户端（GPT-6.2 Sol / Astra）",
+                "title": f"ChatGPT 客户端（GPT-6.2 Sol / {ASTRA_LABEL}）",
                 "note": "先在工作台签发绑定到 (chatgpt, gpt-6.2-sol, session_id) 的独立凭据，拉取消息先租约后确认送达。",
                 "mcpServers": {"meowai-chatgpt": _entry("chatgpt", "gpt-6.2-sol", "sess-chatgpt-01")},
             },

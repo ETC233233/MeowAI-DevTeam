@@ -19,6 +19,10 @@ REQUIRED_MODEL_FIELDS = (
     "allowed_task_types",
 )
 
+# Shared by the desktop, CLI, handoff audit and cockpit.
+ASTRA_ID = "gpt-6.3-astra"
+ASTRA_LABEL = ASTRA_ID.replace("gpt-", "GPT-").replace("-astra", " Astra")
+
 MODEL_ALIASES: dict[str, str] = {
     "neon": "gemini-neon",
     "gemini-neon": "gemini-neon",
@@ -28,8 +32,7 @@ MODEL_ALIASES: dict[str, str] = {
     "gemini-carbon": "gemini-carbon",
     "sol": "gpt-6.2-sol",
     "gpt-6.2-sol": "gpt-6.2-sol",
-    "astra": "gpt-6.2-astra",
-    "gpt-6.2-astra": "gpt-6.2-astra",
+    "astra": ASTRA_ID,
     "luna": "gpt-6-luna",
     "gpt-6-luna": "gpt-6-luna",
     "deepseek": "deepseek-v4.1-flash-1017",
@@ -165,6 +168,8 @@ def load_model_profiles(
             if field not in item:
                 raise ValueError(f"Missing required model profile field: {field}")
         model_id = str(item["model_id"]).strip().lower()
+        if not model_id or model_id in profiles:
+            raise ValueError(f"Empty or duplicate model_id: {model_id}")
         default_effort = str(item["default_effort"]).strip().lower()
         supported = tuple(str(e).strip().lower() for e in (item.get("supported_efforts") or [default_effort]))
         if default_effort not in supported:
@@ -183,6 +188,27 @@ def load_model_profiles(
             display_name=str(item.get("display_name") or "").strip(),
             agentapi_model=str(item.get("agentapi_model") or "").strip(),
         )
+    # Fallback metadata is advisory, but it must form finite paths to known IDs.
+    checked = set()
+    for mid in profiles:
+        path_ids = set()
+        current = mid
+        while current not in checked:
+            if current in path_ids:
+                raise ValueError(f"Fallback cycle at {current}")
+            path_ids.add(current)
+            escalation = profiles[current].escalation
+            if escalation is None:
+                break
+            if not isinstance(escalation, dict):
+                raise ValueError(f"Invalid escalation for {current}")
+            target = escalation.get("fallback_model_id")
+            if target is None:
+                break
+            if not isinstance(target, str) or target not in profiles:
+                raise ValueError(f"Invalid fallback for {current}: {target}")
+            current = target
+        checked.update(path_ids)
     active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
     if enable_deepseek_dispatch:
         ds_id = "deepseek-v4.1-flash-1017"

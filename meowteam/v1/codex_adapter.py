@@ -451,6 +451,8 @@ class CodexCliAdapter:
         dispatch_id: str = "",
         allow_v1_override_id: str | None = None,
         require_attempt: bool = False,
+        requested_model: str | None = None,
+        requested_effort: str | None = None,
     ) -> dict[str, Any]:
         pool = self.engine.get_pool_state("work_codex")
         att: dict[str, Any] | None = None
@@ -462,6 +464,12 @@ class CodexCliAdapter:
             )
             if att_err is not None:
                 return {**att_err, "v1_pool": pool}
+            for key, requested in (("model_id", requested_model), ("effort", requested_effort)):
+                if requested is not None and (not requested.strip() or
+                        requested.strip().lower() != str(att.get(key) or "").strip().lower()):
+                    return {"allowed": False, "code": "ATTEMPT_PARAMETER_MISMATCH",
+                            "reason": f"{key} differs from admitted attempt; create a new handoff",
+                            "v1_pool": pool}
 
         eff = pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
@@ -503,7 +511,7 @@ class CodexCliAdapter:
                     "v1_pool": pool,
                 }
 
-        max_slots = int(pool.get("max_slots") or 0)
+        max_slots = int(pool.get("effective_max_slots", pool.get("max_slots")) or 0)
         in_use = int(pool.get("in_use_slots") or 0)
         already_counted = bool(
             att is not None
@@ -557,6 +565,8 @@ class CodexCliAdapter:
             dispatch_id=dispatch_id,
             allow_v1_override_id=override_id,
             require_attempt=True,
+            requested_model=model_id,
+            requested_effort=effort,
         )
         if not gate["allowed"]:
             return {
