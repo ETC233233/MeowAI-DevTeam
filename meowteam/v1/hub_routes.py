@@ -29,6 +29,7 @@ from .quota_collector import (
     DEEPSEEK_EXPECTED_PROVIDER,
     DEEPSEEK_POOL_ID,
     collect_and_write_deepseek_observation,
+    wallet_query_status,
     fetch_deepseek_balance_http,
 )
 
@@ -1084,10 +1085,14 @@ def build_v1_engine_routes(
         with cred_state["lock"]:
             key, source = _resolve_deepseek_key(r)
             pool = engine.get_pool_state(DEEPSEEK_POOL_ID)
+            wallet = wallet_query_status(engine.quota_observations_path, key=key,
+                                         secret=engine.collector_secret, now=engine._now())
         adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
         gate = getattr(adapter, "budget_gate", None) or getattr(r.app.state, "gate", None)
         return JSONResponse(
             {
+                "wallet_query": wallet,
+                "wake_blockers": list(adapter.wake_blockers()) if adapter else ["ADAPTER_MISSING"],
                 "wallet_budget": gate.budget_view()["pools"][DEEPSEEK_POOL_ID] if gate else None,
                 "configured": key is not None,
                 "masked_key": _mask_api_key(key) if key is not None else None,

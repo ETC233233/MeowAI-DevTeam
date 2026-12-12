@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http.client import IncompleteRead
+import hmac
 import json
 import math
 import socket
@@ -310,6 +311,40 @@ def fetch_deepseek_balance_http(
 
 
 
+def _wallet_tag(secret: bytes, api_key: str) -> str:
+    # Credential continuity only. Never treat this as a Harness login identity.
+    return hmac.digest(secret, b"meowai:wallet-query:v1:" + api_key.strip().encode(), "sha256").hex()
+
+
+def wallet_query_status(path: Path | None, *, key: str | None, secret: bytes | None, now: float) -> dict:
+    """Read only the locally signed wallet evidence. No network, credentials or tags returned."""
+    if not key:
+        return {"code": "KEY_MISSING"}
+    if not path or not secret:
+        return {"code": "QUOTA_MISSING"}
+    try:
+        with Path(path).open("rb") as stream:
+            data = json.loads(stream.read(65537))
+        row = data.get(DEEPSEEK_POOL_ID) if isinstance(data, dict) else None
+        verdict = validate_pool_snapshot_row(pool_id=DEEPSEEK_POOL_ID, row=row,
+                                             collector_secret=secret, now_ts=now)
+        if not verdict["ok"]:
+            return {"code": verdict["code"]}
+        if verdict["availability"] == "COOLDOWN":
+            return {"code": "QUOTA_COOLDOWN"}
+        tag = row.get("wallet_query_tag")
+        if not isinstance(tag, str) or not tag:
+            return {"code": "REFRESH_REQUIRED"}
+        if not hmac.compare_digest(tag.encode(), _wallet_tag(secret, key).encode()):
+            return {"code": "KEY_CHANGED"}
+        if row.get("currency") != "CNY" or "balance_cny" not in verdict["metrics"]:
+            return {"code": "QUOTA_UNKNOWN"}
+        return {"code": "CURRENT", "balance_cny": verdict["metrics"]["balance_cny"],
+                "availability": verdict["availability"], "expires_at": verdict["expires_at"]}
+    except (OSError, ValueError, TypeError, OverflowError):
+        return {"code": "QUOTA_UNVERIFIED"}
+
+
 def collect_and_write_deepseek_observation(
     observations_path: Path,
     *,
@@ -352,6 +387,7 @@ def collect_and_write_deepseek_observation(
         "account_ref": clean_account_ref,
         "source": DEEPSEEK_COLLECTOR_SOURCE,
         "observation_basis": "deepseek_official_balance_api",
+        "wallet_query_tag": _wallet_tag(secret, api_key) if api_key else "",
         "currency": currency,
         "checked_at": now_dt.isoformat(timespec="seconds"),
         "expires_at": exp_dt.isoformat(timespec="seconds"),

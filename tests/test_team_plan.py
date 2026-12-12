@@ -92,3 +92,13 @@ class TeamPlanTests(unittest.TestCase):
         for weight in (-1, 101, True):
             with self.assertRaises(ValueError):
                 self.preview(mode="weighted", weights={"gemini-neon": dict(leader=weight, execute=50, qa=50)})
+
+    def test_deepseek_uses_its_own_runtime_not_antigravity(self):
+        bridge = SimpleNamespace(resolve_repo_path=lambda ref: "sample", bridge_url=None)
+        result = dict(stage="execute", model="deepseek-v4.1-flash-1017")
+        adapter = SimpleNamespace(wake_blockers=lambda: ["ACCOUNT_UNVERIFIED"])
+        blocked = runtime_blocks(self.engine, self.task, bridge, result, adapter)
+        self.assertEqual(blocked, ["执行账户未与查询钱包核验"])
+        self.assertTrue(runtime_blocks(self.engine, self.task, bridge, result))
+        adapter.wake_blockers = lambda: []
+        self.assertFalse(runtime_blocks(self.engine, self.task, bridge, result, adapter))

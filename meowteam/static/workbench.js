@@ -159,6 +159,13 @@ const UNLOCK_MODES = {
 function showLocked(reason, mode = "no_session") {
   renderTeamOverview([], true);
   authed = false;
+  ++dsReadVersion;
+  clearTimeout(dsExpiryTimer);
+  for (const id of ["v2-ds-query", "v2-ds-wake", "v2-ds-budget", "v2-ds-key-feedback"]) {
+    byId(id)?.replaceChildren();
+  }
+  if (byId("v2-ds-api-key-input")) byId("v2-ds-api-key-input").value = "";
+  renderDeepSeekSettingsStatus(null);
   ++quotaRequest;
   ++overviewRequest;
   ++teamEpoch;
@@ -3147,13 +3154,39 @@ function renderDeepSeekSettingsStatus(data) {
   }
 }
 
+let dsReadVersion = 0, dsExpiryTimer;
 async function loadDeepSeekSettings() {
   if (!authed) return;
+  const version = ++dsReadVersion;
+  clearTimeout(dsExpiryTimer);
+  const query = byId("v2-ds-query"), wake = byId("v2-ds-wake");
+  query.textContent = "钱包来源待核验";
+  wake.textContent = "自动唤醒待检查";
   const budget = byId("v2-ds-budget");
   if (budget) budget.textContent = "钱包预算待核验";
   try {
     const data = await api("/api/v1/engine/settings/deepseek-quota");
-    if (!authed) return;
+    if (!authed || version !== dsReadVersion) return;
+    const evidence = data.wallet_query || {};
+    const remaining = evidence.expires_at * 1000 - Date.now();
+    if (evidence.code === "CURRENT" && remaining > 0 && Number.isFinite(evidence.balance_cny)) {
+      query.textContent = "当前查询密钥已核验 · 钱包余额 ¥" + evidence.balance_cny.toFixed(2) +
+        (evidence.availability === "EXHAUSTED" ? " · 暂不可用" : "");
+      dsExpiryTimer = setTimeout(() => {
+        if (version === dsReadVersion) query.textContent = "余额已过期，请刷新";
+      }, remaining);
+    } else {
+      query.textContent = ({KEY_MISSING:"尚未配置余额查询密钥", KEY_CHANGED:"密钥已变更，请重新查询余额",
+        REFRESH_REQUIRED:"旧记录未绑定查询密钥，请刷新", QUOTA_EXPIRED:"余额已过期，请刷新",
+        CURRENT:"余额已过期，请刷新"})[evidence.code] || "当前密钥的余额未核验，请刷新";
+    }
+    const reasons = {ADAPTER_MISSING:"未接入执行器", ROUTE_DISABLED:"派单开关未开启",
+      CLIENT_MISSING:"未找到 Harness", BUDGET_GATE_REQUIRED:"缺少预算门禁",
+      ACCOUNT_UNVERIFIED:"Harness 登录账户与查询钱包尚未核验为同一账户",
+      EXECUTION_ADMISSION_REQUIRED:"受控执行器未接入"};
+    wake.textContent = data.wake_blockers?.length
+      ? "自动唤醒已暂停 · " + data.wake_blockers.map(code => reasons[code] || code).join("；")
+      : "自动唤醒仍需派单时核验额度和授权";
     const wallet = data.wallet_budget;
     if (budget && wallet && wallet.task_cap === null && Number.isFinite(wallet.daily_cap)) {
       budget.textContent = "不设单次上限 · 每日派单预算 ¥" + wallet.daily_cap.toFixed(2) +
@@ -3161,7 +3194,12 @@ async function loadDeepSeekSettings() {
     }
     renderDeepSeekSettingsStatus(data);
   } catch (err) {
-    if (authed) setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");
+    if (authed && version === dsReadVersion) {
+      renderDeepSeekSettingsStatus(null);
+      query.textContent = "暂时无法核验余额来源";
+      wake.textContent = "自动唤醒状态未知";
+      setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");
+    }
   }
 }
 
@@ -3180,6 +3218,7 @@ async function saveDeepSeekKey() {
     });
     if (input) input.value = "";
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     const col = res?.collect || {};
     if (col.ok) {
       setDeepSeekFeedback(`已保存并同步余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
@@ -3211,6 +3250,7 @@ byId("v2-ds-key-refresh-btn")?.addEventListener("click", async () => {
       body: {},
     });
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     const col = res?.collect || {};
     if (col.ok) {
       setDeepSeekFeedback(`已刷新余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
@@ -3241,6 +3281,7 @@ byId("v2-ds-key-clear-btn")?.addEventListener("click", async () => {
     const input = byId("v2-ds-api-key-input");
     if (input) input.value = "";
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     setDeepSeekFeedback(res.configured ? `已清除本机保存的 Key；当前回退环境变量 ${res.masked_key}` : "已清除本机保存的 DeepSeek Key。", "ok");
     void loadQuotaCenter();
     void loadV1Overview();

@@ -347,6 +347,22 @@ class DeepSeekHarnessAdapter:
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
         self._runner = runner
 
+    def wake_blockers(self) -> list[str]:
+        """Describe installed routes without invoking a runner or polling an account."""
+        blocked = []
+        profile = self.engine.profiles.get("deepseek")
+        if not profile or profile.model_id not in self.engine.profiles.active_route_models:
+            blocked.append("ROUTE_DISABLED")
+        if not self.dsh_bin:
+            blocked.append("CLIENT_MISSING")
+        if self.budget_gate is None:
+            blocked.append("BUDGET_GATE_REQUIRED")
+        if self._runner is None or self.engine.require_attested_quota:
+            blocked.append("ACCOUNT_UNVERIFIED")
+        if self._runner is None:
+            blocked.append("EXECUTION_ADMISSION_REQUIRED")
+        return blocked
+
     def _validate_launchable_attempt(
         self,
         *,

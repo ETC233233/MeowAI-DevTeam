@@ -23,6 +23,7 @@ from meowteam.v1.quota_collector import (
     parse_deepseek_balance_payload,
     read_and_validate_pool_snapshot,
     write_signed_gemini_observations,
+    wallet_query_status,
 )
 from scripts import collect_deepseek_quota
 
@@ -192,6 +193,31 @@ class DeepSeekQuotaCollectorTests(unittest.TestCase):
         )
         self.assertEqual(len(requests), 2)
         return result
+
+    def test_wallet_tag_rotation_expiry_and_tamper_do_not_confer_execution_identity(self):
+        collect_and_write_deepseek_observation(
+            self.obs_path, api_key=TEST_API_KEY, secret=COLLECTOR_SECRET,
+            checked_at=datetime.fromtimestamp(self.clock.now, timezone.utc), ttl_seconds=30,
+            fetcher=lambda *a, **kw: {"is_available": True,
+                                      "balance_infos": [{"currency": "CNY", "total_balance": "42.00"}]})
+        def status(key=TEST_API_KEY, offset=0):
+            return wallet_query_status(self.obs_path, key=key, secret=COLLECTOR_SECRET,
+                                       now=self.clock.now+offset)
+        self.assertEqual(status()["balance_cny"], 42)
+        self.assertEqual(status("other-key"), {"code": "KEY_CHANGED"})
+        self.assertEqual(status(offset=31), {"code": "QUOTA_EXPIRED"})
+        self.assertNotIn(TEST_API_KEY, self.obs_path.read_text(encoding="utf8"))
+        strict = read_and_validate_pool_snapshot(
+            self.obs_path, pool_id="deepseek", collector_secret=COLLECTOR_SECRET, now_ts=self.clock.now,
+            expected_account_ref="deepseek:wallet", require_attested_identity=True)
+        self.assertFalse(strict["ok"])
+        data = json.loads(self.obs_path.read_text(encoding="utf8"))
+        data["deepseek"]["balance_cny"] = 1000
+        self.obs_path.write_text(json.dumps(data), encoding="utf8")
+        self.assertEqual(status(), {"code": "QUOTA_UNVERIFIED"})
+        data["deepseek"].pop("wallet_query_tag")
+        update_signed_pool_observation(self.obs_path, "deepseek", data["deepseek"], COLLECTOR_SECRET)
+        self.assertEqual(status(), {"code": "REFRESH_REQUIRED"})
 
     def test_incomplete_http_read_then_success_on_single_retry(self):
         result = self._collect_from_truncated_http_fixture(failed_attempts=1)

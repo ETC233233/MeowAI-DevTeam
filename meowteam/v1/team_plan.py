@@ -286,12 +286,25 @@ def plan(engine, task, req, proposal=None, leaders=()):
                 stage="qa" if verified else "execute", sha=task.get("verified_commit_sha"))
 
 
-def runtime_blocks(engine, task, orchestrator, result):
+def runtime_blocks(engine, task, orchestrator, result, adapter=None):
     blocks = []
     if not task["base_sha"] or not task["verify_cmd_id"] or not task["repo_ref"]:
         blocks.append("请配置仓库、基准提交和验证命令")
     elif not orchestrator or not orchestrator.resolve_repo_path(task["repo_ref"]):
         blocks.append("此仓库未映射到本机工作区")
+    target = result["reviewer" if result["stage"] == "qa" else "model"]
+    profile = engine.profiles.get(target)
+    if profile and profile.pool == "deepseek":
+        if not adapter:
+            blocks.append("尚未接入 DeepSeek 执行器")
+        else:
+            for code in adapter.wake_blockers():
+                blocks.append({"ROUTE_DISABLED": "DeepSeek 自动派单未启用",
+                               "CLIENT_MISSING": "未找到 DeepSeek Harness",
+                               "BUDGET_GATE_REQUIRED": "钱包预算门禁未接入",
+                               "ACCOUNT_UNVERIFIED": "执行账户未与查询钱包核验",
+                               "EXECUTION_ADMISSION_REQUIRED": "受控执行器未接入"}.get(code, code))
+        return blocks
     if not orchestrator or not orchestrator.bridge_url or not orchestrator.bridge_leader_token:
         blocks.append("尚未接通执行桥")
     # The built-in HTTP sender rejects unbounded execution in neon_bridge.
@@ -315,7 +328,7 @@ def check_selection(request, engine, orchestrator, body, stage):
             or body.model != result["model" if stage == "execute" else "reviewer"]
             or (stage == "qa" and (not result["sha"] or body.target_commit_sha != result["sha"]))):
         raise Problem(409, "任务或人选发生变化，请重新预览")
-    blocks = result["blockers"] + runtime_blocks(engine, task, orchestrator, result)
+    blocks = result["blockers"] + runtime_blocks(engine, task, orchestrator, result, getattr(request.app.state, "deepseek_adapter", None))
     if blocks:
         raise Problem(409, "；".join(blocks))
 
@@ -327,7 +340,7 @@ def routes(engine, control, resolve, orchestrator):
         task = engine.get_task(req.task_id)
         proposal = get_proposal(r.app, engine, task) if req.mode == "leader" else None
         result = plan(engine, task, req, proposal, bound_leaders(r.app, engine) if req.mode == "weighted" else ())
-        result["runtime"] = runtime_blocks(engine, task, orchestrator, result)
+        result["runtime"] = runtime_blocks(engine, task, orchestrator, result, getattr(r.app.state, "deepseek_adapter", None))
         result["saved"] = latest(engine, task["task_id"], "team.saved")
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
