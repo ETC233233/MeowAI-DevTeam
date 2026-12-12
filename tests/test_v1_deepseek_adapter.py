@@ -16,6 +16,7 @@ from meowteam.v1.cockpit import zstd_decompression_available
 from meowteam.v1.deepseek_adapter import (
     DeepSeekHarnessAdapter,
     DeepSeekWakeStore,
+    RunnerNotStarted,
     build_dsh_model_patch_yaml,
     build_handoff_recovery_prompt,
     extract_deepseek_param_evidence,
@@ -129,6 +130,55 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         args = dict(task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
                     prompt="fixture", workspace_path=str(self.root))
         return adapter, budget, args, calls
+
+    def test_callable_is_not_identity_proof(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        self.engine.require_attested_quota = True
+        with patch.object(adapter, "_check_v1_pool_only", return_value={"allowed": True}):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "ACCOUNT_UNVERIFIED")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_model_patch_failure_releases_before_launch(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch("meowteam.v1.deepseek_adapter.tempfile.mkstemp", side_effect=OSError("full")):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "FAILED_NOT_STARTED")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_disconnect_after_send_keeps_budget_and_redacts_command(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        def disconnect(*a, **kw):
+            calls.append(1)
+            raise BrokenPipeError("private-command-marker")
+        adapter._runner = disconnect
+        result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertNotIn("private-command-marker", str(result))
+        self.assertEqual(adapter.trigger_attempt(**args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+
+    def test_pending_webhook_is_never_overwritten(self):
+        self._enable_deepseek_pool_in_fixture()
+        entry = "deepseek_harness_webhook"
+        task, att = self._create_open_attempt(dispatch_id="pending-wh", entrypoint=entry)
+        budget = self._make_funded_budget_gate()
+        adapter = DeepSeekHarnessAdapter(engine=self.engine, state_store=self.store,
+            budget_gate=budget, dsh_bin="dsh.cmd", sessions_dir=self.sessions_dir,
+            runner=lambda *a, **kw: self.fail("unexpected launch"))
+        target = self.root / "pending.trigger"
+        target.write_bytes(b"prior dispatch")
+        with self.assertRaises(EngineError) as error:
+            adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                dispatch_id=att["dispatch_id"], prompt="new", workspace_path=str(self.root),
+                entrypoint=entry, effort=None, webhook_trigger_file=target)
+        self.assertEqual(error.exception.code, "WEBHOOK_TRIGGER_FAILED")
+        self.assertEqual(target.read_bytes(), b"prior dispatch")
+        self.assertFalse(list(self.root.glob("*.tmp")))
+        self.assertFalse(budget.list_active_reservations())
 
     def test_same_model_on_api_key_route_does_not_settle_account_wallet(self):
         adapter, budget, args, calls = self._settlement_fixture()
@@ -414,10 +464,10 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertIn(r_wh["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
         self.engine.fail_attempt(attempt_id=a_wh["attempt_id"], dispatch_id=a_wh["dispatch_id"], reason="cleanup", source="fixture")
 
-        # 3. Explicit pre-launch failure (OSError spawn failure) RELEASES reservation!
+        # 3. Explicit pre-launch failure (explicit no-start receipt) RELEASES reservation!
         t_spawn, a_spawn = self._create_open_attempt(dispatch_id="dsh-spawn-fail-01")
         def fail_spawn(*args, **kwargs):
-            raise FileNotFoundError("dsh not found at exec time")
+            raise RunnerNotStarted("dsh not found at exec time")
 
         adapter_spawn = DeepSeekHarnessAdapter(
             engine=self.engine,

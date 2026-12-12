@@ -17,7 +17,7 @@ Guarantees:
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -44,6 +44,30 @@ DSH_MODEL_MAP: dict[str, tuple[str, str]] = {
     # Canonical V1 model_id -> (dsh provider, dsh model slug)
     "deepseek-v4.1-flash-1017": (DSH_EXECUTION_PROVIDER, "deepseek-flash"),
 }
+
+
+class RunnerNotStarted(Exception):
+    """Runner guarantees no process was spawned and no request was sent."""
+
+
+def _publish_trigger(target: Path, payload: dict) -> None:
+    """Publish only a complete message, never overwrite an unconsumed one."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False)
+        if os.name == "nt":
+            # Windows rename fails if the destination exists. POSIX rename overwrites.
+            os.rename(name, target)
+            name = None
+            return
+        os.link(name, target)
+    finally:
+        # Cleanup failure after publication must never imply a failed launch.
+        if name is not None:
+            with suppress(OSError):
+                os.unlink(name)
 
 
 def _utc_now_iso() -> str:
@@ -641,6 +665,13 @@ class DeepSeekHarnessAdapter:
                 "dispatch_id": dispatch_id,
             }
 
+        # A callable alone supplies no proof of the active Harness identity.
+        if self.engine.require_attested_quota and self._runner is not None:
+            return {"outcome": "GATE_BLOCKED", "dispatched": False,
+                    "gate": {"allowed": False, "gate": "execution_admission",
+                             "code": "ACCOUNT_UNVERIFIED",
+                             "reason": "Harness 登录身份尚未与查询钱包核验"}}
+
         if self._runner is None:
             return {
                 "outcome": "GATE_BLOCKED",
@@ -776,10 +807,7 @@ class DeepSeekHarnessAdapter:
                 "model": dsh_model,
             }
             try:
-                webhook_trigger_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp = webhook_trigger_file.with_suffix(".tmp")
-                tmp.write_text(json.dumps(trigger_payload, ensure_ascii=False), encoding="utf-8")
-                tmp.replace(webhook_trigger_file)
+                _publish_trigger(webhook_trigger_file, trigger_payload)
             except OSError as exc:
                 # Explicitly failed before webhook trigger file became visible -> safe to release reservation
                 self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
@@ -824,11 +852,22 @@ class DeepSeekHarnessAdapter:
             raise EngineError(503, "CLIENT_UNAVAILABLE", "本机未找到 DeepSeek Harness (dsh) 可执行文件")
 
         patch_yaml = build_dsh_model_patch_yaml(provider=provider, model=dsh_model, reasoning_effort=resolved_effort)
-        fd, patch_path_str = tempfile.mkstemp(prefix="meow-dsh-patch-", suffix=".yml")
-        patch_path = Path(patch_path_str)
+        patch_path = None
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(patch_yaml)
+            try:
+                fd, patch_path_str = tempfile.mkstemp(prefix="meow-dsh-patch-", suffix=".yml")
+                patch_path = Path(patch_path_str)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(patch_yaml)
+            except OSError:
+                self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                         reason="patch_write_failed")
+                rec = self.store.update(task_id=task_id, attempt_id=attempt_id,
+                                        state="failed_not_started", reservation_id=reservation_id,
+                                        detail="could not prepare Harness model patch")
+                return {"outcome": "FAILED_NOT_STARTED", "dispatched": False,
+                        "entrypoint": entrypoint, "reservation_id": reservation_id,
+                        "budget_state": "released", "launch": rec}
             cmd = [
                 self.dsh_bin,
                 "--profile",
@@ -856,7 +895,7 @@ class DeepSeekHarnessAdapter:
                     timeout=timeout_seconds,
                     check=False,
                 )
-            except OSError as exc:
+            except RunnerNotStarted as exc:
                 # Subprocess explicitly failed to spawn -> safe to release reservation!
                 self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
                                          reason=f"spawn_failed:{type(exc).__name__}")
@@ -865,7 +904,7 @@ class DeepSeekHarnessAdapter:
                     attempt_id=attempt_id,
                     state="failed_not_started",
                     reservation_id=reservation_id,
-                    detail=f"subprocess failed before start ({exc}); budget reservation released",
+                    detail="subprocess failed before start; budget reservation released",
                 )
                 return {
                     "outcome": "FAILED_NOT_STARTED",
@@ -875,14 +914,14 @@ class DeepSeekHarnessAdapter:
                     "budget_state": "released",
                     "launch": rec,
                 }
-            except subprocess.TimeoutExpired as exc:
-                # Process WAS started and timed out -> actual spend/state UNKNOWN -> KEEP reservation for reconciliation!
+            except Exception as exc:
+                # I/O errors can occur after launch. Do not persist command arguments.
                 rec = self.store.update(
                     task_id=task_id,
                     attempt_id=attempt_id,
                     state="uncertain",
                     reservation_id=reservation_id,
-                    detail=f"timeout ({exc}); budget reservation preserved for reconciliation",
+                    detail=f"runner error ({type(exc).__name__}); budget reservation preserved for reconciliation",
                 )
                 return {
                     "outcome": "UNCERTAIN",
@@ -893,7 +932,9 @@ class DeepSeekHarnessAdapter:
                     "launch": rec,
                 }
         finally:
-            patch_path.unlink(missing_ok=True)
+            if patch_path is not None:
+                with suppress(OSError):
+                    patch_path.unlink(missing_ok=True)
 
         observed_session_id = resume_session_id.strip()
         for ln in (proc.stdout or "").splitlines():
@@ -905,7 +946,9 @@ class DeepSeekHarnessAdapter:
             except json.JSONDecodeError:
                 continue
             if isinstance(ev, dict):
-                sid = str(ev.get("sessionId") or ev.get("session_id") or (ev.get("data") or {}).get("sessionId") or "").strip()
+                nested = ev.get("data")
+                nested_id = nested.get("sessionId") if isinstance(nested, dict) else None
+                sid = str(ev.get("sessionId") or ev.get("session_id") or nested_id or "").strip()
                 if sid:
                     observed_session_id = sid
                     break
@@ -918,7 +961,7 @@ class DeepSeekHarnessAdapter:
             reservation_id=reservation_id,
             external_session_id=observed_session_id,
             exit_code=proc.returncode,
-            detail=(proc.stderr or "").strip()[:300],
+            detail=f"runner exit code {proc.returncode}",
         )
 
         # 6. Extract trusted parameter & cost evidence from session.v4.jsonl.zstd (or UNKNOWN if absent)
