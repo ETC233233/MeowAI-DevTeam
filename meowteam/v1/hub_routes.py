@@ -20,7 +20,7 @@ from starlette.routing import Route
 from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
-from .engine import V1ControlEngine
+from .engine import EngineError, V1ControlEngine
 from . import team_plan
 from .quota_collector import (
     DEEPSEEK_API_KEY_ENV,
@@ -119,6 +119,8 @@ class V1ReopenInput(V1ReasonInput):
 
 
 class V1ParamEvidenceInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    session_id: str = Field(min_length=1, max_length=64)
     dispatch_id: str = Field(min_length=1, max_length=128)
     observed_model: str | None = Field(default=None, max_length=128)
     observed_effort: str | None = Field(default=None, max_length=64)
@@ -378,6 +380,7 @@ def build_v1_engine_routes(
             override_id=body.override_id,
             session_id=body.session_id,
             client_entrypoint=body.client_entrypoint,
+            task_kind=body.selection.kind if body.selection else None,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return JSONResponse(result, status_code=200)
@@ -638,12 +641,15 @@ def build_v1_engine_routes(
                     attempt=attempt,
                     conversation_id=body.conversation_id,
                     session_id=body.session_id,
-                    session_token=body.session_token,
                 )
                 if bridge_info is not None:
                     result["attempt"] = engine.get_attempt(attempt["attempt_id"])
                     result["bridge_dispatch"] = bridge_info
             except Exception as exc:
+                if isinstance(exc, EngineError) and exc.code in ("DISPATCH_UNCERTAIN", "BRIDGE_UNAVAILABLE"):
+                    engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                                                   source="orchestrator")
+                    raise
                 if prepared_wt_path:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,
@@ -713,7 +719,6 @@ def build_v1_engine_routes(
                     attempt=attempt,
                     conversation_id=body.conversation_id,
                     session_id=body.session_id,
-                    session_token=body.session_token,
                     dispatch_mode="qa_readonly",
                     target_commit_sha=target_sha,
                 )
@@ -721,6 +726,10 @@ def build_v1_engine_routes(
                     result["attempt"] = engine.get_attempt(attempt["attempt_id"])
                     result["bridge_dispatch"] = bridge_info
             except Exception as exc:
+                if isinstance(exc, EngineError) and exc.code in ("DISPATCH_UNCERTAIN", "BRIDGE_UNAVAILABLE"):
+                    engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                                                   source="orchestrator")
+                    raise
                 if prepared_wt_path:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,
@@ -746,12 +755,17 @@ def build_v1_engine_routes(
 
         return JSONResponse(result, status_code=201)
 
+    def writer_header(r: Request) -> str:
+        token = r.headers.get("x-session-token", "").strip()
+        if not token or r.headers.get("authorization") or r.cookies:
+            raise EngineError(403, "AUTH_FAILED", "仅接受独占派单会话，不接受控制端或普通 Bearer")
+        return token
+
     async def client_report_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        if sess is not None or not bearer:
-            raise Problem(403, "客户端回报入口仅接受已认证 Bridge/Client 令牌")
+        token = writer_header(r)
         body = await payload(r, V1ClientReportInput)
-        res = engine.receive_client_report(
+        res = await asyncio.to_thread(
+            engine.receive_client_report, worktree_manager=getattr(orchestrator, "worktree_manager", None),
             task_id=body.task_id,
             attempt_id=body.attempt_id,
             dispatch_id=body.dispatch_id,
@@ -761,9 +775,11 @@ def build_v1_engine_routes(
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
             session_id=body.session_id,
-            source="bridge_client",
+            source="bridge_client", writer_token=token,
         )
         if orchestrator is not None and res.get("outcome") == "RECORDED":
+            if res.get("returned"):
+                res["rework"] = await orchestrator.rework_once(body.task_id, body.attempt_id)
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,
                 task_id=body.task_id,
@@ -883,17 +899,17 @@ def build_v1_engine_routes(
         return JSONResponse(engine.get_client_capabilities())
 
     async def param_evidence_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        token = writer_header(r)
         body = await payload(r, V1ParamEvidenceInput)
-        source = "bridge_client" if (sess is None and bearer) else (sess.role if sess is not None else "owner")
         res = engine.record_attempt_param_evidence(
+            task_id=body.task_id, session_id=body.session_id, writer_token=token,
             attempt_id=r.path_params["attempt_id"],
             dispatch_id=body.dispatch_id,
             observed_model=body.observed_model,
             observed_effort=body.observed_effort,
             observed_provider=body.observed_provider,
             evidence_ref=body.evidence_ref,
-            source=source,
+            source="bridge_client",
         )
         return JSONResponse(res, status_code=200)
 

@@ -22,8 +22,17 @@ class FakeAgentApi:
             "rootConversationId": "conv-neon-live-001",
             "interactionMode": "INTERACTION_MODE_INTERACTIVE",
             "workspaceUris": ["file:///workspace"],
+            "verifiedModel": "gemini-4-neon-high", "verifiedEffort": "high",
         }
         self.sent_messages: list[dict] = []
+
+        self.grants = {}  # Only this injected, offline host sees credentials.
+
+    def deliver_report_grant(self, *, token, attempt_id, **binding):
+        if attempt_id in self.grants:
+            raise AssertionError("duplicate private delivery")
+        self.grants[attempt_id] = token
+        return True
 
     def get_conversation_metadata(self, conversation_id: str) -> dict:
         if conversation_id == "missing-conv":
@@ -60,7 +69,7 @@ class S102NeonBridgeTests(unittest.TestCase):
     def _auth(self, role: str = "leader") -> dict[str, str]:
         return {"Authorization": f"Bearer {self.tokens[role]}", "Origin": "http://127.0.0.1:8766"}
 
-    def test_l2_session_bind_dispatch_idempotency_status_and_report_dedup(self) -> None:
+    def test_l3_session_bind_dispatch_idempotency_status_and_report_dedup(self) -> None:
         # 1. Reject non-Neon model on Stage-1 bridge
         bad_bind = self.client.post(
             "/api/v1/bridge/sessions/bind",
@@ -70,7 +79,7 @@ class S102NeonBridgeTests(unittest.TestCase):
         self.assertEqual(bad_bind.status_code, 403)
         self.assertEqual(bad_bind.json()["code"], "UNSUPPORTED")
 
-        # 2. Bind real Antigravity Neon conversation -> L2 with unverifiable model/effort as None
+        # 2. A verified session is still not a controller-side report grant.
         bind = self.client.post(
             "/api/v1/bridge/sessions/bind",
             json={"conversation_id": "conv-neon-live-001", "requested_model": "gemini-neon", "requested_effort": "high"},
@@ -78,10 +87,9 @@ class S102NeonBridgeTests(unittest.TestCase):
         )
         self.assertEqual(bind.status_code, 201, bind.text)
         bdata = bind.json()
-        self.assertEqual(bdata["trust_level"], "L2")
-        self.assertIsNone(bdata["verified_model"])
-        self.assertIsNone(bdata["verified_effort"])
-        self.assertTrue(bdata["session_token"])
+        self.assertEqual(bdata["trust_level"], "L3")
+        self.assertEqual(bdata["verified_model"], "gemini-neon")
+        self.assertNotIn("session_token", bdata)
         self.assertIn("agentapi:get-conversation-metadata", bdata["verification_basis"])
 
         # 3. Create task + engine dispatch, then push via 8766 bridge
@@ -92,12 +100,11 @@ class S102NeonBridgeTests(unittest.TestCase):
             "attempt_id": att["attempt_id"],
             "dispatch_id": att["dispatch_id"],
             "objective": task["objective"],
-            "workspace_ref": "/tmp/wt-1",
-            "base_sha": "f67848a32570bacb8d6dc8549d58ae4ce5ed3a84",
+            "workspace_ref": "",
+            "base_sha": "",
             "model": "gemini-neon",
             "effort": "high",
             "session_id": bdata["session_id"],
-            "session_token": bdata["session_token"],
         }
         d1 = self.client.post("/api/v1/bridge/dispatch", json=dispatch_body, headers=self._auth("leader"))
         self.assertEqual(d1.status_code, 201, d1.text)
@@ -142,7 +149,7 @@ class S102NeonBridgeTests(unittest.TestCase):
         r_forbid = self.client.post(
             "/api/v1/bridge/report",
             json={**report_body, "report_id": "rep-forbid", "event_type": "VERIFIED"},
-            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": bdata["session_token"]},
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": self.agentapi.grants[att["attempt_id"]]},
         )
         self.assertEqual(r_forbid.status_code, 403)
         self.assertEqual(r_forbid.json()["code"], "FORBIDDEN_ROLE_TRANSITION")
@@ -151,7 +158,7 @@ class S102NeonBridgeTests(unittest.TestCase):
         r1 = self.client.post(
             "/api/v1/bridge/report",
             json=report_body,
-            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": bdata["session_token"]},
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": self.agentapi.grants[att["attempt_id"]]},
         )
         self.assertEqual(r1.status_code, 200, r1.text)
         self.assertEqual(r1.json()["status"], "RECORDED")
@@ -159,7 +166,7 @@ class S102NeonBridgeTests(unittest.TestCase):
         r2 = self.client.post(
             "/api/v1/bridge/report",
             json=report_body,
-            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": bdata["session_token"]},
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": self.agentapi.grants[att["attempt_id"]]},
         )
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.json()["status"], "DUPLICATE")
@@ -174,6 +181,26 @@ class S102NeonBridgeTests(unittest.TestCase):
         self.assertEqual(sdata["status"], "SUBMITTED")
         self.assertEqual(sdata["last_report_id"], "rep-neon-001")
         self.assertEqual(sdata["commit_sha"], "1234567890abcdef1234567890abcdef12345678")
+
+    def test_metadata_hint_without_private_writer_never_launches(self):
+        task = self.engine.create_task(actor="owner", objective="offline")
+        att = self.engine.dispatch_attempt(actor="owner", task_id=task["task_id"], dispatch_id="private-001")["attempt"]
+        for l3 in (False, True):
+            if not l3:
+                self.agentapi.metadata = {"interactionMode": "INTERACTIVE"}
+            else:
+                self.agentapi.metadata.update(verifiedModel="gemini-4-neon-high", verifiedEffort="high")
+                self.agentapi.deliver_report_grant = None
+            bind = self.client.post("/api/v1/bridge/sessions/bind", headers=self._auth(),
+                                    json={"conversation_id": "conv-no-grant"}).json()
+            self.assertEqual(bind["trust_level"], "L3" if l3 else "L2")
+            self.assertNotIn("session_token", bind)
+            res = self.client.post("/api/v1/bridge/dispatch", headers=self._auth(), json=dict(
+                task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                session_id=bind["session_id"], objective=task["objective"]))
+            self.assertEqual(res.status_code, 403)
+            self.assertEqual(res.json()["code"], "PRIVATE_WRITER_UNAVAILABLE")
+        self.assertFalse(self.agentapi.grants or self.agentapi.sent_messages)
 
     def test_cancel_requested_holds_slot_until_confirmed_cancelled(self) -> None:
         bind = self.client.post(
@@ -191,7 +218,6 @@ class S102NeonBridgeTests(unittest.TestCase):
                 "dispatch_id": att["dispatch_id"],
                 "objective": task["objective"],
                 "session_id": bind["session_id"],
-                "session_token": bind["session_token"],
             },
             headers=self._auth("leader"),
         )
@@ -212,8 +238,14 @@ class S102NeonBridgeTests(unittest.TestCase):
             json={"task_id": task["task_id"], "attempt_id": att["attempt_id"], "dispatch_id": att["dispatch_id"], "reason": "confirmed", "confirm": True},
             headers=self._auth("owner"),
         )
-        self.assertEqual(c2.status_code, 200)
-        self.assertEqual(c2.json()["status"], "CANCELLED")
+        self.assertEqual(c2.status_code, 403)
+        self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
+        confirm = self.client.post("/api/v1/bridge/report", json=dict(
+            task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+            report_id="stopped", session_id=bind["session_id"], event_type="CANCELLED"),
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": self.agentapi.grants[att["attempt_id"]]})
+        self.assertEqual(confirm.status_code, 200)
+        self.assertEqual(confirm.json()["attempt"]["status"], "CANCELLED")
         self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 0)
 
     def test_v1_accept_script_fails_closed_when_bridge_offline(self) -> None:

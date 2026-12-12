@@ -558,17 +558,11 @@ class V1EngineTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "STALE_APPROVAL")
 
-        # Exact verified binding merges cleanly
-        merged = self.engine.approve_merge(
-            actor="owner",
-            task_id=t1["task_id"],
-            attempt_id=att2["attempt_id"],
-            commit_sha=sha2,
-            evidence_ref="logs/v2_pass.log",
-            merged_sha="dddddddddddddddddddddddddddddddddddddddd",
-        )
-        self.assertEqual(merged["status"], "MERGED")
-        self.assertEqual(merged["merged_sha"], "dddddddddddddddddddddddddddddddddddddddd")
+        # A deterministic verifier alone cannot replace independent QA.
+        with self.assertRaises(EngineError) as ctx:
+            self.engine.approve_merge(actor="owner", task_id=t1["task_id"], attempt_id=att2["attempt_id"],
+                                      commit_sha=sha2, evidence_ref="logs/v2_pass.log", merged_sha="d" * 40)
+        self.assertEqual(ctx.exception.code, "QA_REQUIRED")
 
     def test_8770_hub_v1_engine_routes_enforce_auth_csrf_and_owner_gate(self) -> None:
         origin = "http://127.0.0.1:8770"
@@ -668,7 +662,7 @@ class V1EngineTests(unittest.TestCase):
             headers={"Origin": origin, "Authorization": f"Bearer {bridge_tok}"},
         )
         self.assertEqual(forbid.status_code, 403)
-        self.assertEqual(forbid.json()["code"], "FORBIDDEN_ROLE_TRANSITION")
+        self.assertEqual(forbid.json()["code"], "AUTH_FAILED")
 
 
 if __name__ == "__main__":

@@ -157,6 +157,18 @@ class WorktreeManager:
                 clean=clean,
             )
 
+    def review_matches(self, worktree_path: str | None, sha: str) -> bool:
+        """Confirm the assigned QA checkout has not drifted since preparation."""
+        if not worktree_path:
+            return False
+        try:
+            path = Path(worktree_path).resolve(strict=True)
+            return (path == Path(worktree_path) and self.root in path.parents
+                    and self._run_git(path, "rev-parse", "HEAD").stdout.strip() == sha
+                    and not self._run_git(path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
+        except (OSError, WorktreeError, subprocess.TimeoutExpired):
+            return False
+
     def inspect_candidate_commit(
         self,
         *,

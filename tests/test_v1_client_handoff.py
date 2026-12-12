@@ -14,7 +14,7 @@ from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
 from meowteam.v1.client_capabilities import validate_client_entrypoint
-from meowteam.v1.engine import V1ControlEngine
+from meowteam.v1.engine import EngineError, V1ControlEngine
 from meowteam.v1.handoff import assert_no_private_thought_fields
 from meowteam.v1.migrations import CURRENT_SCHEMA_VERSION, MIGRATIONS
 
@@ -204,39 +204,15 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             json={"dispatch_id": att["dispatch_id"], "observed_model": None, "observed_effort": None},
             headers=self._owner_headers(),
         )
-        self.assertEqual(r_unk.status_code, 200)
-        self.assertEqual(r_unk.json()["attempt"]["observed_model"], "UNKNOWN")
-        self.assertEqual(r_unk.json()["attempt"]["param_verification_status"], "UNKNOWN")
-
-        # 2. Matching observed model + effort -> MATCHED
-        r_ok = self.hub.post(
-            f"/api/v1/engine/attempts/{att['attempt_id']}/param-evidence",
-            json={
-                "dispatch_id": att["dispatch_id"],
-                "observed_model": "gemini-4-neon-high",
-                "observed_effort": "high",
-                "observed_provider": "google_ai_pro",
-                "evidence_ref": "fixture://transcript/step-1",
-            },
-            headers=self._owner_headers(),
-        )
-        self.assertEqual(r_ok.status_code, 200)
-        self.assertEqual(r_ok.json()["attempt"]["param_verification_status"], "MATCHED")
-
-        # 3. Effort deviation -> DEVIATED; family mismatch -> MISMATCH
-        r_dev = self.hub.post(
-            f"/api/v1/engine/attempts/{att['attempt_id']}/param-evidence",
-            json={"dispatch_id": att["dispatch_id"], "observed_model": "gemini-4-neon-medium", "observed_effort": "medium"},
-            headers=self._owner_headers(),
-        )
-        self.assertEqual(r_dev.json()["attempt"]["param_verification_status"], "DEVIATED")
-
-        r_bad = self.hub.post(
-            f"/api/v1/engine/attempts/{att['attempt_id']}/param-evidence",
-            json={"dispatch_id": att["dispatch_id"], "observed_model": "gemini-4-hydrogen-medium", "observed_effort": "medium"},
-            headers=self._owner_headers(),
-        )
-        self.assertEqual(r_bad.json()["attempt"]["param_verification_status"], "MISMATCH")
+        self.assertEqual(r_unk.status_code, 403, "owner is not the executor")
+        # Continue checking the internal adapter contract, independent of HTTP identity.
+        record = self.hub_app.state.v1_engine.record_attempt_param_evidence
+        for model, effort, expected in [(None, None, "UNKNOWN"), ("gemini-4-neon-high", "high", "MATCHED"),
+                                        ("gemini-4-neon-medium", "medium", "DEVIATED"),
+                                        ("gemini-4-hydrogen-medium", "medium", "MISMATCH")]:
+            res = record(attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                         observed_model=model, observed_effort=effort)
+            self.assertEqual(res["attempt"]["param_verification_status"], expected)
 
     def test_in_flight_handoff_requires_reconcile_enforces_single_writer_and_resumes_cleanly(self) -> None:
         eng: V1ControlEngine = self.hub_app.state.v1_engine
@@ -794,7 +770,7 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             source="fixture",
         )
 
-        # Path B: Engine already recorded trusted terminal CANCELLED via client report -> reconcile succeeds without stop_evidence_event_id
+        # Path B: an advisory source cannot confirm a stop. A reconciled terminal state can.
         t2 = self.hub.post(
             "/api/v1/engine/tasks",
             json={"objective": "Engine terminal state handoff", "repo_ref": "sample", "base_sha": "shaB222"},
@@ -813,15 +789,13 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
         ).json()["handoff"]
         self.assertEqual(ho_b["status"], "PENDING_RECONCILE")
 
-        eng.receive_client_report(
-            task_id=t2["task_id"],
-            attempt_id=att_b1["attempt_id"],
-            dispatch_id=att_b1["dispatch_id"],
-            report_id="rep-cancel-confirmed-b1",
-            event_type="CANCELLED",
-            payload={"reason": "client confirmed stop"},
-            source="bridge_client",
-        )
+        ids = dict(attempt_id=att_b1["attempt_id"], dispatch_id=att_b1["dispatch_id"])
+        with self.assertRaises(EngineError) as denied:
+            eng.receive_client_report(task_id=t2["task_id"], **ids, report_id="rep-cancel-confirmed-b1",
+                                      event_type="CANCELLED", source="bridge_client")
+        self.assertEqual(denied.exception.code, "AUTH_FAILED")
+        eng.hold_uncertain_dispatch(**ids, source="fixture")
+        eng.resolve_reconciliation(**ids, observed_status="CANCELLED", reason="offline adapter confirmed stop")
         rec_b = self.hub.post(
             f"/api/v1/engine/handoffs/{ho_b['handoff_id']}/reconcile",
             json={"resolution": "CANCELLED_SAFE_CHECKPOINT", "reason": "engine already holds terminal CANCELLED"},

@@ -211,7 +211,11 @@ class V1WorkbenchTests(unittest.TestCase):
             },
             headers=self._bridge_headers(),
         )
-        self.assertEqual(rep.status_code, 200)
+        self.assertEqual(rep.status_code, 403)
+        # Engine-level seed for the stale-approval test; HTTP writer success is
+        # exercised with a bound synthetic host in test_v1_e2e_wiring.
+        engine.receive_client_report(task_id=tid, attempt_id=att1["attempt_id"], dispatch_id=att1["dispatch_id"],
+                                     report_id="s104-rep-01", event_type="SUBMITTED", commit_sha=sha1)
 
         # 3. Owner merge approval BEFORE Verifier passes MUST be rejected (409 TASK_NOT_VERIFIED)
         pre_merge = self.hub.post(
@@ -254,18 +258,8 @@ class V1WorkbenchTests(unittest.TestCase):
             headers={**sess, "Idempotency-Key": "s104-disp-appr-02"},
         ).json()["attempt"]
         sha2 = "2222222222222222222222222222222222222222"
-        self.hub.post(
-            "/api/v1/engine/reports",
-            json={
-                "task_id": tid,
-                "attempt_id": att2["attempt_id"],
-                "dispatch_id": att2["dispatch_id"],
-                "report_id": "s104-rep-02",
-                "event_type": "SUBMITTED",
-                "commit_sha": sha2,
-            },
-            headers=self._bridge_headers(),
-        )
+        engine.receive_client_report(task_id=tid, attempt_id=att2["attempt_id"], dispatch_id=att2["dispatch_id"],
+                                     report_id="s104-rep-02", event_type="SUBMITTED", commit_sha=sha2)
         engine.record_verification(
             actor="verifier",
             task_id=tid,
@@ -304,7 +298,7 @@ class V1WorkbenchTests(unittest.TestCase):
         )
         self.assertEqual(non_owner.status_code, 403)
 
-        # 8. Exact verified binding with Owner token succeeds -> MERGED
+        # 8. Even an exact Owner binding requires an independent review
         ok_merge = self.hub.post(
             f"/api/v1/engine/tasks/{tid}/approve-merge",
             json={
@@ -316,14 +310,10 @@ class V1WorkbenchTests(unittest.TestCase):
             },
             headers=self._owner_headers(),
         )
-        self.assertEqual(ok_merge.status_code, 200, ok_merge.text)
-        self.assertEqual(ok_merge.json()["status"], "MERGED")
-        self.assertEqual(ok_merge.json()["merged_sha"], "8888888888888888888888888888888888888888")
-
-        # 9. Task detail returns full linked chain (task, attempts, approvals, events)
+        self.assertEqual(ok_merge.status_code, 409, ok_merge.text)
+        self.assertEqual(ok_merge.json()["code"], "QA_REQUIRED")
         detail = self.hub.get(f"/api/v1/engine/tasks/{tid}", headers=sess).json()
-        self.assertEqual(len(detail["approvals"]), 1)
-        self.assertEqual(detail["approvals"][0]["commit_sha"], sha2)
+        self.assertFalse(detail["approvals"])
 
 
 if __name__ == "__main__":
