@@ -226,6 +226,16 @@ async function loadBridgeSummaryForOverview() {
 
 let quotaRequest = 0;
 
+function quotaResetHint(metric, resetAt, historical) {
+  if (metric.unit !== "%" || !Number.isFinite(metric.value)) return "";
+  if (resetAt) {
+    return " · 重置 " + new Date(resetAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+  }
+  return !historical && metric.value === 100
+    ? " · 首次使用后再计算重置周期"
+    : " · 重置时间暂未提供";
+}
+
 async function loadQuotaCenter() {
   const list = byId("quota-groups"), status = byId("quota-status");
   if (!authed || !list || !status) return;
@@ -246,9 +256,7 @@ async function loadQuotaCenter() {
         const value = known && Number.isFinite(m.value)
           ? m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(2)
           : m.state === "not_applicable" ? "不适用" : "未知";
-        const reset = known && m.reset_at
-          ? " · 重置 " + new Date(m.reset_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
-          : "";
+        const reset = known ? quotaResetHint(m, m.reset_at, g.status === "historical") : "";
         dl.append(el("dt", m.label), el("dd", value + reset));
       }
       const when = g.checked_at ? " · " + new Date(g.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
@@ -266,7 +274,7 @@ async function loadQuotaCenter() {
         const values = el("dl");
         for (const m of ref.metrics) {
           const amount = m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(4);
-          const reset = m.unit !== "%" ? "" : m.reset ? " · 重置 " + localTime(m.reset) : " · 重置未知";
+          const reset = quotaResetHint(m, m.reset, m.historical);
           values.append(el("dt", m.label), el("dd", (m.historical ? "历史 " : "") + amount + reset));
         }
         card.append(el("hr"), el("strong", ref.source + " · 仅供参考"),
