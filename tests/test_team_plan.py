@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import replace
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -53,3 +54,41 @@ class TeamPlanTests(unittest.TestCase):
                                  transport=None, resolve_repo_path=lambda ref: "sample")
         self.assertTrue(runtime_blocks(self.engine, self.task, bridge, self.preview()))
         self.assertFalse(self.engine.list_attempts())
+
+    def test_weighted_leader_and_pair_switch_on_shared_pool_exhaustion(self):
+        reg = self.engine.profiles
+        # Only this isolated registry has a second executor and QA channel.
+        for mid, template in (("backup-dev", "gemini-neon"), ("backup-qa", "gemini-hydrogen")):
+            reg._profiles[mid] = replace(reg.get(template), model_id=mid, pool="reserve")
+            reg.active_route_models += (mid,)
+        reg.qa_route_models += ("backup-qa",)
+        self.engine.set_pool_state(pool_id="reserve", availability="AVAILABLE")
+        req = PlanInput(task_id=self.task["task_id"], mode="weighted", weights={
+            "gemini-neon": dict(leader=100, execute=100, qa=0),
+            "gemini-hydrogen": dict(leader=99, execute=0, qa=90)})
+        leaders = {"gemini-neon", "gemini-hydrogen", "backup-dev"}
+        with patch("meowteam.v1.team_plan.local_history", side_effect=AssertionError):
+            for state in ("AVAILABLE", "EXHAUSTED", "UNKNOWN", "LOW", "AVAILABLE"):
+                self.engine.set_pool_state(pool_id="gemini", availability=state)
+                result = plan(self.engine, self.task, req, leaders=leaders)
+                expected = (("gemini-neon", "gemini-neon", "gemini-hydrogen") if state == "AVAILABLE"
+                            else ("backup-dev", "backup-dev", "backup-qa"))
+                self.assertEqual((result["roster"]["leader"], result["model"], result["reviewer"]), expected)
+                self.assertFalse(result["blockers"])
+        self.engine.set_pool_state(pool_id="gemini", availability="EXHAUSTED")
+        verified = dict(self.task, status="VERIFIED", verified_attempt_id="original", verified_commit_sha="a"*40)
+        with patch.object(self.engine, "get_attempt", return_value={"model_id": "gemini-neon"}):
+            result = plan(self.engine, verified, req, leaders=leaders)
+            self.assertEqual((result["model"], result["reviewer"]), ("gemini-neon", "backup-qa"))
+            self.assertFalse(result["blockers"])
+
+    def test_weight_zero_never_falls_back_to_self_review(self):
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        for mid in ("gemini-neon", "gemini-hydrogen"):
+            result = self.preview(mode="weighted", weights={mid: dict(leader=0, execute=0, qa=0)})
+            self.assertTrue(result["blockers"])
+            self.assertFalse(result["model"])
+            self.assertFalse(result["roster"]["leader"])
+        for weight in (-1, 101, True):
+            with self.assertRaises(ValueError):
+                self.preview(mode="weighted", weights={"gemini-neon": dict(leader=weight, execute=50, qa=50)})

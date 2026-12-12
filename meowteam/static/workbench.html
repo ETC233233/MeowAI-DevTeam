@@ -453,6 +453,7 @@
                 </div>
                 <div class="plan-fields">
                   <label>选人方式<select id="team-mode">
+                    <option value="weighted">按权重递补</option>
                     <option value="ability">按能力推荐</option>
                     <option value="manual">手动指定</option>
                     <option value="leader">AI Leader 提名</option>
@@ -465,6 +466,13 @@
                   </select></label>
                   <label>执行者<select id="v1-dispatch-model" aria-label="选择目标执行成员"></select></label>
                   <label>独立复核<select id="team-qa"></select></label>
+                </div>
+                <div id="team-weighted" hidden>
+                  <p id="team-roster" aria-live="polite"></p>
+                  <details><summary>调整岗位权重与查看跳过原因</summary>
+                    <p>0 表示不参与，最高 100。同分按配置顺序。Leader 为值班建议，不自动授权或唤醒。</p>
+                    <div id="team-weights"></div>
+                  </details>
                 </div>
                 <p id="team-explain" aria-live="polite"></p>
                 <p id="team-blocks"></p>

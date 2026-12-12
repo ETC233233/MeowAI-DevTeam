@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 from starlette.responses import JSONResponse
@@ -24,9 +24,34 @@ BENCH = {
 KINDS = ("core_engine", "bridge", "integration", "bugfix", "regression_test", "unit_test", "repo_scan")
 
 
+# Adjustable priorities, not probabilities. Agent / Vals / terminal scores, Dec 2026.
+LEADER_EVAL = {
+    "gemini-neon": (75.8, 69.23, 65.2),
+    "claude-opus-5.5": (71.6, 68.70, 65.8),
+    "gpt-6.2-sol": (73.0, 65.07, 61.5),
+    "gemini-hydrogen": (71.6, 67.07, 57.0),
+    "claude-sonnet-5.5": (60.4, 69.45, 63.9),
+}
+Weight = Annotated[int, Field(strict=True, ge=0, le=100)]
+
+
+class Priorities(StrictModel):
+    leader: Weight
+    execute: Weight
+    qa: Weight
+
+
+def defaults(mid):
+    scores = LEADER_EVAL.get(mid)
+    # Neutral starting priority for missing evidence. QA has no direct benchmark.
+    lead = round(sum(x*w for x, w in zip(scores, (.5, .3, .2)))) if scores else 50
+    return Priorities(leader=lead, execute=round(BENCH[mid][0]) if mid in BENCH else 50, qa=50)
+
+
 class PlanInput(StrictModel):
     task_id: str = Field(min_length=1, max_length=64)
-    mode: Literal["manual", "ability", "leader"] = "ability"
+    mode: Literal["manual", "ability", "leader", "weighted"] = "ability"
+    weights: dict[str, Priorities] = Field(default_factory=dict, max_length=32)
     kind: str = Field(default="bugfix", max_length=40)
     model: str = Field(default="", max_length=64)
     reviewer: str = Field(default="", max_length=64)
@@ -114,11 +139,62 @@ def get_proposal(app, engine, task):
     return proposal
 
 
-def plan(engine, task, req, proposal=None):
+def validate_weights(engine, req):
+    if set(req.weights) - {p["model_id"] for p in engine.profiles.list_profiles()}:
+        raise Problem(422, "权重包含未知成员")
+
+
+def bound_leaders(app, engine):
+    return {b["model_id"] for b in app.state.cockpit.active_mcp_bindings(now=engine._now())
+            if leader_member(app, b)}
+
+
+def weighted_plan(rows, qa, leaders, original):
+    queues = {}
+    for role in ("leader", "execute", "qa"):
+        queue = []
+        for c in rows:
+            mid = c["id"]
+            weight = c["weights"][role]
+            reasons = list(c["capacity"])
+            if weight == 0:
+                reasons.append("权重为零")
+            if role == "leader":
+                if mid not in leaders:
+                    reasons.append("未绑定 Leader")
+                if not c["active"]:
+                    reasons.append("未启用")
+            elif role == "execute":
+                reasons.extend(c["blockers"])
+            elif mid not in qa:
+                reasons.append("无复核权限")
+            elif mid == original:
+                reasons.append("不能自审")
+            queue.append(dict(id=mid, weight=weight, skip=list(dict.fromkeys(reasons))))
+        queues[role] = sorted(queue, key=lambda row: -row["weight"])
+
+    def ready(role):
+        return [r["id"] for r in queues[role] if not r["skip"]]
+
+    reviewers = ready("qa")
+    for item in queues["execute"]:
+        if not item["skip"] and not any(q != item["id"] for q in reviewers):
+            item["skip"].append("缺少可用独立复核者")
+    executor = original or next(iter(ready("execute")), "")
+    reviewer = next((q for q in reviewers if q != executor), "") if executor else ""
+    if executor:
+        for item in queues["qa"]:
+            if item["id"] == executor and not item["skip"]:
+                item["skip"].append("不能自审")
+    return dict(queues=queues, leader=next(iter(ready("leader")), ""), model=executor, reviewer=reviewer)
+
+
+def plan(engine, task, req, proposal=None, leaders=()):
+    validate_weights(engine, req)
     if req.kind not in KINDS:
         raise Problem(422, "不支持的任务类型")
     pools = {s["pool_id"]: s for s in engine.list_pool_states()}
-    history = local_history(engine, task)
+    history = {} if req.mode == "weighted" else local_history(engine, task)
     registry = engine.profiles
     qa = []
     for mid in registry.qa_route_models:
@@ -140,12 +216,18 @@ def plan(engine, task, req, proposal=None):
         if req.kind not in profile["allowed_task_types"]:
             reasons.append("未配置此任务类型")
         supports_task = not reasons
-        if availability != "AVAILABLE" or pool.get("expired"):
-            reasons.append("额度未就绪")
+        capacity = []
+        if not profile["pool"]:
+            capacity.append("未绑定额度池")
+        elif availability != "AVAILABLE" or pool.get("expired"):
+            capacity.append("额度未就绪")
         elif pool.get("effective_max_slots", 0) <= pool.get("in_use_slots", 0):
-            reasons.append("并发已满")
+            capacity.append("并发已满")
+        reasons.extend(capacity)
         wins, total = history.get(mid, (0, 0))
         candidates.append(dict(id=mid, name=profile["display_name"], pool=profile["pool"],
+                               weights=req.weights.get(mid, defaults(mid)).model_dump(),
+                               capacity=capacity, active=profile["status"] == "ACTIVE",
                                quota=availability, supports_task=supports_task, blockers=reasons, benchmark=evidence(mid),
                                passed=wins, samples=total))
     by_id = {c["id"]: c for c in candidates}
@@ -180,18 +262,25 @@ def plan(engine, task, req, proposal=None):
                   "按任务类型、可用额度与独立复核资格筛选，再参考 Terminal-Bench 4.1")
         if chosen and chosen["blockers"]:
             reason = "仅预选，等待额度或空闲名额。 " + reason
+    roster = {}
+    if req.mode == "weighted":
+        roster = weighted_plan(candidates, qa, leaders, requested if verified else "")
+        requested, reviewer = roster["model"], roster["reviewer"]
+        reason = "保留已验证执行者，按权重选择复核者" if verified else "按岗位权重顺次递补"
+        if not reviewer:
+            blockers.append("暂无可用独立复核者")
     if not requested or requested not in by_id:
         blockers.append("当前无可用执行方案")
     elif not verified:
         blockers.extend(by_id[requested]["blockers"])
-    if requested:
+    if requested and (reviewer or req.mode != "weighted"):
         reviewer = reviewer or next((q for q in qa if q != requested), "")
         if reviewer not in qa or reviewer == requested:
             blockers.append("缺少独立复核者，不能自审")
         elif verified:
             r = by_id[reviewer]
             blockers.extend(x for x in r["blockers"] if x != "未配置此任务类型")
-    return dict(task_id=task["task_id"], mode=req.mode, kind=req.kind, model=requested,
+    return dict(roster=roster, task_id=task["task_id"], mode=req.mode, kind=req.kind, model=requested,
                 reviewer=reviewer, reason=reason or ("等待提名" if req.mode == "leader" else "手动指定"), candidates=candidates,
                 blockers=list(dict.fromkeys(blockers)), revision=task["updated_at"],
                 stage="qa" if verified else "execute", sha=task.get("verified_commit_sha"))
@@ -237,7 +326,7 @@ def routes(engine, control, resolve, orchestrator):
         req = await payload(r, PlanInput)
         task = engine.get_task(req.task_id)
         proposal = get_proposal(r.app, engine, task) if req.mode == "leader" else None
-        result = plan(engine, task, req, proposal)
+        result = plan(engine, task, req, proposal, bound_leaders(r.app, engine) if req.mode == "weighted" else ())
         result["runtime"] = runtime_blocks(engine, task, orchestrator, result)
         result["saved"] = latest(engine, task["task_id"], "team.saved")
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -250,6 +339,7 @@ def routes(engine, control, resolve, orchestrator):
             raise Problem(422, "未知任务类型或成员")
         if req.reviewer and req.reviewer not in engine.profiles.qa_route_models:
             raise Problem(422, "未知复核者")
+        validate_weights(engine, req)
         data = req.model_dump()
         if req.mode != "manual":
             data["model"] = ""

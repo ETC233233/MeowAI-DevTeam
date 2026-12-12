@@ -153,6 +153,12 @@ class S105E2EWiringTests(unittest.TestCase):
         return {"Origin": ORIGIN, "X-CSRF-Token": res.json()["csrf_token"]}
 
     def test_full_wired_dispatch_worktree_bridge_report_auto_verify_stops_at_verified(self) -> None:
+        self._run_dispatch("ability")
+
+    def test_weighted_dispatch_rechecks_pool_before_delivery(self) -> None:
+        self._run_dispatch("weighted")
+
+    def _run_dispatch(self, mode) -> None:
         sess = self._login("s105-wire-otp-0001")
 
         # 1. Create task on 8770
@@ -169,7 +175,7 @@ class S105E2EWiringTests(unittest.TestCase):
         self.assertEqual(t_res.status_code, 201, t_res.text)
         tid = t_res.json()["task_id"]
 
-        request = {"task_id": tid, "mode": "ability", "kind": "regression_test"}
+        request = {"task_id": tid, "mode": mode, "kind": "regression_test"}
         preview = self.hub.post("/api/v1/engine/team/preview", json=request, headers=sess)
         self.assertEqual(preview.status_code, 200, preview.text)
         plan = preview.json()
@@ -183,6 +189,17 @@ class S105E2EWiringTests(unittest.TestCase):
                                         selection=dict(selection, revision="stale")))
         self.assertEqual(stale.status_code, 409)
         self.assertFalse(self.agentapi.sent)
+
+        if mode == "weighted":
+            self.shared_engine.set_pool_state(pool_id="gemini", availability="EXHAUSTED")
+            blocked = self.hub.post("/api/v1/engine/dispatch",
+                                    headers={**sess, "Idempotency-Key": "depleted-after-preview"},
+                                    json=dict(task_id=tid, model=plan["model"], conversation_id="conv-neon-wired-001",
+                                              selection=selection))
+            self.assertEqual(blocked.status_code, 409, blocked.text)
+            self.assertFalse(self.agentapi.sent)
+            self.assertFalse(self.shared_engine.list_attempts())
+            self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
 
         # 2. Single 8770 dispatch call creates isolated Worktree + binds L2 session + dispatches to 8766
         d_res = self.hub.post(

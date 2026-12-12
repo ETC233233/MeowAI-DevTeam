@@ -1229,20 +1229,66 @@ function populateDispatchModelPicker(profiles) {
   }
 }
 
+let teamWeights = {};
 function teamInput() {
   const mode = byId("team-mode").value;
-  return { task_id: teamTask, mode, kind: byId("team-kind").value,
+  return { task_id: teamTask, mode, weights:structuredClone(teamWeights), kind: byId("team-kind").value,
     model: mode === "manual" ? byId("v1-dispatch-model").value : "",
     reviewer: mode === "manual" ? byId("team-qa").value : "" };
 }
 
 function applyTeamInput(saved) {
+  teamWeights = saved?.weights || {};
+  byId("team-weights").replaceChildren();
+  byId("team-weighted").hidden = true;
   byId("team-mode").value = saved?.mode || "ability";
   byId("team-kind").value = saved?.kind || "bugfix";
   for (const [id, key] of [["v1-dispatch-model","model"],["team-qa","reviewer"]]) {
     const field = byId(id);
     field.value = saved?.[key] || field.options[0]?.value || "";
   }
+}
+
+function showWeights(result, who) {
+  byId("team-weighted").hidden = result.mode !== "weighted";
+  if (result.mode !== "weighted") return;
+  const roles = {leader:"值班 Leader", execute:"执行", qa:"复核"};
+  const {queues} = result.roster;
+  byId("team-roster").textContent = Object.entries(roles).map(([role, label]) => {
+    const names = queues[role].filter(r => !r.skip.length).map(r => who(r.id));
+    if (role === "execute" && result.stage === "qa") return "已执行 " + who(result.model);
+    return label + " · " + (names.join(" → ") || "空缺");
+  }).join("　");
+  const grid = byId("team-weights");
+  result.candidates.forEach((c, i) => {
+    let row = grid.children[i];
+    if (!row || row.dataset.mid !== c.id) {
+      const prev = row;
+      row = el("div", "", "weight-row");
+      row.dataset.mid = c.id;
+      row.append(el("strong", c.name));
+      for (const [key, label] of Object.entries(roles)) {
+        const cell = el("label", label);
+        const field = document.createElement("input");
+        Object.assign(field, {type:"number", min:"0", max:"100", step:"1", value:c.weights[key]});
+        field.setAttribute("aria-label", c.name + " " + label);
+        field.addEventListener("change", () => {
+          const current = teamWeights[c.id] || c.weights;
+          if (!field.value || !field.validity.valid) { field.value = current[key]; return; }
+          teamWeights[c.id] = {...current, [key]:Number(field.value)};
+          byId("team-conversation").value = "";
+          void previewTeam();
+        });
+        cell.append(field, el("small", ""));
+        row.append(cell);
+      }
+      if (prev) prev.replaceWith(row); else grid.append(row);
+    }
+    Object.keys(roles).forEach((key, j) => {
+      const item = queues[key].find(r => r.id === c.id);
+      row.children[j+1].querySelector("small").textContent = item.skip.join(" · ") || "可候选";
+    });
+  });
 }
 
 function showTeam(result) {
@@ -1259,6 +1305,7 @@ function showTeam(result) {
     field.value = result[key];
   }
   const who = mid => NAMES[mid] || mid || "待定";
+  showWeights(result, who);
   byId("team-explain").textContent = who(result.model) + " → " + who(result.reviewer) + " · " + result.reason;
   const blocks = [...result.blockers, ...result.runtime];
   byId("team-blocks").textContent = blocks.length ? "暂不可派发 · " + blocks.join("；") : "";
@@ -1304,6 +1351,7 @@ async function previewTeam(restore = false) {
   } catch (err) {
     if (epoch !== teamEpoch) return;
     byId("team-explain").textContent = "未能获取编制 · " + err.message;
+    byId("team-weighted").hidden = true;
     byId("team-matrix").replaceChildren();
     byId("team-blocks").textContent = "";
   }
@@ -1363,6 +1411,7 @@ async function loadV1Overview() {
     teamReady = false;
     byId("v1-sel-dispatch-btn").disabled = true;
     byId("team-explain").textContent = "任务服务不可用，暂停派单";
+    byId("team-weighted").hidden = true;
     byId("team-matrix").replaceChildren();
     v1CachedPools = [];
     v1CachedOverrides = [];

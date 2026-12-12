@@ -2678,3 +2678,11 @@ select:focus {
   #team-matrix .plan-row:first-child { display:none; }
   #team-matrix .plan-row > :nth-child(3)::before { content:"本仓验证 "; color:var(--muted); }
 }
+
+#team-roster { padding:10px; background:var(--accent-soft); border-radius:8px; }
+.weight-row { display:grid; grid-template-columns:1.4fr repeat(3,minmax(0,1fr)); gap:10px; padding:10px 0; border-top:1px solid var(--hairline); font-size:.82rem; }
+.weight-row small { overflow-wrap:anywhere; }
+@container (max-width:590px) {
+  .weight-row { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .weight-row strong { grid-column:1/-1; }
+}
