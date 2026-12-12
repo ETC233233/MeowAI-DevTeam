@@ -840,6 +840,7 @@ class V1ControlEngine:
                 "effort": resolved_effort,
                 "workspace_path": workspace_path or "",
                 "client_entrypoint": clean_entrypoint,
+                **({"session_id": session_id} if profile.pool == "deepseek" and session_id else {}),
             }
         )
 

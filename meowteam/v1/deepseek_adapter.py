@@ -20,7 +20,9 @@ from __future__ import annotations
 from contextlib import closing, suppress
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,7 +30,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..budget import BudgetGate
 from .client_capabilities import validate_client_entrypoint
@@ -44,6 +46,15 @@ DSH_MODEL_MAP: dict[str, tuple[str, str]] = {
     # Canonical V1 model_id -> (dsh provider, dsh model slug)
     "deepseek-v4.1-flash-1017": (DSH_EXECUTION_PROVIDER, "deepseek-flash"),
 }
+
+
+class _LaunchBinding(NamedTuple):
+    workspace: str
+    device: int
+    inode: int
+    session_digest: str
+    provider: str
+    model: str
 
 
 class RunnerNotStarted(Exception):
@@ -105,6 +116,7 @@ def extract_deepseek_param_evidence(
     *,
     sessions_dir: Path | str | None = None,
     session_id: str,
+    not_before_ns: int | None = None,
 ) -> dict[str, Any]:
     """Read ONLY `model/selection` and optional trusted cost metadata from `session.v4.jsonl.zstd` (ZERO raw reasoning)."""
     sid = (session_id or "").strip()
@@ -124,29 +136,23 @@ def extract_deepseek_param_evidence(
         return empty
     resolved_root = root.resolve()
     cands = {sid} if sid.startswith("session-") else {sid, f"session-{sid}"}
-    target_file: Path | None = None
-    for cand in cands:
-        direct = resolved_root / cand / "session.v4.jsonl.zstd"
-        if direct.is_file():
-            target_file = direct.resolve()
-            break
-    if target_file is None:
-        for child in sorted(resolved_root.iterdir()):
-            if not child.is_dir():
+    try:
+        matches = set()
+        for directory in (resolved_root, *resolved_root.iterdir()):
+            if not directory.is_dir() or directory.resolve() != directory:
                 continue
             for cand in cands:
-                nested = child / cand / "session.v4.jsonl.zstd"
-                if nested.is_file():
-                    target_file = nested.resolve()
-                    break
-            if target_file is not None:
-                break
-    if target_file is None or resolved_root not in target_file.parents:
-        return empty
-
-    try:
+                path = directory / cand / "session.v4.jsonl.zstd"
+                if path.is_file() and path.resolve() == path:
+                    matches.add(path)
+        if len(matches) != 1:
+            return empty
+        target_file = matches.pop()
+        # Freshness is a rejection filter, not a substitute for an authoritative receipt.
+        if not_before_ns is not None and target_file.stat().st_mtime_ns < not_before_ns:
+            return empty
         raw = target_file.read_bytes()
-    except OSError:
+    except (OSError, RuntimeError):
         return empty
     frames, _ = _decompress_complete_zstd_frames(raw)
     if not frames:
@@ -157,6 +163,7 @@ def extract_deepseek_param_evidence(
     last_effort = ""
     last_seq = 0
     observed_cost_cny: float | None = None
+    usage_seq = None
     for decompressed, _ in frames:
         for ln in decompressed.decode("utf-8", errors="replace").splitlines():
             ln = ln.strip()
@@ -174,19 +181,28 @@ def extract_deepseek_param_evidence(
                 prov = str(data.get("provider") or "").strip()
                 mod = str(data.get("model") or "").strip()
                 eff = str(data.get("reasoningEffort") or data.get("reasoning_effort") or "").strip().lower()
-                if mod:
-                    last_provider = prov
-                    last_model = mod
-                    last_effort = eff
-                    last_seq = int(ev.get("seq") or 0)
+                seq = ev.get("seq")
+                if not mod or type(seq) is not int or seq < 0:
+                    return empty
+                selection = (prov, mod, eff, seq)
+                if last_model and selection != (last_provider, last_model, last_effort, last_seq):
+                    return empty  # multiple selections cannot prove one charged route
+                last_provider, last_model, last_effort, last_seq = selection
             elif ev_type in ("usage", "billing", "model/usage", "turn/usage", "session/cost"):
                 raw_cost = data.get("cost_cny")
                 if raw_cost is None:
                     raw_cost = data.get("costCny")
                 if raw_cost is None:
                     raw_cost = data.get("total_cost_cny")
-                if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)) and float(raw_cost) >= 0.0:
-                    observed_cost_cny = float(raw_cost)
+                if raw_cost is None:
+                    continue
+                seq = ev.get("seq")
+                if (not last_model or type(seq) is not int or seq <= last_seq
+                        or type(raw_cost) not in (int, float) or not 0 <= raw_cost < math.inf):
+                    return empty
+                if usage_seq is not None and (usage_seq, observed_cost_cny) != (seq, raw_cost):
+                    return empty  # do not pick the last of multiple usage records
+                usage_seq, observed_cost_cny = seq, float(raw_cost)
 
     if not last_model:
         return {**empty, "observed_cost_cny": observed_cost_cny}
@@ -399,7 +415,8 @@ class DeepSeekHarnessAdapter:
         clean_tid = (task_id or "").strip()
         clean_aid = (attempt_id or "").strip()
         clean_did = (dispatch_id or "").strip()
-        if not clean_tid or not clean_aid or not clean_did:
+        if (not clean_tid or not clean_aid or not clean_did
+                or (clean_tid, clean_aid, clean_did) != (task_id, attempt_id, dispatch_id)):
             return None, {
                 "allowed": False,
                 "gate": "attempt_state",
@@ -593,6 +610,54 @@ class DeepSeekHarnessAdapter:
             "budget_preflight": pref,
         }
 
+    def _launch_binding(
+        self, *, task_id: str, attempt_id: str, workspace_path: str,
+        resume_session_id: str, session_token: str | None, model_id: str, effort: str,
+    ) -> _LaunchBinding:
+        """Bind one local claim to the server's current attempt. Not provider attestation."""
+        task = self.engine.get_task(task_id)
+        att = self.engine.get_attempt(attempt_id)
+        if task.get("active_attempt_id") != attempt_id or task.get("dispatch_frozen"):
+            raise EngineError(403, "ATTEMPT_NOT_LAUNCHABLE", "attempt is not the current writer")
+        route = DSH_MODEL_MAP.get(model_id)
+        if not route or route[0] != DSH_EXECUTION_PROVIDER:
+            raise EngineError(403, "ATTEMPT_PARAMETER_MISMATCH", "unapproved Harness route")
+
+        # Resolve the admitted directory, never an unrelated caller-supplied path.
+        expected = Path(att.get("workspace_path") or "")
+        if (not expected.is_absolute() or str(expected).startswith(("//", "\\\\"))
+                or Path(workspace_path) != expected or ".." in expected.parts):
+            raise EngineError(403, "WORKSPACE_MISMATCH", "expected the admitted local workspace")
+        try:
+            canonical = expected.resolve(strict=True)
+            status = canonical.stat()
+            if canonical != expected or not canonical.is_dir():
+                raise EngineError(403, "WORKSPACE_MISMATCH", "workspace redirected or missing")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise EngineError(403, "WORKSPACE_MISMATCH", "workspace unavailable") from exc
+
+        session_digest = ""
+        sid = att.get("session_id")
+        if sid or resume_session_id or session_token is not None:
+            if not sid or not session_token or not _SAFE_ID.fullmatch(resume_session_id):
+                raise EngineError(403, "SESSION_MISMATCH", "resume requires an authenticated session")
+            session = self.engine.get_session(sid)
+            account = self.engine.expected_pool_accounts.get("deepseek")
+            expires = session.get("token_expires_at") or 0
+            token_hash = hashlib.sha256(session_token.encode()).hexdigest()
+            if (session["status"] != "ACTIVE" or session["adapter_id"] != "deepseek_harness_adapter"
+                    or not account or session["provider_account_ref"] != account
+                    or session["external_session_ref"] != resume_session_id
+                    or session["trust_level"] != "L3" or session["verified_model"] != model_id
+                    or session["verified_effort"] != effort
+                    or not math.isfinite(expires) or expires <= self.engine._now()
+                    or not hmac.compare_digest(session["session_token_hash"] or "", token_hash)):
+                raise EngineError(403, "SESSION_MISMATCH", "session expired or does not match this launch")
+            session_digest = hashlib.sha256(json.dumps([
+                sid, session["created_at"], account, token_hash, expires,
+            ]).encode()).hexdigest()
+        return _LaunchBinding(str(canonical), status.st_dev, status.st_ino, session_digest, *route)
+
     def trigger_attempt(
         self,
         *,
@@ -605,6 +670,7 @@ class DeepSeekHarnessAdapter:
         model_id: str = "deepseek-v4.1-flash-1017",
         effort: str | None = "low",
         resume_session_id: str = "",
+        session_token: str | None = None,
         permission_mode: str = "read-only",
         override_id: str | None = None,
         estimated_cost: float | None = None,
@@ -685,6 +751,16 @@ class DeepSeekHarnessAdapter:
             }
 
         resolved_effort = (effort or "low").strip().lower()
+        binding_args = dict(task_id=task_id, attempt_id=attempt_id, workspace_path=workspace_path,
+                            resume_session_id=resume_session_id, session_token=session_token,
+                            model_id=model_id, effort=resolved_effort)
+        try:
+            binding = self._launch_binding(**binding_args)
+        except EngineError as exc:
+            return {"outcome": "GATE_BLOCKED", "dispatched": False,
+                    "gate": {"allowed": False, "code": exc.code, "gate": "launch_binding", "reason": exc.detail}}
+        workspace_path = binding.workspace
+
         # 3. Persistent at-most-once local launch reservation keyed by (task_id, attempt_id) AND dispatch_id
         reserved_local, existing_rec = self.store.reserve(
             task_id=task_id,
@@ -707,7 +783,7 @@ class DeepSeekHarnessAdapter:
 
         # 4. Transactional atomic cash-pool budget reservation keyed by dispatch_id (BOTH headless & webhook!)
         launch_digest = hashlib.sha256(json.dumps([
-            task_id, attempt_id, dispatch_id, entrypoint, model_id, resolved_effort, workspace_path,
+            task_id, attempt_id, dispatch_id, entrypoint, model_id, resolved_effort, binding,
             resume_session_id, permission_mode, str(webhook_trigger_file or ""), prompt, estimated_cost,
         ], separators=(",", ":")).encode()).hexdigest()
         resv = self.budget_gate.reserve(
@@ -781,7 +857,27 @@ class DeepSeekHarnessAdapter:
                     "gate": {"allowed": False, "code": claim["code"], "gate": "launch_claim",
                              "reason": "budget claim unavailable"}}
 
-        provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), (DSH_EXECUTION_PROVIDER, model_id.strip().lower()))
+        provider, dsh_model = binding.provider, binding.model
+
+        def verify_before_send() -> dict[str, Any] | None:
+            # The launch claim spans two stores. Re-check for changes even during consumption.
+            gate = self._check_v1_pool_only(**launch_check)
+            if gate["allowed"]:
+                try:
+                    if self._launch_binding(**binding_args) != binding:
+                        raise EngineError(403, "LAUNCH_BINDING_CHANGED", "admission changed before launch")
+                    if not claim["consumed_at"] <= self.budget_gate._clock() < claim["expires_at"]:
+                        raise EngineError(403, "QUOTA_EXPIRED", "launch claim expired before handoff")
+                    return None
+                except EngineError as exc:
+                    gate = {"allowed": False, "gate": "launch_binding", "code": exc.code, "reason": exc.detail}
+            released = self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                                reason="launch_binding_changed")["released"]
+            self.store.update(task_id=task_id, attempt_id=attempt_id,
+                              state="failed_not_started" if released else "uncertain",
+                              detail="admission changed after claim")
+            return {"outcome": "GATE_BLOCKED" if released else "UNCERTAIN", "dispatched": False,
+                    "reservation_id": reservation_id, "gate": gate}
 
         # 5A. Webhook path (reuses wake-readiness-probe.mjs trigger file; no effort/resume allowed here)
         if entrypoint == "deepseek_harness_webhook":
@@ -806,6 +902,8 @@ class DeepSeekHarnessAdapter:
                 "provider": provider,
                 "model": dsh_model,
             }
+            if blocked := verify_before_send():
+                return blocked
             try:
                 _publish_trigger(webhook_trigger_file, trigger_payload)
             except OSError as exc:
@@ -859,6 +957,8 @@ class DeepSeekHarnessAdapter:
                 patch_path = Path(patch_path_str)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(patch_yaml)
+                # Use filesystem timestamps on both sides (Windows wall clocks can differ in precision).
+                patch_written_ns = patch_path.stat().st_mtime_ns
             except OSError:
                 self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
                                          reason="patch_write_failed")
@@ -884,6 +984,8 @@ class DeepSeekHarnessAdapter:
                 cmd.extend(["--session-id", resume_session_id.strip()])
             cmd.append(prompt)
 
+            if blocked := verify_before_send():
+                return blocked
             try:
                 proc = self._runner(
                     cmd,
@@ -936,7 +1038,8 @@ class DeepSeekHarnessAdapter:
                 with suppress(OSError):
                     patch_path.unlink(missing_ok=True)
 
-        observed_session_id = resume_session_id.strip()
+        # Accept repeated identical events, but never select one of conflicting sessions.
+        observed_ids: set[str] = set()
         for ln in (proc.stdout or "").splitlines():
             ln = ln.strip()
             if not ln.startswith("{"):
@@ -948,10 +1051,12 @@ class DeepSeekHarnessAdapter:
             if isinstance(ev, dict):
                 nested = ev.get("data")
                 nested_id = nested.get("sessionId") if isinstance(nested, dict) else None
-                sid = str(ev.get("sessionId") or ev.get("session_id") or nested_id or "").strip()
-                if sid:
-                    observed_session_id = sid
-                    break
+                for sid in (ev.get("sessionId"), ev.get("session_id"), nested_id):
+                    if sid is not None:
+                        observed_ids.add(sid if isinstance(sid, str) and _SAFE_ID.fullmatch(sid) else "")
+        observed_session_id = next(iter(observed_ids)) if len(observed_ids) == 1 else ""
+        if resume_session_id and observed_session_id != resume_session_id:
+            observed_session_id = ""
 
         final_state = "settling" if proc.returncode == 0 else "uncertain"
         rec = self.store.update(
@@ -965,7 +1070,8 @@ class DeepSeekHarnessAdapter:
         )
 
         # 6. Extract trusted parameter & cost evidence from session.v4.jsonl.zstd (or UNKNOWN if absent)
-        ev = extract_deepseek_param_evidence(sessions_dir=self.sessions_dir, session_id=observed_session_id)
+        ev = extract_deepseek_param_evidence(sessions_dir=self.sessions_dir, session_id=observed_session_id,
+                                             not_before_ns=patch_written_ns)
         param_res = self.engine.record_attempt_param_evidence(
             attempt_id=attempt_id,
             dispatch_id=dispatch_id,
@@ -976,11 +1082,16 @@ class DeepSeekHarnessAdapter:
             source="deepseek_harness_adapter",
         )
 
-        # A different credential route can charge a different wallet. Keep the hold.
-        provider_match = param_res["param_verification"].get("provider_matched")
-        if provider_match is False or (provider_match is None and self.engine.require_attested_quota):
+        # A successful exit alone is not settlement. Session-wide usage cannot be
+        # attributed to the newest turn of a resumed session without a per-turn receipt.
+        verdict = param_res["param_verification"]
+        cost = ev.get("observed_cost_cny")
+        if (not observed_session_id or resume_session_id or ev.get("session_id") != observed_session_id
+                or ev.get("observed_model") not in (model_id, dsh_model)
+                or verdict["status"] != "MATCHED" or verdict.get("provider_matched") is not True
+                or type(cost) not in (int, float) or not 0 <= cost < math.inf):
             rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain",
-                                    detail="Harness execution provider not verified; reconciliation required")
+                                    detail="session, route or usage unverified; reconciliation required")
             return {"outcome": "UNCERTAIN", "dispatched": True, "entrypoint": entrypoint,
                     "external_session_id": observed_session_id, "exit_code": proc.returncode,
                     "reservation_id": reservation_id, "budget_state": "reserved", "budget_commit": None,
@@ -988,13 +1099,13 @@ class DeepSeekHarnessAdapter:
                     "stop_confirmation": None}
 
         # 7. Budget settlement & platform-controlled stop confirmation:
-        #    - Clean success (rc=0): settle using trusted observed cost if present (else conservative estimate)
+        #    - Clean success requires matched parameters and an observed amount; never estimate completion.
         #    - Non-zero exit (uncertain): KEEP reservation for reconciliation (NEVER release!)
         stop_conf: dict[str, Any] | None = None
         budget_commit: dict[str, Any] | None = None
         budget_state = "reserved"
         if proc.returncode == 0:
-            budget_commit = self.budget_gate.commit(reservation_id, actual_cost=ev["observed_cost_cny"])
+            budget_commit = self.budget_gate.commit(reservation_id, actual_cost=cost)
             budget_state = "committed" if budget_commit.get("committed") else "reserved"
             stop_cred = self.engine.issue_runner_stop_credential(
                 adapter_id="deepseek_harness_adapter",

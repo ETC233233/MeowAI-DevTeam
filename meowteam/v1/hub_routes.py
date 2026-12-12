@@ -357,6 +357,10 @@ def build_v1_engine_routes(
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1DispatchInput)
         team_plan.check_selection(r, engine, orchestrator, body, "execute")
+        target = engine.profiles.get(body.model)
+        if target and target.pool == "deepseek" and body.workspace_path:
+            if engine.get_task(body.task_id).get("repo_ref"):
+                raise Problem(403, "仓库任务只能使用服务端为本次执行准备的工作区")
         actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_attempt(
             actor=actor,
@@ -451,6 +455,7 @@ def build_v1_engine_routes(
                     model_id=attempt["model_id"],
                     effort=resolved_effort,
                     resume_session_id=(body.conversation_id or ""),
+                    session_token=body.session_token,
                     override_id=body.override_id,
                 )
 

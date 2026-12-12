@@ -390,7 +390,8 @@ class BudgetGate:
             self._conn.execute(
                 "UPDATE launch_claims SET consumed_at=?, receipt_hash=? WHERE reservation_id=?",
                 (consumed, hashlib.sha256(receipt.encode()).hexdigest(), reservation_id))
-            return {"allow": True, "code": "OK", "receipt": receipt}
+            return {"allow": True, "code": "OK", "receipt": receipt,
+                    "consumed_at": consumed, "expires_at": row["expires_at"]}
 
     def commit(self, reservation_id: str, actual_cost: float | None = None) -> dict:
         """Confirm consumption; idempotent for the same reservation."""

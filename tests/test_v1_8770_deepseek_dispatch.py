@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
@@ -236,7 +237,24 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
         self.assertEqual(res.json()["code"], "ROUTE_NOT_ENABLED_IN_STAGE_1")
         self.assertEqual(len(runner_calls), 0)
 
-    def test_enabled_dispatch_launches_once_idempotent_retry_and_no_fake_commit_sha(self) -> None:
+    def test_repository_task_rejects_caller_selected_workspace_before_launch(self):
+        _root, work, obs, app, hub, calls = self._setup_hub()
+        self._seed_deepseek_cny(obs)
+        task = hub.post("/api/v1/engine/tasks", headers=self._owner_headers(),
+                        json={"objective": "Isolated", "repo_ref": "fixture-repo", "base_sha": "abc1234"}).json()
+        rejected = hub.post("/api/v1/engine/dispatch", headers=self._owner_headers("dsh-unbound-wt"),
+                            json={"task_id": task["task_id"], "model": "deepseek", "workspace_path": str(work)})
+        self.assertEqual(rejected.status_code, 403)
+        self.assertFalse(calls)
+        self.assertEqual(app.state.v1_engine.list_attempts(task_id=task["task_id"]), [])
+        self.assertEqual(app.state.gate.list_active_reservations(), [])
+
+    @patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value={
+        "evidence_found": True, "session_id": "dsh-sess-001", "observed_provider": "deepseek-account",
+        "observed_model": "deepseek-flash", "observed_effort": "low", "observed_cost_cny": 0.05,
+        "evidence_ref": "fixture",
+    })
+    def test_enabled_dispatch_launches_once_idempotent_retry_and_no_fake_commit_sha(self, _receipt) -> None:
         _root, work_dir, obs_path, hub_app, hub, runner_calls = self._setup_hub(enable_deepseek_dispatch=True)
         self._seed_deepseek_cny(obs_path, "50.00")
 
