@@ -83,6 +83,20 @@ class WorktreeVerifierTests(unittest.TestCase):
         self.addCleanup(self.engine.close)
         self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
 
+    def test_long_attempt_keys_keep_distinct_detached_worktrees(self):
+        task = "t" * 80
+        paths = set()
+        for suffix in ("a", "b"):
+            attempt = "x" * 79 + suffix
+            prep = self.wm.prepare_attempt_worktree(repo_path=self.repo, base_sha=self.base_sha,
+                                                     task_id=task, attempt_id=attempt)
+            self.addCleanup(self.wm.cleanup_worktree, repo_path=self.repo, worktree_path=prep.worktree_path)
+            self.assertEqual((prep.task_id, prep.attempt_id), (task, attempt))
+            self.assertTrue(prep.detached and prep.clean)
+            self.assertIn(self.wm.root, prep.worktree_path.parents)
+            paths.add(prep.worktree_path)
+        self.assertEqual(len(paths), 2)
+
     def test_worktree_isolation_preserves_user_working_tree(self) -> None:
         prep = self.wm.prepare_attempt_worktree(
             repo_path=self.repo,

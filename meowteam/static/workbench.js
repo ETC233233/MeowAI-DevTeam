@@ -159,6 +159,12 @@ const UNLOCK_MODES = {
 function showLocked(reason, mode = "no_session") {
   renderTeamOverview([], true);
   authed = false;
+  ++quotaRequest;
+  ++overviewRequest;
+  quotaState = { loaded: false, error: "", data: null };
+  v1OverviewState = { loaded: false, error: "", updatedAt: null };
+  v1CachedPools = [];
+  byId("quota-groups")?.replaceChildren();
   csrfToken = "";
   orgOverview = { loaded: false, error: "", members: [] };
   const cfg = UNLOCK_MODES[mode] || UNLOCK_MODES.no_session;
@@ -1228,10 +1234,13 @@ function populateDispatchModelPicker(profilesData) {
   sel.replaceChildren(...opts);
 }
 
+let overviewRequest = 0;
 async function loadV1Overview() {
   if (!authed) return;
+  const request = ++overviewRequest;
   try {
     const data = await api("/api/v1/engine/overview");
+    if (!authed || request !== overviewRequest) return;
     v1CachedTasks = data.tasks || [];
     v1CachedPools = data.pools || [];
     v1CachedEvents = data.events || [];
@@ -1252,6 +1261,10 @@ async function loadV1Overview() {
     }
     renderV2Pages();
   } catch (err) {
+    if (!authed || request !== overviewRequest) return;
+    v1CachedPools = [];
+    v1CachedOverrides = [];
+    renderV1Pools([], []);
     v1OverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
     v1Notice(`读取任务状态失败：${err.message}`, "err");
     renderV2Pages();
@@ -2571,7 +2584,7 @@ function renderOverviewDashboard() {
     setKpi("ov-kpi-online", "ov-kpi-online-sub", `${online} / ${members.length}`, subText);
   }
 
-  if (!v1OverviewState.loaded && !quotaState.loaded) {
+  if (!v1OverviewState.loaded) {
     setKpi("ov-kpi-quota", "ov-kpi-quota-sub", "未知", "尚未读取额度池与现金池门禁");
   } else {
     const avail = v1CachedPools.filter(p => p.effective_availability === "AVAILABLE").length;

@@ -245,7 +245,11 @@ class DispatchDedupStore:
 def _load_owner_token(explicit: Path | None = None) -> str | None:
     """Load only an independently provisioned credential from a private local file."""
     configured = str(explicit) if explicit is not None else os.environ.get(OWNER_TOKEN_FILE_ENV)
-    path = Path(configured) if configured is not None else default_state_dir() / "owner_token.local.txt"
+    try:
+        path = Path(configured) if configured is not None else default_state_dir() / "owner_token.local.txt"
+    except RuntimeError:
+        logger.warning("用户目录不可用，Owner 写操作已禁用。")
+        return None
     try:
         verify_role_file(path, require_safe_unix_parents=configured is not None)
         with path.open("rb") as stream:
@@ -1113,4 +1117,4 @@ def main(argv=()):
 
 
 if __name__ == "__main__":
-    main()
+    main(None)

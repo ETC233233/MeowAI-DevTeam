@@ -6,15 +6,17 @@ import os
 from pathlib import Path
 import secrets
 import socket
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import httpx
 
-from meowteam.private_directory import protect_directory
+from meowteam.private_directory import protect_directory, verify_role_file
 
 MEMBERS = "/api/hub/org/members"
 BINDINGS = "/api/v1/cockpit/mcp/bindings"
@@ -32,6 +34,23 @@ def write_private(path, content):
 
 
 class OwnerStartupTests(unittest.TestCase):
+    def test_rejects_multiple_links_before_opening_credential(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test-role"
+            write_private(path, "fixture")
+            real_lstat = Path.lstat
+
+            def two_links(item):
+                info = real_lstat(item)
+                if item != path:
+                    return info
+                return SimpleNamespace(st_mode=info.st_mode, st_nlink=2,
+                                       st_file_attributes=getattr(info, "st_file_attributes", 0))
+
+            with patch.object(Path, "lstat", two_links):
+                with self.assertRaisesRegex(PermissionError, "regular bridge role file"):
+                    verify_role_file(path)
+
     @contextmanager
     def start(self, mode):
         # Windows can grant sandbox users Modify rights on the default Temp directory.
@@ -80,7 +99,12 @@ class OwnerStartupTests(unittest.TestCase):
             elif mode == "linked":
                 linked = state / "credential-with-another-link.txt"
                 write_private(linked, owner)
-                os.link(linked, default_file)
+                try:
+                    os.link(linked, default_file)
+                except PermissionError as exc:
+                    if os.name != "nt" or getattr(exc, "winerror", None) != 5:
+                        raise
+                    self.skipTest("Windows sandbox denied creation of the hard-link fixture")
 
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
