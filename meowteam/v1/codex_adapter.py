@@ -434,6 +434,9 @@ class CodexCliAdapter:
                 "code": "ATTEMPT_NOT_LAUNCHABLE",
                 "reason": "attempt was not admitted for the Codex CLI entrypoint",
             }
+        if att.get("cancel_requested") or not (float(att.get("lease_expires_at") or 0) > self.engine._now()):
+            return None, {"allowed": False, "code": "ATTEMPT_NOT_LAUNCHABLE",
+                          "gate": "attempt_state", "reason": "cancelled or expired attempt"}
         status = str(att.get("status") or "").upper()
         if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
             return None, {
@@ -630,6 +633,18 @@ class CodexCliAdapter:
         if bridge_token:
             env[codex_wake.TOKEN_NAME] = bridge_token
 
+        # Recheck after dedup and command construction, before any client I/O.
+        final_gate = self.check_quota_gate(
+            task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id,
+            allow_v1_override_id=override_id, require_attempt=True,
+            requested_model=model_id, requested_effort=effort,
+        )
+        if not final_gate["allowed"]:
+            self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed",
+                              detail="admission changed before launch")
+            return {"outcome": "GATE_BLOCKED", "dispatched": False, "gate": final_gate,
+                    "entrypoint": entrypoint, "task_id": task_id,
+                    "attempt_id": attempt_id, "dispatch_id": dispatch_id}
         try:
             proc = self._runner(
                 cmd,

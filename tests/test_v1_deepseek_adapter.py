@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from meowteam.budget import BudgetGate
 from meowteam.quota_center import write_signed_observations
@@ -74,7 +75,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.addCleanup(gate.close)
         return gate
 
-    def _create_open_attempt(self, *, effort: str = "low", dispatch_id: str = "dsh-disp-01") -> tuple[dict, dict]:
+    def _create_open_attempt(self, *, entrypoint: str = "deepseek_harness_headless", effort: str = "low", dispatch_id: str = "dsh-disp-01") -> tuple[dict, dict]:
         task = self.engine.create_task(
             actor="owner",
             objective="DSH fixture low-risk offline task",
@@ -93,7 +94,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     pool_id, model_id, effort, status, cancel_requested,
                     workspace_path, lease_expires_at, infra_heartbeat_at,
                     client_entrypoint, created_at, updated_at
-                ) VALUES (?, ?, NULL, ?, ?, 'deepseek', 'deepseek-v4.1-flash-1017', ?, 'DISPATCHING', 0, ?, ?, ?, 'deepseek_harness_headless', ?, ?)
+                ) VALUES (?, ?, NULL, ?, ?, 'deepseek', 'deepseek-v4.1-flash-1017', ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     att_id,
@@ -104,6 +105,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     str(self.root / "wt-dsh"),
                     self.engine._now() + 300,
                     self.engine._now(),
+                    entrypoint,
                     now_iso,
                     now_iso,
                 ),
@@ -113,6 +115,68 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                 (att_id, now_iso, task["task_id"]),
             )
         return task, self.engine.get_attempt(att_id)
+
+    def _settlement_fixture(self):
+        self._enable_deepseek_pool_in_fixture()
+        task, att = self._create_open_attempt()
+        budget = self._make_funded_budget_gate()
+        calls = []
+        def runner(cmd, **kwargs):
+            calls.append(1)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        adapter = DeepSeekHarnessAdapter(engine=self.engine, state_store=self.store, budget_gate=budget,
+                                         dsh_bin="dsh.cmd", sessions_dir=self.sessions_dir, runner=runner)
+        args = dict(task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                    prompt="fixture", workspace_path=str(self.root))
+        return adapter, budget, args, calls
+
+    def test_cancel_after_reservation_releases_only_unstarted_work(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        reserve = budget.reserve
+        def cancel(**kwargs):
+            result = reserve(**kwargs)
+            self.assertTrue(result["allow"])
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET cancel_requested=1 WHERE attempt_id=?", (args["attempt_id"],))
+            return result
+        with patch.object(budget, "reserve", side_effect=cancel):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_no_entrypoint_or_effort_switch_and_expired_lease(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        for change in (dict(effort="high"), dict(entrypoint="deepseek_harness_webhook", effort=None)):
+            result = adapter.trigger_attempt(**args, **change)
+            self.assertEqual(result["gate"]["code"], "ATTEMPT_PARAMETER_MISMATCH")
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE attempts SET lease_expires_at=0 WHERE attempt_id=?", (args["attempt_id"],))
+        self.assertEqual(adapter.trigger_attempt(**args)["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_crash_before_settlement_keeps_reservation_for_restart(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch.object(budget, "commit", side_effect=RuntimeError("simulated crash")):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                adapter.trigger_attempt(**args)
+        self.assertEqual(self.store.list_incomplete()[0]["state"], "settling")
+        adapter.store = DeepSeekWakeStore(self.root / "dsh_wake.sqlite3")
+        result = adapter.reconcile_after_restart()
+        self.assertEqual(result[0]["action"], "held_reconciling")
+        self.assertFalse(result[0]["relaunched"])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(adapter.reconcile_after_restart(), [])
+
+    def test_failed_settlement_cannot_report_completion(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch.object(budget, "commit", return_value={"committed": False, "code": "CONFLICT"}):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertEqual(result["launch"]["state"], "uncertain")
+        self.assertEqual(len(budget.list_active_reservations()), 1)
 
     def test_cash_pool_gate_blocks_when_balance_unknown_never_bypasses(self) -> None:
         gate = BudgetGate(self.root / "budget.sqlite3", self.root / "quota-observations.json")
@@ -252,7 +316,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.engine.fail_attempt(attempt_id=a1["attempt_id"], dispatch_id=a1["dispatch_id"], reason="cleanup", source="fixture")
         self.engine.fail_attempt(attempt_id=a2["attempt_id"], dispatch_id=a2["dispatch_id"], reason="cleanup", source="fixture")
         funded_gate = self._make_funded_budget_gate(balance_cny=5.0, name="budget_wh_uncertain")
-        t_wh, a_wh = self._create_open_attempt(dispatch_id="dsh-wh-01")
+        t_wh, a_wh = self._create_open_attempt(dispatch_id="dsh-wh-01", entrypoint="deepseek_harness_webhook")
         wh_file = self.root / "wh.trigger"
         adapter_wh = DeepSeekHarnessAdapter(
             engine=self.engine,

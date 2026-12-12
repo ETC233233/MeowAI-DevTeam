@@ -321,7 +321,7 @@ class DeepSeekWakeStore:
     def list_incomplete(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM dsh_launches WHERE state IN ('launching', 'interrupted', 'uncertain', 'triggered_webhook') ORDER BY created_at ASC"
+                "SELECT * FROM dsh_launches WHERE state IN ('launching', 'settling', 'interrupted', 'uncertain', 'triggered_webhook') ORDER BY created_at ASC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -394,6 +394,9 @@ class DeepSeekHarnessAdapter:
                 "code": "ATTEMPT_NOT_LAUNCHABLE",
                 "reason": f"attempt pool_id {att.get('pool_id')} != deepseek",
             }
+        if att.get("cancel_requested") or not (float(att.get("lease_expires_at") or 0) > self.engine._now()):
+            return None, {"allowed": False, "code": "ATTEMPT_NOT_LAUNCHABLE",
+                          "gate": "attempt_state", "reason": "cancelled or expired attempt"}
         status = str(att.get("status") or "").upper()
         if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
             return None, {
@@ -412,6 +415,7 @@ class DeepSeekHarnessAdapter:
         dispatch_id: str = "",
         allow_v1_override_id: str | None = None,
         require_attempt: bool = False,
+        launch: tuple[str, str, str] | None = None,
     ) -> dict[str, Any]:
         v1_pool = self.engine.get_pool_state("deepseek")
         att: dict[str, Any] | None = None
@@ -423,6 +427,12 @@ class DeepSeekHarnessAdapter:
             )
             if att_err is not None:
                 return {**att_err, "v1_pool": v1_pool}
+            if launch is not None:
+                expected = (att.get("client_entrypoint") or "deepseek_harness_headless",
+                            att.get("model_id"), att.get("effort"))
+                if launch != expected:
+                    return {"allowed": False, "code": "ATTEMPT_PARAMETER_MISMATCH", "gate": "attempt_state",
+                            "reason": "entrypoint, model or effort differs from admitted attempt", "v1_pool": v1_pool}
         eff = v1_pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {
@@ -433,6 +443,10 @@ class DeepSeekHarnessAdapter:
                 "v1_pool": v1_pool,
             }
         if eff == "UNKNOWN":
+            if self.engine.require_attested_quota:
+                return {"allowed": False, "gate": "v1_pool_state", "v1_pool": v1_pool,
+                        "code": "QUOTA_EXPIRED" if v1_pool.get("expired") else "QUOTA_UNKNOWN",
+                        "reason": "fresh verified DeepSeek quota required"}
             eff_ov = (allow_v1_override_id or (att.get("override_id") if att else "") or "").strip()
             if not eff_ov:
                 code = "QUOTA_EXPIRED" if v1_pool.get("expired") else "QUOTA_UNKNOWN"
@@ -468,7 +482,7 @@ class DeepSeekHarnessAdapter:
                     "reason": f"audit override {eff_ov} missing, expired, or not authorized for this DeepSeek attempt",
                     "v1_pool": v1_pool,
                 }
-        max_slots = int(v1_pool.get("max_slots") or 0)
+        max_slots = int(v1_pool.get("effective_max_slots", v1_pool.get("max_slots")) or 0)
         in_use = int(v1_pool.get("in_use_slots") or 0)
         already_counted = bool(
             att is not None
@@ -595,13 +609,10 @@ class DeepSeekHarnessAdapter:
             }
 
         # 2. Unconditionally validate non-empty launchable Attempt + V1 pool state BEFORE local ledger or cash-pool reservation!
-        v1_check = self._check_v1_pool_only(
-            task_id=task_id,
-            attempt_id=attempt_id,
-            dispatch_id=dispatch_id,
-            allow_v1_override_id=override_id,
-            require_attempt=True,
-        )
+        launch_check = dict(task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id,
+                            allow_v1_override_id=override_id, require_attempt=True,
+                            launch=(entrypoint, model_id.strip().lower(), (effort or "low").strip().lower()))
+        v1_check = self._check_v1_pool_only(**launch_check)
         if not v1_check["allowed"]:
             return {
                 "outcome": "GATE_BLOCKED",
@@ -693,6 +704,14 @@ class DeepSeekHarnessAdapter:
             reservation_id=reservation_id,
             detail="cash-pool budget reserved",
         )
+
+        final_gate = self._check_v1_pool_only(**launch_check)
+        if not final_gate["allowed"]:
+            self.budget_gate.release(reservation_id, reason="admission_changed_before_launch")
+            self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed_not_started",
+                              detail="admission changed before launch")
+            return {"outcome": "GATE_BLOCKED", "dispatched": False, "gate": final_gate,
+                    "task_id": task_id, "attempt_id": attempt_id, "dispatch_id": dispatch_id}
 
         provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), ("deepseek-account", model_id.strip().lower()))
 
@@ -850,7 +869,7 @@ class DeepSeekHarnessAdapter:
                     observed_session_id = sid
                     break
 
-        final_state = "completed" if proc.returncode == 0 else "uncertain"
+        final_state = "settling" if proc.returncode == 0 else "uncertain"
         rec = self.store.update(
             task_id=task_id,
             attempt_id=attempt_id,
@@ -895,8 +914,11 @@ class DeepSeekHarnessAdapter:
                 evidence_ref=f"dsh-exit://{observed_session_id or attempt_id}#rc={proc.returncode}",
                 adapter_token=stop_cred["adapter_token"],
             )
+            rec = self.store.update(task_id=task_id, attempt_id=attempt_id,
+                                    state="completed" if budget_state == "committed" else "uncertain",
+                                    detail="settled" if budget_state == "committed" else "settlement pending")
         return {
-            "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
+            "outcome": "COMPLETED" if budget_state == "committed" else "UNCERTAIN",
             "dispatched": True,
             "entrypoint": entrypoint,
             "external_session_id": observed_session_id,

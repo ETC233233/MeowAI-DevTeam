@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from meowteam.v1.codex_adapter import (
     CodexCliAdapter,
@@ -428,6 +429,23 @@ class CodexAdapterFixtureTests(unittest.TestCase):
 
     def test_sol_to_astra_handoff(self):
         self._run_handoff("gpt-6.3-astra")
+
+    def test_expired_lease_after_local_reservation_prevents_launch(self):
+        self._enable_codex_pool_in_fixture()
+        task, att = self._create_codex_attempt()
+        adapter = CodexCliAdapter(engine=self.engine, state_store=self.store, codex_exe=Path("codex.exe"),
+                                  sessions_dir=self.sessions_dir, runner=lambda *a, **kw: self.fail("unexpected launch"))
+        reserve = self.store.reserve
+        def expire(**kwargs):
+            result = reserve(**kwargs)
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET lease_expires_at=0 WHERE attempt_id=?", (att["attempt_id"],))
+            return result
+        with patch.object(self.store, "reserve", side_effect=expire):
+            result = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                                             dispatch_id=att["dispatch_id"], prompt="fixture")
+        self.assertEqual(result["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(result["dispatched"])
 
     def test_invalid_fallback_graph_is_rejected(self):
         from meowteam.v1.profiles import DEFAULT_PROFILES_PATH, load_model_profiles
