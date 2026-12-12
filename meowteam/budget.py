@@ -27,7 +27,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .quota_center import read_quota_center
+from .quota_center import read_quota_center, sign_observation
+from .deepseek_limits import MICRO, AccountPermit, HostEvent, LaunchScope, native_observation, verified_event, verified_grant
 
 DENY_CODES = (
     "QUOTA_UNKNOWN",
@@ -135,6 +136,26 @@ CREATE TABLE IF NOT EXISTS launch_claims (
     consumed_at REAL,
     receipt_hash TEXT
 );
+CREATE TABLE IF NOT EXISTS deepseek_bounds (
+    reservation_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE,
+    dispatch_id TEXT NOT NULL UNIQUE,
+    permit_digest TEXT NOT NULL UNIQUE,
+    account_ref TEXT NOT NULL,
+    login_epoch TEXT NOT NULL,
+    rate_id TEXT NOT NULL,
+    last_observed INTEGER NOT NULL,
+    task_cap INTEGER NOT NULL,
+    reserved INTEGER NOT NULL,
+    charged_bound INTEGER NOT NULL DEFAULT 0,
+    steps INTEGER NOT NULL DEFAULT 0,
+    frozen INTEGER NOT NULL DEFAULT 0,
+    actual INTEGER,
+    claimant TEXT NOT NULL,
+    authority_tag TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deepseek_task ON deepseek_bounds(task_id);
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     reservation_id TEXT,
@@ -214,13 +235,17 @@ class BudgetGate:
     def __init__(self, db_path: Path | str, observations_path: Path | str,
                  config: dict | None = None, *, clock=time.time,
                  collector_secret: bytes | None = None,
-                 expected_pool_accounts: dict[str, str] | None = None):
+                 expected_pool_accounts: dict[str, str] | None = None,
+                 native_host_key: bytes | None = None, native_rate_id: str | None = None):
         self.db_path = str(db_path)
         self.observations_path = Path(observations_path)
         self.config = _merge_config(config)
         self._clock = clock
         self._collector_secret = bytes(collector_secret) if collector_secret else None
         self._expected_pool_accounts = expected_pool_accounts
+        self._host_key = native_host_key
+        self._rate_id = native_rate_id
+        self._claimant = uuid.uuid4().hex
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +279,8 @@ class BudgetGate:
             return result
 
     def reserve(self, *, assignee: str, model: str = "", execution_id: str,
-                estimated_cost: float | None = None, launch_digest: str | None = None) -> dict:
+                estimated_cost: float | None = None, launch_digest: str | None = None,
+                native: AccountPermit | None = None, scope: LaunchScope | None = None) -> dict:
         """Transactional reservation; idempotent per (assignee, execution_id)."""
         with self._transaction():
             now = float(self._clock())
@@ -266,6 +292,29 @@ class BudgetGate:
                     self._needs_approval(assignee, False), observation,
                 )
                 return {**result, "reservation_id": None}
+
+            native_obs = None
+            if native is not None or scope is not None or (assignee == "deepseek" and (
+                self._host_key is not None or self._conn.execute("SELECT 1 FROM deepseek_bounds LIMIT 1").fetchone()
+            )):
+                if (assignee != "deepseek" or not self._grant_matches(native, scope, execution_id, model, launch_digest, now)
+                        or estimated_cost is not None):
+                    return {"allow": False, "code": "QUOTA_UNVERIFIED", "reservation_id": None}
+                if self._conn.execute(
+                    "SELECT 1 FROM deepseek_bounds WHERE attempt_id=? OR dispatch_id=?",
+                    (scope.attempt_id, execution_id),
+                ).fetchone():
+                    return {"allow": False, "code": "CONFLICT", "reservation_id": None}
+                prior = self._conn.execute(
+                    "SELECT task_cap,actual FROM deepseek_bounds WHERE task_id=?", (scope.task_id,)
+                ).fetchall()
+                if any(row["actual"] is None for row in prior):
+                    return {"allow": False, "code": "CONFLICT", "reservation_id": None}
+                if (any(row["task_cap"] != native.task_ceiling_micro for row in prior)
+                        or sum(row["actual"] for row in prior) + native.reserve_micro > native.task_ceiling_micro):
+                    return {"allow": False, "code": "BUDGET_TASK", "reservation_id": None}
+                estimated_cost = native.reserve_micro / MICRO
+                native_obs = native_observation(native)
 
             if self._expected_pool_accounts is not None:
                 pool = self._resolve_pool(assignee, now)
@@ -304,7 +353,7 @@ class BudgetGate:
                 estimated_cost=estimated_cost,
                 require_approval=False,
                 target_enabled=True,
-                now=now,
+                now=now, native_obs=native_obs,
             )
             if not result["allow"]:
                 self._record_alert(result["code"], result["pool"], assignee, result["reason"], now)
@@ -344,14 +393,45 @@ class BudgetGate:
                     "INSERT INTO launch_claims(reservation_id,binding_hash,expires_at) VALUES(?,?,?)",
                     (reservation_id, self._launch_hash(pool, launch_digest), expiry),
                 )
+            if native is not None:
+                self._conn.execute(
+                    "INSERT INTO deepseek_bounds(reservation_id,task_id,attempt_id,dispatch_id,permit_digest,"
+                    "account_ref,login_epoch,rate_id,last_observed,task_cap,reserved,claimant,authority_tag) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (reservation_id, scope.task_id, scope.attempt_id, execution_id, launch_digest, native.account_ref,
+                     native.login_epoch, native.rate_id, native.observed_at, native.task_ceiling_micro, native.reserve_micro,
+                     self._claimant, self._authority_tag(reservation_id)),
+                )
             return {**result, "reservation_id": reservation_id, "replayed": False}
+
+    def _grant_matches(self, permit, scope, execution_id, model, digest, now):
+        account = (self._expected_pool_accounts or {}).get("deepseek")
+        return (self._host_key != self._collector_secret
+                and verified_grant(permit, self._host_key, account, self._rate_id, now)
+                and type(scope) is LaunchScope and scope == permit.scope
+                and (scope.dispatch_id, scope.model, permit.digest()) == (execution_id, model, digest))
+
+    def _authority_tag(self, reservation_id):
+        # Bind delayed receipts to the ORIGINAL verifier key, not whatever is configured on restart.
+        if not self._host_key or self._host_key == self._collector_secret:
+            return ""
+        return sign_observation("deepseek/login/authority-v1", {"reservation_id": reservation_id}, self._host_key)
+
+    def _bound(self, reservation_id):
+        return self._conn.execute(
+            "SELECT b.*,c.expires_at,c.consumed_at,r.state FROM deepseek_bounds b "
+            "JOIN launch_claims c USING(reservation_id) JOIN reservations r USING(reservation_id) "
+            "WHERE b.reservation_id=?", (reservation_id,),
+        ).fetchone()
 
     def _launch_hash(self, pool: str, digest: str) -> str:
         accounts = self._expected_pool_accounts
         identity = (accounts is not None, (accounts or {}).get(pool), pool, digest)
         return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-    def consume_launch(self, reservation_id: str, *, execution_id: str, model: str, launch_digest: str) -> dict:
+    def consume_launch(self, reservation_id: str, *, execution_id: str, model: str, launch_digest: str,
+                       native: AccountPermit | None = None, scope: LaunchScope | None = None,
+                       start: HostEvent | None = None) -> dict:
         """Consume one local budget claim. This is not proof of upstream spending limits."""
         with self._transaction():
             now = float(self._clock())
@@ -367,11 +447,22 @@ class BudgetGate:
                 return {"allow": False, "code": "CONFLICT"}
             if now < row["created_at"] or now >= row["expires_at"]:
                 return {"allow": False, "code": "QUOTA_EXPIRED"}
-            group = self._read_observation("deepseek", now)
-            if group.get("status") != "snapshot":
+            bound = self._bound(reservation_id)
+            if bound is not None:
+                if (bound["claimant"] != self._claimant
+                        or not self._grant_matches(native, scope, execution_id, model, launch_digest, now)
+                        or not verified_event(start, bound, self._host_key, kind="start", now=now)
+                        or start.amount_micro or bound["frozen"]):
+                    return {"allow": False, "code": "QUOTA_UNVERIFIED"}
+                available, checked = start.balance_micro / MICRO, start.observed_at
+            elif any(x is not None for x in (native, scope, start, self._host_key)):
                 return {"allow": False, "code": "QUOTA_UNVERIFIED"}
-            available = self._available("deepseek", group)
-            checked = datetime.fromisoformat(group["checked_at"].replace("Z", "+00:00")).timestamp()
+            else:
+                group = self._read_observation("deepseek", now)
+                if group.get("status") != "snapshot":
+                    return {"allow": False, "code": "QUOTA_UNVERIFIED"}
+                available = self._available("deepseek", group)
+                checked = datetime.fromisoformat(group["checked_at"].replace("Z", "+00:00")).timestamp()
             held = self._reserved_units(pool="deepseek") + self._settled_units_since(checked, pool="deepseek")
             if available is None or not math.isfinite(available) or held > available + _TOLERANCE:
                 return {"allow": False, "code": "QUOTA_EXHAUSTED"}
@@ -386,6 +477,11 @@ class BudgetGate:
             consumed = float(self._clock())
             if not row["created_at"] <= consumed < row["expires_at"]:
                 return {"allow": False, "code": "QUOTA_EXPIRED"}
+            if bound is not None:
+                self._conn.execute(
+                    "UPDATE deepseek_bounds SET last_observed=? WHERE reservation_id=?",
+                    (start.observed_at, reservation_id),
+                )
             receipt = secrets.token_hex(32)
             self._conn.execute(
                 "UPDATE launch_claims SET consumed_at=?, receipt_hash=? WHERE reservation_id=?",
@@ -393,7 +489,47 @@ class BudgetGate:
             return {"allow": True, "code": "OK", "receipt": receipt,
                     "consumed_at": consumed, "expires_at": row["expires_at"]}
 
-    def commit(self, reservation_id: str, actual_cost: float | None = None) -> dict:
+    def freeze_native(self, reservation_id: str) -> None:
+        """Loss of transport/identity is not a zero-cost receipt. Never resend."""
+        with self._transaction():
+            self._conn.execute("UPDATE deepseek_bounds SET frozen=1 WHERE reservation_id=?", (reservation_id,))
+
+    def authorize_charge(self, reservation_id: str, quote: HostEvent, *, request_hash: str) -> dict:
+        """Debit a conservative upper bound BEFORE one invocation, retry or tool.
+        Only the host can bind this authorization to an actual egress operation.
+        """
+        with self._transaction():
+            row = self._bound(reservation_id)
+            if not row or row["state"] != "reserved" or row["consumed_at"] is None:
+                return {"allow": False, "code": "CONFLICT"}
+            now = float(self._clock())
+            code = "RECONCILING"
+            if (not row["frozen"] and row["claimant"] == self._claimant
+                    and row["consumed_at"] <= now < row["expires_at"]
+                    and (self._expected_pool_accounts or {}).get("deepseek") == row["account_ref"]
+                    and self._rate_id == row["rate_id"]
+                    and verified_event(quote, row, self._host_key, kind="charge", now=now)
+                    and request_hash == quote.request_hash):
+                held = self._reserved_units(pool="deepseek") + self._settled_units_since(
+                    quote.observed_at, pool="deepseek")
+                if not quote.amount_micro or quote.amount_micro > row["reserved"] - row["charged_bound"]:
+                    code = "BUDGET_TASK"
+                elif held > quote.balance_micro / MICRO + _TOLERANCE:
+                    code = "QUOTA_EXHAUSTED"
+                elif (self._target_allowed("deepseek") and self._assignee_allowed("deepseek")
+                      and self._pool_used("deepseek", now) <= float(self.config["daily_cap"]["deepseek"])
+                      and self._member_used("deepseek", now) <= float(self.config["member_daily_cap"])
+                      and now <= self._clock() < row["expires_at"]):
+                    self._conn.execute(
+                        "UPDATE deepseek_bounds SET steps=steps+1,charged_bound=charged_bound+?,last_observed=? "
+                        "WHERE reservation_id=?", (quote.amount_micro, quote.observed_at, reservation_id),
+                    )
+                    return {"allow": True, "code": "OK"}
+            self._conn.execute("UPDATE deepseek_bounds SET frozen=1 WHERE reservation_id=?", (reservation_id,))
+            return {"allow": False, "code": code}
+
+    def commit(self, reservation_id: str, actual_cost: float | None = None, *,
+               settlement: HostEvent | None = None) -> dict:
         """Confirm consumption; idempotent for the same reservation."""
         now = float(self._clock())
         with self._transaction():
@@ -422,6 +558,18 @@ class BudgetGate:
                     "SELECT 1 FROM launch_claims WHERE reservation_id=? AND consumed_at IS NULL",
                     (reservation_id,)).fetchone():
                 return {"committed": False, "code": "CONFLICT", "reason": "launch not claimed"}
+            bound = self._bound(reservation_id)
+            if bound is not None:
+                if (actual_cost is not None or bound["authority_tag"] != self._authority_tag(reservation_id)
+                        or not verified_event(settlement, bound, self._host_key, kind="settled", now=now)
+                        or settlement.amount_micro > bound["charged_bound"]):
+                    self._conn.execute("UPDATE deepseek_bounds SET frozen=1 WHERE reservation_id=?", (reservation_id,))
+                    return {"committed": False, "code": "RECONCILING"}
+                actual_cost = settlement.amount_micro / MICRO
+                self._conn.execute("UPDATE deepseek_bounds SET actual=? WHERE reservation_id=?",
+                                   (settlement.amount_micro, reservation_id))
+            elif settlement is not None:
+                return {"committed": False, "code": "CONFLICT"}
             if actual_cost is None:
                 actual = float(row["estimated"])
             elif (isinstance(actual_cost, bool)
@@ -445,7 +593,8 @@ class BudgetGate:
             )
             return {"committed": True, "estimated_cost": float(row["estimated"]), "actual_cost": actual_cost}
 
-    def release(self, reservation_id: str, reason: str = "", *, unstarted_receipt: str = "") -> dict:
+    def release(self, reservation_id: str, reason: str = "", *, unstarted_receipt: str = "",
+                no_start: HostEvent | None = None) -> dict:
         """Release a reservation (not executed / failed / orphan). Idempotent."""
         now = float(self._clock())
         with self._transaction():
@@ -462,7 +611,15 @@ class BudgetGate:
             claim = self._conn.execute(
                 "SELECT receipt_hash FROM launch_claims WHERE reservation_id=? AND consumed_at IS NOT NULL",
                 (reservation_id,)).fetchone()
-            if claim and not secrets.compare_digest(claim["receipt_hash"] or "",
+            bound = self._bound(reservation_id)
+            if bound is not None:
+                if claim and (bound["steps"] or bound["authority_tag"] != self._authority_tag(reservation_id)
+                              or not verified_event(no_start, bound, self._host_key, kind="no_start", now=now)
+                              or no_start.amount_micro):
+                    self._conn.execute("UPDATE deepseek_bounds SET frozen=1 WHERE reservation_id=?", (reservation_id,))
+                    return {"released": False, "code": "RECONCILING"}
+                self._conn.execute("UPDATE deepseek_bounds SET actual=0 WHERE reservation_id=?", (reservation_id,))
+            elif claim and not secrets.compare_digest(claim["receipt_hash"] or "",
                                                     hashlib.sha256(unstarted_receipt.encode()).hexdigest()):
                 return {"released": False, "code": "CONFLICT", "reason": "launch may have started"}
             self._conn.execute(
@@ -647,7 +804,7 @@ class BudgetGate:
         return ASSIGNEE_POOL.get(assignee)
 
     def _check(self, *, assignee, model, execution_id, estimated_cost, require_approval,
-               target_enabled, now):
+               target_enabled, now, native_obs=None):
         needs_approval = self._needs_approval(assignee, require_approval)
         pool = self._resolve_pool(assignee, now)
         empty_observation = {"status": "unknown", "checked_at": None, "source": None, "expires_at": None}
@@ -666,7 +823,7 @@ class BudgetGate:
             )
             return result, None
 
-        group = self._read_observation(pool, now)
+        group = native_obs if native_obs is not None else self._read_observation(pool, now)
         observation = self._obs_summary(group)
 
         if not target_enabled or not self._target_allowed(pool) or not self._assignee_allowed(assignee):
@@ -741,7 +898,7 @@ class BudgetGate:
             )
             return result, None
 
-        # Wallet reservations are estimates. DeepSeek has daily controls only.
+        # Native login grants separately enforce a signed cumulative task ceiling.
         if pool != "deepseek" and cost > float(self.config["task_cap"]) + _TOLERANCE:
             result = self._result(
                 False, "BUDGET_TASK",

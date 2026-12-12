@@ -33,6 +33,7 @@ import tempfile
 from typing import Any, NamedTuple
 
 from ..budget import BudgetGate
+from ..deepseek_limits import LaunchScope
 from .client_capabilities import validate_client_entrypoint
 from .cockpit import _decompress_complete_zstd_frames, default_deepseek_sessions_dir
 from .engine import EngineError, V1ControlEngine
@@ -657,6 +658,25 @@ class DeepSeekHarnessAdapter:
                 sid, session["created_at"], account, token_hash, expires,
             ]).encode()).hexdigest()
         return _LaunchBinding(str(canonical), status.st_dev, status.st_ino, session_digest, *route)
+
+    def account_scope(self, *, task_id: str, attempt_id: str, dispatch_id: str, workspace_path: str,
+                      model_id: str, effort: str, prompt: str) -> LaunchScope:
+        """Reconstruct at reserve and at host handoff. Never starts a client or signs its own grant."""
+        entrypoint = "deepseek_harness_headless"
+        check = self._check_v1_pool_only(task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id,
+                                         require_attempt=True, launch=(entrypoint, model_id, effort))
+        if not check["allowed"] or check["v1_pool"]["effective_availability"] != "AVAILABLE":
+            raise EngineError(403, "ATTEMPT_NOT_LAUNCHABLE", "current admitted attempt and fresh quota required")
+        # A new, account-only session. Resumption needs separate fresh authorization.
+        binding = self._launch_binding(task_id=task_id, attempt_id=attempt_id, workspace_path=workspace_path,
+                                       resume_session_id="", session_token=None, model_id=model_id, effort=effort)
+        pinned = self.engine.expected_pool_accounts.get("deepseek")
+        if not pinned or not self.budget_gate or (self.budget_gate._expected_pool_accounts or {}).get("deepseek") != pinned:
+            raise EngineError(403, "ACCOUNT_UNVERIFIED", "expected account is not pinned")
+        digest = hashlib.sha256(json.dumps([
+            entrypoint, binding, effort, prompt, pinned, "new-session", "read-only", "no-fallback",
+        ], separators=(",", ":")).encode()).hexdigest()
+        return LaunchScope(task_id, attempt_id, dispatch_id, model_id, binding.provider, binding.model, digest)
 
     def trigger_attempt(
         self,
