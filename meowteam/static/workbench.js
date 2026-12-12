@@ -1713,6 +1713,19 @@ const COCKPIT_STATUS_META = {
   OFFLINE: ["待接入 MCP", "", "dot-idle"],
 };
 
+const MCP_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
+
+function isCockpitOnline(model) {
+  return model.mcp_online === true && MCP_ONLINE_STATES.has(model.live_status);
+}
+
+function cockpitStatusMeta(model) {
+  if (!model.mcp_online && MCP_ONLINE_STATES.has(model.live_status)) {
+    return ["会话镜像", "", "dot-idle"];
+  }
+  return COCKPIT_STATUS_META[model.live_status] || [model.live_status || "未知", "", "dot-idle"];
+}
+
 const DELIVERY_LABELS = {
   MIRRORED: "本地会话镜像",
   QUEUED: "已写入本地（待对方领取）",
@@ -1758,8 +1771,7 @@ async function loadCockpitOverview() {
     cockpitModels = data.models || [];
     cockpitSelectedSessions = data.selected_sessions || [];
     cockpitOverviewState = { loaded: true, error: "", updatedAt: new Date() };
-    const REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
-    const onlineCount = cockpitModels.filter(m => REAL_ONLINE_STATES.has(m.live_status)).length;
+    const onlineCount = cockpitModels.filter(isCockpitOnline).length;
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = String(onlineCount);
     if (!cockpitModels.some(m => m.model_id === cockpitActiveModelId) && cockpitModels.length) {
       cockpitActiveModelId = cockpitModels[0].model_id;
@@ -1791,7 +1803,7 @@ function renderCockpitRoster() {
     const wrap = el("div");
     wrap.append(el("div", CLIENT_GROUP_TITLES[app] || app, "cockpit-group-label"));
     for (const m of groupModels) {
-      const [stText, stCls, dotCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, "", "dot-idle"];
+      const [stText, stCls, dotCls] = cockpitStatusMeta(m);
       const btn = el("button", undefined, "cockpit-model-item" + (m.model_id === cockpitActiveModelId ? " active" : ""));
       btn.type = "button";
       const top = el("div", "", "cockpit-model-top");
@@ -1828,7 +1840,7 @@ let cockpitDecompressionNotice = "";
 function renderCockpitHeader() {
   const m = getActiveCockpitModel();
   if (!m) return;
-  const [stText, stCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, ""];
+  const [stText, stCls] = cockpitStatusMeta(m);
   if (byId("cockpit-active-name")) byId("cockpit-active-name").textContent = m.display_name;
   if (byId("cockpit-active-channel")) byId("cockpit-active-channel").textContent = m.channel_label;
   const stEl = byId("cockpit-active-status");
@@ -2461,8 +2473,6 @@ const V2_MEMBER_CATALOG = [
   },
 ];
 
-const V2_REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
-
 function resolveMemberSnapshot(spec) {
   const cm = cockpitModels.find(m => spec.matchIds.includes(m.model_id));
   const prof = (v1CachedProfiles?.models || []).find(p => spec.matchIds.includes(p.model_id));
@@ -2477,10 +2487,8 @@ function resolveMemberSnapshot(spec) {
     statusText = "已暂停";
     statusCls = "st-bad";
   } else if (cm) {
-    const meta = COCKPIT_STATUS_META[cm.live_status];
-    statusText = meta ? meta[0] : (cm.live_status || "未知");
-    statusCls = meta ? meta[1] : "";
-    isOnline = V2_REAL_ONLINE_STATES.has(cm.live_status);
+    [statusText, statusCls] = cockpitStatusMeta(cm);
+    isOnline = isCockpitOnline(cm);
     isStandby = cm.live_status === "STANDBY";
   } else if (cockpitOverviewState.loaded) {
     statusText = "未连接";

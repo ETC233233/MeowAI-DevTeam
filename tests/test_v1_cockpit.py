@@ -667,7 +667,7 @@ class CockpitClosureTests(unittest.TestCase):
         eng = V1ControlEngine(db_path)
         self.addCleanup(eng.close)
         self.assertEqual(eng.schema_version, CURRENT_SCHEMA_VERSION)
-        self.assertEqual(CURRENT_SCHEMA_VERSION, 6)
+        self.assertIn("target_message_id", {row["name"] for row in eng._conn.execute("PRAGMA table_info(cockpit_messages)")})
 
         msg_cols = {
             row["name"]
@@ -1304,6 +1304,36 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertEqual(rt_body["recipient"]["conversation_id"], "sess-chatgpt-p0")
         self.assertEqual(rt_body["delivery_status"], "QUEUED")
         self.assertIn("已写入本地", rt_body["delivery_label"])
+        receiver_id = rt_body["target_message"]["message_id"]
+        sender_id = rt_body["outbound_record"]["message_id"]
+
+        def sender_copy():
+            messages = self.hub.get(
+                "/api/v1/cockpit/messages",
+                params={"model_id": "gemini-neon", "conversation_id": neon_conv},
+                headers=sess,
+            ).json()["messages"]
+            return next(record for record in messages if record["message_id"] == sender_id)
+
+        self.assertEqual(sender_copy()["delivery_status"], "QUEUED")
+        self.assertEqual(
+            self.hub.get("/api/v1/cockpit/overview", headers=self._mcp_headers(tok_gpt)).status_code,
+            403,
+        )
+        leased = self.hub.post(
+            "/api/v1/cockpit/mcp/poll", json={"message_ids": [receiver_id]},
+            headers=self._mcp_headers(tok_gpt),
+        ).json()["messages"]
+        self.assertEqual(len(leased), 1)
+        self.assertEqual(sender_copy()["delivery_status"], "LEASED")
+        acked = self.hub.post(
+            "/api/v1/cockpit/mcp/ack",
+            json={"message_id": receiver_id, "lease_id": leased[0]["lease_id"]},
+            headers=self._mcp_headers(tok_gpt),
+        )
+        self.assertEqual(acked.status_code, 200, acked.text)
+        self.assertEqual(sender_copy()["delivery_status"], "DELIVERED")
+        self.assertEqual(sender_copy()["acked_at"], acked.json()["acked_at"])
 
         # 9. Hard PAUSED enforcement still blocks reply-to-source targeting PAUSED Claude
         claude_conv = "aaaa1111-bbbb-cccc-dddd-eeeeeeee0002"
