@@ -275,6 +275,7 @@ def build_hub(
     v1_expected_pool_accounts: dict[str, str] | None = None,
     require_attested_quota: bool = False,
     enable_codex_quota_refresh: bool = False,
+    widget_home: Path | None = None,
     v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
@@ -557,7 +558,10 @@ def build_hub(
         )
         if gate is not None:
             data["budget"] = gate.budget_view()
-        return JSONResponse(data)
+        if widget_home is not None and sess.role in ("owner", "leader"):
+            from .widget_quota import read_widgets
+            data["widget_readings"] = await asyncio.to_thread(read_widgets, widget_home)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     async def logout(r: Request):
         _, sess = resolve_auth(r)
@@ -1005,6 +1009,7 @@ def main():
     uvicorn.run(
         build_hub(
             tuple(mounts), v1_expected_pool_accounts=accounts, require_attested_quota=True,
+            widget_home=Path.home() if os.name == "nt" and os.getenv("USERPROFILE") else None,
             enable_codex_quota_refresh=os.getenv("MEOW_QUOTA_CODEX_REFRESH") == "1",
         ),
         host="127.0.0.1", port=8770, access_log=False,

@@ -260,6 +260,18 @@ async function loadQuotaCenter() {
         dl,
         el("p", (g.source || "未采集") + when, "muted")
       );
+      const ref = data.widget_readings?.[g.id];
+      if (ref) {
+        const localTime = iso => new Date(iso).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+        const values = el("dl");
+        for (const m of ref.metrics) {
+          const amount = m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(4);
+          const reset = m.unit !== "%" ? "" : m.reset ? " · 重置 " + localTime(m.reset) : " · 重置未知";
+          values.append(el("dt", m.label), el("dd", (m.historical ? "历史 " : "") + amount + reset));
+        }
+        card.append(el("hr"), el("strong", ref.source + " · 仅供参考"),
+          el("p", localTime(ref.at) + " · 未验证执行账户，不用于派单", "muted"), values);
+      }
       return card;
     }));
     status.textContent = "已读取本机记录。刷新按钮不会登录厂商或消耗模型额度。";
@@ -542,6 +554,9 @@ byId("tab-all")?.addEventListener("click", () => setFilter("all"));
 byId("tab-attention")?.addEventListener("click", () => setFilter("attention"));
 byId("retry-auth")?.addEventListener("click", boot);
 byId("refresh")?.addEventListener("click", refresh);
+setInterval(() => {
+  if (authed && !document.hidden && v1ActiveView === "quota") void loadQuotaCenter();
+}, 60000);
 byId("quota-refresh")?.addEventListener("click", loadQuotaCenter);
 boot();
 setInterval(() => { if (authed) refresh(); }, 4000);
