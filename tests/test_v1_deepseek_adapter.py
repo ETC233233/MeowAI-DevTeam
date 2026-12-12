@@ -130,6 +130,37 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     prompt="fixture", workspace_path=str(self.root))
         return adapter, budget, args, calls
 
+    def test_wallet_drop_after_reserve_denies_before_runner(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        reserve = budget.reserve
+        def drain(**kwargs):
+            result = reserve(**kwargs)
+            self.assertTrue(result["allow"])
+            write_signed_observations(budget.observations_path, {"deepseek": {
+                "source": "collector:deepseek_wallet", "balance_cny": 0.0, "today_cny": 0.0,
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }}, TEST_COLLECTOR_SECRET)
+            return result
+        with patch.object(budget, "reserve", side_effect=drain):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "QUOTA_EXHAUSTED")
+        self.assertFalse(budget.list_active_reservations())
+        self.assertFalse(calls)
+
+    def test_racing_claimant_never_releases_or_exposes_receipt(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        consume = budget.consume_launch
+        receipts = []
+        def race(*a, **kw):
+            receipts.append(consume(*a, **kw)["receipt"])
+            return consume(*a, **kw)
+        with patch.object(budget, "consume_launch", side_effect=race):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertNotIn(receipts[0], str(result))
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertFalse(calls)
+
     def test_cancel_after_reservation_releases_only_unstarted_work(self):
         adapter, budget, args, calls = self._settlement_fixture()
         reserve = budget.reserve

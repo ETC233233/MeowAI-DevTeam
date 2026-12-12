@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -657,7 +658,12 @@ class DeepSeekHarnessAdapter:
             }
 
         # 4. Transactional atomic cash-pool budget reservation keyed by dispatch_id (BOTH headless & webhook!)
+        launch_digest = hashlib.sha256(json.dumps([
+            task_id, attempt_id, dispatch_id, entrypoint, model_id, resolved_effort, workspace_path,
+            resume_session_id, permission_mode, str(webhook_trigger_file or ""), prompt, estimated_cost,
+        ], separators=(",", ":")).encode()).hexdigest()
         resv = self.budget_gate.reserve(
+            launch_digest=launch_digest,
             assignee="deepseek",
             model=model_id,
             execution_id=dispatch_id,
@@ -713,12 +719,27 @@ class DeepSeekHarnessAdapter:
             return {"outcome": "GATE_BLOCKED", "dispatched": False, "gate": final_gate,
                     "task_id": task_id, "attempt_id": attempt_id, "dispatch_id": dispatch_id}
 
+        claim = self.budget_gate.consume_launch(
+            reservation_id, execution_id=dispatch_id, model=model_id, launch_digest=launch_digest)
+        if not claim["allow"]:
+            # A conflicting claim could already be executing. Never release its budget.
+            if claim["code"] != "CONFLICT":
+                self.budget_gate.release(reservation_id, reason="launch_claim_denied")
+            self.store.update(task_id=task_id, attempt_id=attempt_id,
+                              state="uncertain" if claim["code"] == "CONFLICT" else "failed_not_started",
+                              detail="launch claim denied")
+            return {"outcome": "UNCERTAIN" if claim["code"] == "CONFLICT" else "GATE_BLOCKED",
+                    "dispatched": False, "reservation_id": reservation_id,
+                    "gate": {"allowed": False, "code": claim["code"], "gate": "launch_claim",
+                             "reason": "budget claim unavailable"}}
+
         provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), ("deepseek-account", model_id.strip().lower()))
 
         # 5A. Webhook path (reuses wake-readiness-probe.mjs trigger file; no effort/resume allowed here)
         if entrypoint == "deepseek_harness_webhook":
             if webhook_trigger_file is None:
-                self.budget_gate.release(reservation_id, reason="missing_webhook_trigger_file")
+                self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                         reason="missing_webhook_trigger_file")
                 self.store.update(
                     task_id=task_id,
                     attempt_id=attempt_id,
@@ -744,7 +765,8 @@ class DeepSeekHarnessAdapter:
                 tmp.replace(webhook_trigger_file)
             except OSError as exc:
                 # Explicitly failed before webhook trigger file became visible -> safe to release reservation
-                self.budget_gate.release(reservation_id, reason=f"webhook_write_failed:{type(exc).__name__}")
+                self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                         reason=f"webhook_write_failed:{type(exc).__name__}")
                 self.store.update(
                     task_id=task_id,
                     attempt_id=attempt_id,
@@ -773,7 +795,8 @@ class DeepSeekHarnessAdapter:
 
         # 5B. Headless CLI path (`dsh --profile headless --patch <overlay> --json ...`)
         if not self.dsh_bin:
-            self.budget_gate.release(reservation_id, reason="dsh_binary_not_found")
+            self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                     reason="dsh_binary_not_found")
             self.store.update(
                 task_id=task_id,
                 attempt_id=attempt_id,
@@ -818,7 +841,8 @@ class DeepSeekHarnessAdapter:
                 )
             except OSError as exc:
                 # Subprocess explicitly failed to spawn -> safe to release reservation!
-                self.budget_gate.release(reservation_id, reason=f"spawn_failed:{type(exc).__name__}")
+                self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
+                                         reason=f"spawn_failed:{type(exc).__name__}")
                 rec = self.store.update(
                     task_id=task_id,
                     attempt_id=attempt_id,

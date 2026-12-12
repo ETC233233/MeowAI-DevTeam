@@ -15,7 +15,10 @@ and aligned to origin/main + Issue #11 + PR #12 review (B1, B2, B3):
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import secrets
 import sqlite3
 import threading
 import time
@@ -124,6 +127,13 @@ CREATE TABLE IF NOT EXISTS reservations (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(assignee, execution_id)
+);
+CREATE TABLE IF NOT EXISTS launch_claims (
+    reservation_id TEXT PRIMARY KEY,
+    binding_hash TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    consumed_at REAL,
+    receipt_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,7 +254,7 @@ class BudgetGate:
             return result
 
     def reserve(self, *, assignee: str, model: str = "", execution_id: str,
-                estimated_cost: float | None = None) -> dict:
+                estimated_cost: float | None = None, launch_digest: str | None = None) -> dict:
         """Transactional reservation; idempotent per (assignee, execution_id)."""
         with self._transaction():
             now = float(self._clock())
@@ -308,21 +318,73 @@ class BudgetGate:
 
             pool = result["pool"]
             estimated = float(result["estimated_cost"])
+            # A released generation must never accept a delayed release/commit for its retry.
+            reservation_id = uuid.uuid4().hex
             if row is not None:
-                reservation_id = row["reservation_id"]
                 self._conn.execute(
-                    "UPDATE reservations SET model = ?, pool = ?, estimated = ?, state = 'reserved',"
+                    "UPDATE reservations SET reservation_id = ?, model = ?, pool = ?, estimated = ?, state = 'reserved',"
                     " created_at = ?, updated_at = ? WHERE reservation_id = ?",
-                    (model, pool, estimated, now, now, reservation_id),
+                    (reservation_id, model, pool, estimated, now, now, row["reservation_id"]),
                 )
             else:
-                reservation_id = uuid.uuid4().hex
                 self._conn.execute(
                     "INSERT INTO reservations(reservation_id, assignee, model, pool, execution_id,"
                     " estimated, state, created_at, updated_at) VALUES(?,?,?,?,?,?, 'reserved', ?, ?)",
                     (reservation_id, assignee, model, pool, execution_id, estimated, now, now),
                 )
+            if launch_digest is not None:
+                if pool != "deepseek" or not isinstance(launch_digest, str) or len(launch_digest) != 64:
+                    raise ValueError("invalid launch binding")
+                obs = result["observation"]
+                checked = datetime.fromisoformat(obs["checked_at"].replace("Z", "+00:00")).timestamp()
+                expiry = min(now + 60, checked + obs["ttl_seconds"])
+                if obs["expires_at"]:
+                    expiry = min(expiry, datetime.fromisoformat(obs["expires_at"].replace("Z", "+00:00")).timestamp())
+                self._conn.execute(
+                    "INSERT INTO launch_claims(reservation_id,binding_hash,expires_at) VALUES(?,?,?)",
+                    (reservation_id, self._launch_hash(pool, launch_digest), expiry),
+                )
             return {**result, "reservation_id": reservation_id, "replayed": False}
+
+    def _launch_hash(self, pool: str, digest: str) -> str:
+        accounts = self._expected_pool_accounts
+        identity = (accounts is not None, (accounts or {}).get(pool), pool, digest)
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def consume_launch(self, reservation_id: str, *, execution_id: str, model: str, launch_digest: str) -> dict:
+        """Consume one local budget claim. This is not proof of upstream spending limits."""
+        with self._transaction():
+            now = float(self._clock())
+            row = self._conn.execute(
+                "SELECT r.*, c.binding_hash, c.expires_at, c.consumed_at FROM reservations r "
+                "JOIN launch_claims c USING(reservation_id) WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+            if (row is None or row["state"] != "reserved" or row["consumed_at"] is not None
+                    or row["execution_id"] != execution_id or row["model"] != model
+                    or row["assignee"] != "deepseek" or row["pool"] != "deepseek"
+                    or row["binding_hash"] != self._launch_hash("deepseek", launch_digest)):
+                return {"allow": False, "code": "CONFLICT"}
+            if now < row["created_at"] or now >= row["expires_at"]:
+                return {"allow": False, "code": "QUOTA_EXPIRED"}
+            group = self._read_observation("deepseek", now)
+            if group.get("status") != "snapshot":
+                return {"allow": False, "code": "QUOTA_UNVERIFIED"}
+            available = self._available("deepseek", group)
+            checked = datetime.fromisoformat(group["checked_at"].replace("Z", "+00:00")).timestamp()
+            held = self._reserved_units(pool="deepseek") + self._settled_units_since(checked, pool="deepseek")
+            if available is None or not math.isfinite(available) or held > available + _TOLERANCE:
+                return {"allow": False, "code": "QUOTA_EXHAUSTED"}
+            if not self._target_allowed("deepseek") or not self._assignee_allowed("deepseek"):
+                return {"allow": False, "code": "TARGET_DISABLED"}
+            consumed = float(self._clock())
+            if not row["created_at"] <= consumed < row["expires_at"]:
+                return {"allow": False, "code": "QUOTA_EXPIRED"}
+            receipt = secrets.token_hex(32)
+            self._conn.execute(
+                "UPDATE launch_claims SET consumed_at=?, receipt_hash=? WHERE reservation_id=?",
+                (consumed, hashlib.sha256(receipt.encode()).hexdigest(), reservation_id))
+            return {"allow": True, "code": "OK", "receipt": receipt}
 
     def commit(self, reservation_id: str, actual_cost: float | None = None) -> dict:
         """Confirm consumption; idempotent for the same reservation."""
@@ -349,6 +411,10 @@ class BudgetGate:
                     "actual_cost": float(recorded["units"]) if recorded and recorded["kind"] == "commit_actual" else None,
                 }
 
+            if self._conn.execute(
+                    "SELECT 1 FROM launch_claims WHERE reservation_id=? AND consumed_at IS NULL",
+                    (reservation_id,)).fetchone():
+                return {"committed": False, "code": "CONFLICT", "reason": "launch not claimed"}
             if actual_cost is None:
                 actual = float(row["estimated"])
             elif (isinstance(actual_cost, bool)
@@ -372,7 +438,7 @@ class BudgetGate:
             )
             return {"committed": True, "estimated_cost": float(row["estimated"]), "actual_cost": actual_cost}
 
-    def release(self, reservation_id: str, reason: str = "") -> dict:
+    def release(self, reservation_id: str, reason: str = "", *, unstarted_receipt: str = "") -> dict:
         """Release a reservation (not executed / failed / orphan). Idempotent."""
         now = float(self._clock())
         with self._transaction():
@@ -386,6 +452,12 @@ class BudgetGate:
             if row["state"] == "committed":
                 return {"released": False, "code": "CONFLICT",
                         "reason": "reservation already committed"}
+            claim = self._conn.execute(
+                "SELECT receipt_hash FROM launch_claims WHERE reservation_id=? AND consumed_at IS NOT NULL",
+                (reservation_id,)).fetchone()
+            if claim and not secrets.compare_digest(claim["receipt_hash"] or "",
+                                                    hashlib.sha256(unstarted_receipt.encode()).hexdigest()):
+                return {"released": False, "code": "CONFLICT", "reason": "launch may have started"}
             self._conn.execute(
                 "UPDATE reservations SET state = 'released', updated_at = ? WHERE reservation_id = ?",
                 (now, reservation_id),
@@ -691,6 +763,7 @@ class BudgetGate:
         result = self._result(
             True, None, "within budget", pool, cost, needs_approval, observation,
         )
+        result["observation"]["ttl_seconds"] = group["ttl_seconds"]
         return result, approval_id
 
     def _estimate(self, pool: str, estimated_cost):

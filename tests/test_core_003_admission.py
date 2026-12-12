@@ -37,6 +37,76 @@ class BudgetAdmissionTests(unittest.TestCase):
     def reserve(self, gate, key, *, model="deepseek-flash"):
         return gate.reserve(assignee="deepseek", model=model, execution_id=key, estimated_cost=0.06)
 
+    def claim_fixture(self, gate, key="claim"):
+        args = dict(execution_id=key, model="deepseek-flash", launch_digest="a"*64)
+        result = gate.reserve(assignee="deepseek", estimated_cost=0.06, **args)
+        self.assertTrue(result["allow"])
+        return result["reservation_id"], args
+
+    def test_claim_is_single_use_across_process_connections_and_restart(self):
+        self.observation(1)
+        one, two = self.gate(), self.gate()
+        rid, args = self.claim_fixture(one)
+        for key in args:
+            wrong = dict(args)
+            wrong[key] = "b"*64
+            self.assertFalse(one.consume_launch(rid, **wrong)["allow"])
+        barrier = threading.Barrier(2, timeout=5)
+        def consume(gate):
+            barrier.wait()
+            return gate.consume_launch(rid, **args)["allow"]
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertEqual(sum(workers.map(consume, (one, two))), 1)
+        self.assertFalse(self.gate().consume_launch(rid, **args)["allow"])
+
+    def test_only_claimant_can_confirm_failed_start_and_unclaimed_cannot_settle(self):
+        gate = self.gate()
+        self.observation(1)
+        rid, args = self.claim_fixture(gate)
+        self.assertFalse(gate.commit(rid)["committed"])
+        claim = gate.consume_launch(rid, **args)
+        self.assertTrue(claim["allow"])
+        restarted = self.gate()
+        self.assertFalse(restarted.release(rid)["released"])
+        self.assertFalse(restarted.release(rid, unstarted_receipt="incorrect")["released"])
+        self.assertNotIn(claim["receipt"], str(restarted.list_active_reservations()))
+        self.assertTrue(gate.release(rid, unstarted_receipt=claim["receipt"])["released"])
+
+    def test_change_of_account_policy_cannot_consume_existing_claim(self):
+        gate = self.gate()
+        self.observation(1)
+        rid, args = self.claim_fixture(gate)
+        other = BudgetGate(self.root / "budget.sqlite3", self.root / "observed.json",
+                           clock=lambda: self.now, collector_secret=TEST_COLLECTOR_SECRET,
+                           expected_pool_accounts={"deepseek": "different-account"})
+        self.addCleanup(other.close)
+        self.assertEqual(other.consume_launch(rid, **args)["code"], "CONFLICT")
+        self.assertTrue(gate.consume_launch(rid, **args)["allow"])
+
+    def test_claim_never_extends_original_ttl_or_ignores_reduced_balance(self):
+        gate = self.gate()
+        self.observation(1, ttl=3)
+        rid, args = self.claim_fixture(gate)
+        self.now += 3
+        self.observation(1)
+        self.assertEqual(gate.consume_launch(rid, **args)["code"], "QUOTA_EXPIRED")
+        rid, args = self.claim_fixture(gate, "second")
+        self.observation(0.04)
+        self.assertEqual(gate.consume_launch(rid, **args)["code"], "QUOTA_EXHAUSTED")
+        self.assertEqual(len(gate.list_active_reservations()), 2)
+
+    def test_released_generation_cannot_settle_or_cancel_retry(self):
+        gate = self.gate()
+        self.observation(1)
+        old, args = self.claim_fixture(gate)
+        self.assertTrue(gate.release(old)["released"])
+        new, args = self.claim_fixture(gate)
+        self.assertNotEqual(old, new)
+        self.assertFalse(gate.consume_launch(old, **args)["allow"])
+        self.assertFalse(gate.commit(old)["committed"])
+        self.assertFalse(gate.release(old)["released"])
+        self.assertTrue(gate.consume_launch(new, **args)["allow"])
+
     def test_unknown_stale_insufficient_and_new_valid_observation(self):
         gate = self.gate()
         self.assertEqual(self.reserve(gate, "unknown")["code"], "QUOTA_UNKNOWN")
