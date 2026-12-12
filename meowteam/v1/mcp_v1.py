@@ -198,6 +198,16 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         """Get full V1 task detail, attempts, sessions, and verification audit events."""
         return await hub.request(f"engine/tasks/{task_id}")
 
+    @mcp.tool(annotations=WRITE)
+    async def v1_propose_team(task_id: str, kind: str, model: str, reviewer: str, reason: str) -> dict[str, Any]:
+        """Propose a team for 15 minutes as an Owner-bound leader. No dispatch or quota override.
+        kind: core_engine, bridge, integration, bugfix, regression_test, unit_test, repo_scan.
+        Use canonical model IDs and a short public rationale. Never include credentials.
+        """
+        return await hub.request("engine/team/propose", method="POST", body={
+            "task_id": task_id, "kind": kind, "model": model, "reviewer": reviewer, "reason": reason,
+        })
+
     return mcp
 
 

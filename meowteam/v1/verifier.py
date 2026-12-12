@@ -21,7 +21,7 @@ from typing import Mapping
 from uuid import uuid4
 
 from .engine import EngineError, V1ControlEngine
-from .worktree import WorktreeError, WorktreeManager
+from .worktree import WorktreeError, WorktreeManager, _safe_segment
 
 
 def default_whitelisted_commands() -> dict[str, tuple[str, ...]]:
@@ -105,7 +105,9 @@ class LocalDeterministicVerifier:
                     f"candidate SHA {resolved_sha} is not a descendant of base SHA {resolved_base}",
                 )
 
-        run_token = f"{attempt_id}-{uuid4().hex[:8]}"
+        task_id = _safe_segment(task_id, "task_id")
+        attempt_id = _safe_segment(attempt_id, "attempt_id")
+        run_token = "verify-" + uuid4().hex
         prepared = self.worktree_manager.prepare_attempt_worktree(
             repo_path=repo,
             base_sha=resolved_sha,
@@ -119,7 +121,10 @@ class LocalDeterministicVerifier:
         stderr_text = ""
         exit_code = -1
         try:
-            env = dict(os.environ)
+            # The checked-out program must not inherit Hub or provider credentials.
+            allowed = {"path", "systemroot", "windir", "comspec", "temp", "tmp", "lang",
+                       "lc_all", "pathext", "userprofile", "home", "localappdata", "appdata"}
+            env = {k: v for k, v in os.environ.items() if k.lower() in allowed}
             env["PYTHONUNBUFFERED"] = "1"
             try:
                 proc = subprocess.run(

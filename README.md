@@ -22,6 +22,14 @@ MeowAI 是本地优先的。任务、会话绑定、额度门禁和审计在 Win
 | **AI 会话舱** | [评审中](https://github.com/ETC233233/MeowAI-DevTeam/pull/21)。把选定会话的状态和可见事件放到同一处查看，包含 Codex 只读事件和统一 MCP 网关。 |
 | **更多执行通道** | DeepSeek 原生日志适配、现金额度门禁和多成员自动调度仍在推进。 |
 
+## Claude 官方客户端适配政策
+
+> 由于多种巨大的不可抗力因素，Claude 官方客户端的适配在可预见的未来内无限期推迟。
+>
+> 原作者不处理也不接受关于官方 Claude 客户端适配相关的任何 issue 与 pr，如有需求请自行 fork。
+
+Antigravity Claude 和 Antigravity GPT 仍是正常支持的 Antigravity 客户端通道，两者共用同一个 Antigravity Claude/GPT 额度池。上述政策只适用于 Claude 官方客户端，不影响 Antigravity Claude。客户端支持不等于已经通过本机额度验收或允许自动派单，实际执行仍须通过额度与审批门禁。
+
 ## 打开工作台
 
 Windows 上需要 Python 3.11+。以下命令在仓库目录运行。

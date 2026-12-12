@@ -336,7 +336,7 @@ class CodexCliAdapter:
         self.store = state_store
         self.codex_exe = Path(codex_exe) if codex_exe is not None else find_bundled_codex_exe()
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_codex_sessions_dir()
-        self._runner = runner or subprocess.run
+        self._runner = runner
 
     def _verify_engine_override(
         self,
@@ -428,6 +428,15 @@ class CodexCliAdapter:
                 "code": "ATTEMPT_NOT_LAUNCHABLE",
                 "reason": f"attempt pool_id {att.get('pool_id')} != work_codex",
             }
+        if self.engine.require_attested_quota and att.get("client_entrypoint") != "codex_cli_exec":
+            return None, {
+                "allowed": False,
+                "code": "ATTEMPT_NOT_LAUNCHABLE",
+                "reason": "attempt was not admitted for the Codex CLI entrypoint",
+            }
+        if att.get("cancel_requested") or not (float(att.get("lease_expires_at") or 0) > self.engine._now()):
+            return None, {"allowed": False, "code": "ATTEMPT_NOT_LAUNCHABLE",
+                          "gate": "attempt_state", "reason": "cancelled or expired attempt"}
         status = str(att.get("status") or "").upper()
         if status not in _LAUNCHABLE_ATTEMPT_STATUSES:
             return None, {
@@ -445,6 +454,8 @@ class CodexCliAdapter:
         dispatch_id: str = "",
         allow_v1_override_id: str | None = None,
         require_attempt: bool = False,
+        requested_model: str | None = None,
+        requested_effort: str | None = None,
     ) -> dict[str, Any]:
         pool = self.engine.get_pool_state("work_codex")
         att: dict[str, Any] | None = None
@@ -456,12 +467,22 @@ class CodexCliAdapter:
             )
             if att_err is not None:
                 return {**att_err, "v1_pool": pool}
+            for key, requested in (("model_id", requested_model), ("effort", requested_effort)):
+                if requested is not None and (not requested.strip() or
+                        requested.strip().lower() != str(att.get(key) or "").strip().lower()):
+                    return {"allowed": False, "code": "ATTEMPT_PARAMETER_MISMATCH",
+                            "reason": f"{key} differs from admitted attempt; create a new handoff",
+                            "v1_pool": pool}
 
         eff = pool.get("effective_availability", "UNKNOWN")
         if eff in ("COOLDOWN", "EXHAUSTED"):
             return {"allowed": False, "code": f"QUOTA_{eff}", "reason": f"work_codex pool is {eff}", "v1_pool": pool}
 
         if eff == "UNKNOWN":
+            if self.engine.require_attested_quota:
+                code = "QUOTA_EXPIRED" if pool.get("expired") else "QUOTA_UNKNOWN"
+                return {"allowed": False, "code": code, "reason": "fresh verified Codex quota required",
+                        "v1_pool": pool}
             if att is None:
                 return {
                     "allowed": False,
@@ -493,7 +514,7 @@ class CodexCliAdapter:
                     "v1_pool": pool,
                 }
 
-        max_slots = int(pool.get("max_slots") or 0)
+        max_slots = int(pool.get("effective_max_slots", pool.get("max_slots")) or 0)
         in_use = int(pool.get("in_use_slots") or 0)
         already_counted = bool(
             att is not None
@@ -524,6 +545,9 @@ class CodexCliAdapter:
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
+        if self._runner is None:
+            raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                              "Codex 自动子进程缺少受控执行授权")
         req_caps: list[str] = ["active_wake", "select_model", "select_effort"]
         req_caps.append("resume_session" if resume_thread_id.strip() else "new_session")
         try:
@@ -544,6 +568,8 @@ class CodexCliAdapter:
             dispatch_id=dispatch_id,
             allow_v1_override_id=override_id,
             require_attempt=True,
+            requested_model=model_id,
+            requested_effort=effort,
         )
         if not gate["allowed"]:
             return {
@@ -607,6 +633,18 @@ class CodexCliAdapter:
         if bridge_token:
             env[codex_wake.TOKEN_NAME] = bridge_token
 
+        # Recheck after dedup and command construction, before any client I/O.
+        final_gate = self.check_quota_gate(
+            task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id,
+            allow_v1_override_id=override_id, require_attempt=True,
+            requested_model=model_id, requested_effort=effort,
+        )
+        if not final_gate["allowed"]:
+            self.store.update(task_id=task_id, attempt_id=attempt_id, state="failed",
+                              detail="admission changed before launch")
+            return {"outcome": "GATE_BLOCKED", "dispatched": False, "gate": final_gate,
+                    "entrypoint": entrypoint, "task_id": task_id,
+                    "attempt_id": attempt_id, "dispatch_id": dispatch_id}
         try:
             proc = self._runner(
                 cmd,

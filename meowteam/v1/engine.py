@@ -7,10 +7,12 @@ and append-only event records commit atomically inside BEGIN IMMEDIATE transacti
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -26,7 +28,7 @@ from .handoff import (
     evaluate_param_verification,
 )
 from .migrations import apply_migrations
-from .profiles import ModelProfilesRegistry, load_model_profiles
+from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, load_model_profiles
 from .qa_evidence import (
     default_agy_brain_dir,
     inspect_dispatch_execution_model,
@@ -103,6 +105,7 @@ class V1ControlEngine:
         quota_observations_path: Path | str | None = None,
         collector_secret: bytes | None = None,
         expected_pool_accounts: dict[str, str] | None = None,
+        require_attested_quota: bool = False,
         pool_low_policies: dict[str, dict[str, Any]] | None = None,
         low_threshold_pct: float = 20.0,
         enable_deepseek_dispatch: bool = False,
@@ -113,6 +116,7 @@ class V1ControlEngine:
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
         self.quota_observations_path = Path(quota_observations_path) if quota_observations_path is not None else None
         self.collector_secret = collector_secret
+        self.require_attested_quota = require_attested_quota
         self.expected_pool_accounts = dict(expected_pool_accounts or {})
         self.pool_low_policies = {k: dict(v) for k, v in (pool_low_policies or {}).items()}
         self.low_threshold_pct = float(low_threshold_pct)
@@ -417,7 +421,8 @@ class V1ControlEngine:
         """
         path = Path(observations_path) if observations_path is not None else self.quota_observations_path
         secret = collector_secret if collector_secret is not None else self.collector_secret
-        exp_acct = expected_account_ref if expected_account_ref is not None else self.expected_pool_accounts.get(pool_id)
+        quota_pool = self._quota_pool_id(pool_id)
+        exp_acct = expected_account_ref if expected_account_ref is not None else self.expected_pool_accounts.get(quota_pool)
         now = self._now()
         now_iso = _iso_from_ts(now)
 
@@ -426,10 +431,11 @@ class V1ControlEngine:
 
         verdict = read_and_validate_pool_snapshot(
             path,
-            pool_id=pool_id,
+            pool_id=quota_pool,
             collector_secret=secret,
             now_ts=now,
             expected_account_ref=exp_acct,
+            require_attested_identity=self.require_attested_quota,
             low_threshold_pct=self.low_threshold_pct,
         )
         low_max_slots, _ = self._low_policy_for(pool_id)
@@ -524,6 +530,11 @@ class V1ControlEngine:
             pool_out = self._effective_pool_state(conn, pool_id, now)
             return {"synced": False, "code": fail_code, "detail": str(verdict.get("detail") or ""), "pool": pool_out}
 
+    def _quota_pool_id(self, pool_id: str) -> str:
+        if self.require_attested_quota and pool_id == "claude":
+            return "antigravity_claude_gpt"
+        return pool_id
+
     def _effective_pool_state(self, conn: sqlite3.Connection, pool_id: str, now: float) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM pool_states WHERE pool_id=?", (pool_id,)).fetchone()
         if row is None:
@@ -539,11 +550,14 @@ class V1ControlEngine:
                 "expires_at": None,
                 "source": "unregistered",
             }
-        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        quota_pool = self._quota_pool_id(pool_id)
+        members = ("claude", quota_pool) if self.require_attested_quota and quota_pool == "antigravity_claude_gpt" else (pool_id,)
+        status_marks = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        pool_marks = ",".join("?" for _ in members)
         in_use = int(
             conn.execute(
-                f"SELECT COUNT(*) FROM attempts WHERE pool_id=? AND status IN ({placeholders})",
-                (pool_id, *ACTIVE_ATTEMPT_STATUSES),
+                f"SELECT COUNT(*) FROM attempts WHERE pool_id IN ({pool_marks}) AND status IN ({status_marks})",
+                (*members, *ACTIVE_ATTEMPT_STATUSES),
             ).fetchone()[0]
         )
         raw_avail = str(row["availability"])
@@ -554,6 +568,17 @@ class V1ControlEngine:
             and raw_avail in ("AVAILABLE", "LOW", "COOLDOWN", "UNKNOWN")
         )
         effective = "UNKNOWN" if expired else raw_avail
+        if self.require_attested_quota:
+            verdict = read_and_validate_pool_snapshot(
+                self.quota_observations_path, pool_id=quota_pool, collector_secret=self.collector_secret,
+                now_ts=now, expected_account_ref=self.expected_pool_accounts.get(quota_pool),
+                require_attested_identity=True, low_threshold_pct=self.low_threshold_pct,
+            ) if self.quota_observations_path is not None else {"ok": False}
+            if not verdict["ok"]:
+                effective = "UNKNOWN"
+                expired = verdict.get("code") == "QUOTA_EXPIRED"
+            elif effective in ("AVAILABLE", "LOW") and verdict["availability"] != "AVAILABLE":
+                effective = verdict["availability"]
         raw_slots = int(row["max_slots"])
         low_max_slots, low_min_interval = self._low_policy_for(pool_id)
         if effective in ("EXHAUSTED", "COOLDOWN"):
@@ -577,7 +602,8 @@ class V1ControlEngine:
         }
 
     def get_pool_state(self, pool_id: str, *, auto_sync: bool = True) -> dict[str, Any]:
-        if auto_sync and self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
+        if (auto_sync and self.quota_observations_path is not None and self.collector_secret is not None
+                and (self.require_attested_quota or pool_id in ("gemini", "deepseek"))):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         with self._lock:
@@ -685,7 +711,7 @@ class V1ControlEngine:
         now = self._now()
         now_iso = _iso_from_ts(now)
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest() if session_token else None
-        token_exp = (now + float(token_ttl_seconds)) if token_hash else None
+        token_exp = (now + float(token_ttl_seconds)) if token_hash or adapter_id == "antigravity-8766" else None
         with self._tx() as conn:
             conn.execute(
                 """
@@ -754,6 +780,41 @@ class V1ControlEngine:
 
     # ------------------------------------------------------------ Dispatch & Lease
 
+    @staticmethod
+    def _last_return(conn, task_id):
+        prior = conn.execute(
+            "SELECT payload_summary FROM events WHERE task_id=? AND event_type='task.reopened' "
+            "ORDER BY seq DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        return json.loads(prior[0]) if prior else {}
+
+    def review_constraints(self, task) -> dict:
+        """Only a scoped reviewer verdict can require rework. No new queue or launch authority."""
+        with self._lock:
+            executor = self._last_return(self._conn, task["task_id"]).get("rework_executor")
+            rejected = passed = started = False
+            if task["verified_attempt_id"]:
+                rows = self._conn.execute(
+                    "SELECT e.event_type,e.payload_summary, EXISTS (SELECT 1 FROM events b "
+                    "WHERE b.task_id=e.task_id AND b.dispatch_id=e.dispatch_id AND b.attempt_id=e.attempt_id "
+                    "AND b.session_id=e.session_id AND b.event_type='bridge.writer_bound' "
+                    "AND b.source=e.source AND e.source='antigravity-8766') AS trusted FROM events e "
+                    "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
+                    "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
+                    "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
+                    (task["task_id"], task["verified_commit_sha"]),
+                ).fetchall()
+                for event, payload, trusted in rows:
+                    if event == "qa.dispatched":
+                        started, passed = True, False
+                        continue
+                    data = json.loads(payload)
+                    reviewed = data.get("model_verification", {}).get("reviewed_attempt_id")
+                    if reviewed == task["verified_attempt_id"]:
+                        rejected |= event == "qa.failed"
+                        passed |= event == "qa.passed" and bool(trusted) and bool(data.get("writer"))
+        return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
+
     def dispatch_attempt(
         self,
         *,
@@ -767,6 +828,8 @@ class V1ControlEngine:
         override_id: str | None = None,
         session_id: str | None = None,
         client_entrypoint: str = "",
+        rework_from: str | None = None,
+        task_kind: str | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader", "scheduler"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
@@ -803,6 +866,11 @@ class V1ControlEngine:
                 self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
                 raise EngineError(status, code, msg) from exc
 
+        if profile.client_app == "chatgpt":
+            if clean_entrypoint != "codex_cli_exec":
+                raise EngineError(403, "QUOTA_NOT_GOVERNED", "普通 ChatGPT 对话没有受控额度池")
+            profile = replace(profile, pool="work_codex")
+
         req_hash = _canonical_hash(
             {
                 "task_id": task_id,
@@ -810,10 +878,12 @@ class V1ControlEngine:
                 "effort": resolved_effort,
                 "workspace_path": workspace_path or "",
                 "client_entrypoint": clean_entrypoint,
+                **({"session_id": session_id} if profile.pool == "deepseek" and session_id else {}),
             }
         )
 
-        if self.quota_observations_path is not None and self.collector_secret is not None and profile.pool in ("gemini", "deepseek"):
+        if (self.quota_observations_path is not None and self.collector_secret is not None
+                and (self.require_attested_quota or profile.pool in ("gemini", "deepseek"))):
             if self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(profile.pool)
 
@@ -833,6 +903,17 @@ class V1ControlEngine:
                     reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
                 elif task_row["status"] != "OPEN":
                     reject_info = (409, "TASK_NOT_OPEN", f"task status is {task_row['status']}, cannot dispatch")
+                elif self.review_constraints(task_row)["executor"] not in (None, profile.model_id):
+                    reject_info = (409, "REWORK_EXECUTOR_MISMATCH", "rework must return to the original executor")
+                elif rework_from and (
+                    actor != "scheduler" or override_id or self._last_return(conn, task_id).get("review_attempt_id") != rework_from
+                    or conn.execute(
+                        "SELECT 1 FROM events WHERE task_id=? AND event_type='attempt.dispatched' "
+                        "AND seq>(SELECT MAX(seq) FROM events WHERE task_id=? AND event_type='task.reopened')",
+                        (task_id, task_id),
+                    ).fetchone()
+                ):
+                    reject_info = (409, "STALE_REWORK", "已有新执行或退回已过期")
                 elif int(task_row["dispatch_frozen"]) == 1:
                     reject_info = (409, "DISPATCH_FROZEN", task_row["freeze_reason"] or "historical task dispatch is frozen")
                 elif task_row["active_attempt_id"] is not None:
@@ -847,9 +928,10 @@ class V1ControlEngine:
                     elif eff_avail == "EXHAUSTED":
                         reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
                     elif eff_avail == "UNKNOWN":
-                        if not override_id:
+                        if self.require_attested_quota or not override_id:
                             code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                            detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; {detail}")
                         else:
                             ov = conn.execute(
                                 "SELECT * FROM audit_overrides WHERE override_id=?",
@@ -946,6 +1028,7 @@ class V1ControlEngine:
                             session_id=session_id,
                             dispatch_id=clean_dispatch_id,
                             payload_summary={
+                                "task_kind": task_kind, "rework_from": rework_from,
                                 "pool_id": profile.pool,
                                 "model_id": profile.model_id,
                                 "effort": resolved_effort,
@@ -1063,6 +1146,12 @@ class V1ControlEngine:
                     reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
                 elif not effective_sha:
                     reject_info = (422, "INVALID_REQUEST", "QA review requires target_commit_sha (or task verified_commit_sha/base_sha)")
+                elif task_row["verified_attempt_id"] and effective_sha != task_row["verified_commit_sha"]:
+                    reject_info = (409, "QA_SHA_MISMATCH", "review must target the current verified SHA")
+                elif (review := self.review_constraints(task_row))["rejected"]:
+                    reject_info = (409, "QA_REJECTED", "this SHA was rejected; return it for rework")
+                elif not task_row["verified_attempt_id"] and review["executor"]:
+                    reject_info = (409, "REWORK_REQUIRED", "rework requires a new verified candidate before review")
                 elif task_row["status"] not in ("OPEN", "VERIFIED"):
                     reject_info = (409, "INVALID_STATE", f"task status is {task_row['status']}, cannot run QA review")
                 elif int(task_row["dispatch_frozen"]) == 1:
@@ -1079,9 +1168,10 @@ class V1ControlEngine:
                     elif eff_avail == "EXHAUSTED":
                         reject_info = (409, "QUOTA_EXHAUSTED", f"pool {profile.pool} is EXHAUSTED")
                     elif eff_avail == "UNKNOWN":
-                        if not override_id:
+                        if self.require_attested_quota or not override_id:
                             code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                            reject_info = (403, code, f"pool {profile.pool} is {code}; Owner audit override required")
+                            detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                            reject_info = (403, code, f"pool {profile.pool} is {code}; {detail}")
                         else:
                             ov = conn.execute(
                                 "SELECT * FROM audit_overrides WHERE override_id=?",
@@ -1226,6 +1316,94 @@ class V1ControlEngine:
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         return self._attempt_dict(updated)
 
+    def _writer_binding(self, conn, att):
+        if not att or not att["session_id"]:
+            return None
+        return conn.execute(
+            "SELECT s.* FROM sessions s JOIN events e ON e.session_id=s.session_id "
+            "WHERE s.session_id=? AND e.task_id=? AND e.attempt_id=? AND e.dispatch_id=? "
+            "AND e.event_type='bridge.writer_bound' AND e.source=s.adapter_id",
+            (att["session_id"], att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+
+    @staticmethod
+    def _writer_identity(session):
+        return {"member": session["verified_model"], "client": session["adapter_id"],
+                "session_id": session["session_id"]}
+
+    def _authenticate_writer(self, conn, att, task_id, session_id, token, submitted):
+        """Only a private dispatch credential, never a role, model hint or pre-upgrade token."""
+        sess = self._writer_binding(conn, att)
+        if (not token or not sess or not session_id or sess["session_id"] != session_id
+                or task_id != att["task_id"] or sess["adapter_id"] != "antigravity-8766"
+                or sess["trust_level"] != "L3" or sess["verified_model"] != att["model_id"]
+                or sess["verified_effort"] != att["effort"] or sess["status"] != "ACTIVE"
+                or (sess["token_expires_at"] or 0) <= self._now()
+                or not secrets.compare_digest(sess["session_token_hash"] or "",
+                                              hashlib.sha256(token.encode()).hexdigest())):
+            raise EngineError(401, "AUTH_FAILED", "有效的本次派单专用会话凭据是必需的")
+        if token in json.dumps(submitted, ensure_ascii=False):
+            raise EngineError(422, "INVALID_REQUEST", "回报内容不得包含会话凭据")
+        return self._writer_identity(sess)
+
+    def _require_live_writer(self, conn, att, *, cancelling=False):
+        current = conn.execute("SELECT active_attempt_id FROM tasks WHERE task_id=?", (att["task_id"],)).fetchone()
+        if (not current or current[0] != att["attempt_id"] or att["status"] != "RUNNING"
+                or (att["lease_expires_at"] or 0) <= self._now()
+                or (att["cancel_requested"] and not cancelling)):
+            raise EngineError(409, "INVALID_STATE", "非当前执行、租约过期、取消中或结果不明，请先核对")
+
+    def _claim_writer(self, conn, att, sess, grant):
+        # Within attach_attempt_session's transaction. The first claim wins even after a restart.
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (att["task_id"],)).fetchone()
+        qa = bool(conn.execute("SELECT 1 FROM events WHERE attempt_id=? AND event_type='qa.dispatched'",
+                               (att["attempt_id"],)).fetchone())
+        if (att["status"] != "DISPATCHING" or task["active_attempt_id"] != att["attempt_id"]
+                or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()
+                or task["dispatch_frozen"] or sess["session_token_hash"] is not None
+                or (sess["token_expires_at"] or 0) <= self._now() or sess["trust_level"] != "L3"
+                or sess["adapter_id"] != "antigravity-8766" or att["pool_id"] != "gemini"
+                or att["client_entrypoint"] not in ("", "antigravity_agentapi")
+                or not att["model_id"] == sess["verified_model"] == grant["model"]
+                or not att["effort"] == sess["verified_effort"] == grant["effort"]
+                or (att["workspace_path"] or "") != grant["workspace"] or qa != grant["qa"]
+                or grant["objective"] != task["objective"] or grant["base"] != (task["base_sha"] or "")
+                or (att["commit_sha"] or "") != grant["sha"]):
+            raise EngineError(403, "SESSION_MISMATCH", "执行会话与服务端派单不一致或已使用")
+        if task["repo_ref"]:
+            prepared = conn.execute(
+                "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                "AND event_type='attempt.worktree_prepared' AND source='worktree_manager' ORDER BY seq DESC LIMIT 1",
+                (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+            ).fetchone()
+            checkout = json.loads(prepared[0]) if prepared else {}
+            if (not att["workspace_path"] or checkout.get("workspace_path") != att["workspace_path"]
+                    or (qa and checkout.get("base_sha") != grant["sha"])):
+                raise EngineError(409, "WORKTREE_MISMATCH", "派单需要服务端准备的匹配工作区")
+        if qa and task["verified_attempt_id"]:
+            dev = self._writer_binding(conn, self.get_attempt(task["verified_attempt_id"]))
+            if (not dev or task["verified_commit_sha"] != grant["sha"]
+                    or dev["verified_model"] == sess["verified_model"]
+                    or dev["external_session_ref"] == sess["external_session_ref"]):
+                raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "缺少独立复核会话")
+        elif not qa and self.review_constraints(task)["executor"]:
+            old = self._last_return(conn, task["task_id"])
+            original = self._writer_binding(conn, self.get_attempt(old["invalidated_attempt_id"]))
+            if (not original or original["verified_model"] != sess["verified_model"]
+                    or original["external_session_ref"] != sess["external_session_ref"]
+                    or original["status"] != "ACTIVE" or (original["token_expires_at"] or 0) <= self._now()):
+                raise EngineError(403, "REWORK_EXECUTOR_MISMATCH", "退回必须使用原成员和有效原会话")
+        if not att["override_id"] or self.require_attested_quota:
+            pool = self._effective_pool_state(conn, att["pool_id"], self._now())
+            if (pool["effective_availability"] not in ("AVAILABLE", "LOW")
+                    or pool["in_use_slots"] > pool["effective_max_slots"]):
+                raise EngineError(403, "QUOTA_NOT_READY", "执行前复查额度未通过")
+        conn.execute("UPDATE sessions SET session_token_hash=? WHERE session_id=?",
+                     (grant["digest"], sess["session_id"]))
+        self._append_event(conn, event_type="bridge.writer_bound", source=sess["adapter_id"],
+                           task_id=att["task_id"], attempt_id=att["attempt_id"], session_id=sess["session_id"],
+                           dispatch_id=att["dispatch_id"], payload_summary=self._writer_identity(sess))
+
     def attach_attempt_session(
         self,
         *,
@@ -1233,6 +1411,7 @@ class V1ControlEngine:
         dispatch_id: str,
         session_id: str,
         source: str = "bridge",
+        bridge_grant: dict | None = None,
     ) -> dict[str, Any]:
         now = self._now()
         now_iso = _iso_from_ts(now)
@@ -1248,6 +1427,8 @@ class V1ControlEngine:
                 elif att["session_id"] is not None and att["session_id"] != session_id:
                     reject_info = (403, "SESSION_MISMATCH", "attempt already bound to a different session")
                 else:
+                    if bridge_grant is not None:
+                        self._claim_writer(conn, att, sess, bridge_grant)
                     next_status = "RUNNING" if att["status"] == "DISPATCHING" else att["status"]
                     conn.execute(
                         "UPDATE attempts SET session_id=?, status=?, infra_heartbeat_at=?, updated_at=? WHERE attempt_id=?",
@@ -1390,25 +1571,14 @@ class V1ControlEngine:
         session_id: str | None = None,
         source: str = "client",
         brain_dir: Path | str | None = None,
+        writer_token: str | None = None,
+        worktree_manager=None,
     ) -> dict[str, Any]:
         clean_report_id = _clean_text(report_id, "report_id", max_len=128)
         ev_type = _clean_text(event_type, "event_type", max_len=64).upper()
         body = payload if isinstance(payload, dict) else {}
 
-        # Role boundary: clients/bridges can NEVER advance status to VERIFIED/MERGED/CLOSED/DONE.
-        if ev_type in FORBIDDEN_CLIENT_STATUSES or str(body.get("status", "")).upper() in FORBIDDEN_CLIENT_STATUSES:
-            self._audit_rejection(
-                code="FORBIDDEN_ROLE_TRANSITION",
-                detail=f"client cannot transition task/attempt to {ev_type}",
-                source=source,
-                task_id=task_id,
-                attempt_id=attempt_id,
-                session_id=session_id,
-                dispatch_id=dispatch_id,
-            )
-            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "客户端最高仅可回报至 SUBMITTED，无权宣布验证通过或合并")
-
-        if ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED", "QA_PASSED", "QA_FAILED"):
+        if ev_type not in FORBIDDEN_CLIENT_STATUSES and ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED", "QA_PASSED", "QA_FAILED"):
             raise EngineError(422, "INVALID_REQUEST", f"unsupported client report event_type: {ev_type}")
 
         payload_hash = _canonical_hash(
@@ -1425,8 +1595,24 @@ class V1ControlEngine:
                 "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
                 (attempt_id, task_id, dispatch_id),
             ).fetchone()
-            if att is None:
+            writer = None
+            if writer_token is not None or source in ("bridge_client", "antigravity-8766") or self._writer_binding(conn, att):
+                writer = self._authenticate_writer(conn, att, task_id, session_id, writer_token,
+                                                   [report_id, event_type, body, commit_sha, evidence_ref])
+                source = writer["client"]
+                if any(k in body for k in ("actor", "member", "client", "source", "writer", "model_verification",
+                                           "event_type", "session_id", "commit_sha", "session_token", "authorization")):
+                    raise EngineError(422, "INVALID_REQUEST", "身份及审核字段由服务端生成")
+            if ev_type in FORBIDDEN_CLIENT_STATUSES or str(body.get("status", "")).upper() in FORBIDDEN_CLIENT_STATUSES:
+                reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "客户端不能宣布验证通过或合并")
+            elif att is None:
                 reject_info = (404, "NOT_FOUND", "attempt/task/dispatch triplet not found")
+            elif att["status"] == "RECONCILING" and (writer or source == "bridge_client") and conn.execute(
+                "SELECT 1 FROM events WHERE attempt_id=? AND dispatch_id=?"
+                " AND event_type='attempt.dispatch_uncertain' LIMIT 1",
+                (attempt_id, dispatch_id),
+            ).fetchone():
+                reject_info = (409, "DISPATCH_UNCERTAIN", "dispatch requires verified runner reconciliation")
             else:
                 # Duplicate / conflict check on (task_id, attempt_id, dispatch_id, report_id)
                 dup = conn.execute(
@@ -1445,12 +1631,22 @@ class V1ControlEngine:
                     reject_info = (403, "SESSION_MISMATCH", "report session_id does not match attempt session_id")
 
                 if reject_info is None:
+                    if writer:
+                        self._require_live_writer(conn, att, cancelling=ev_type == "CANCELLED")
                     if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                         reject_info = (409, "INVALID_STATE", f"attempt already terminal: {att['status']}")
+                    elif ev_type == "SUBMITTED" and conn.execute(
+                        "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                        "AND event_type='qa.dispatched'", (task_id, attempt_id, dispatch_id),
+                    ).fetchone():
+                        reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "read-only QA cannot submit a candidate")
                     elif ev_type == "SUBMITTED":
                         sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
                         if not sha:
                             reject_info = (422, "INVALID_REQUEST", "SUBMITTED report requires commit_sha")
+                        elif writer and (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                                         or sha == self._last_return(conn, task_id).get("invalidated_commit_sha")):
+                            reject_info = (409, "INVALID_CANDIDATE", "须提交本次执行的新完整 SHA")
                         elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
                             reject_info = (409, "INVALID_STATE", f"cannot submit from {att['status']}")
                         else:
@@ -1522,7 +1718,39 @@ class V1ControlEngine:
                                     if bound_sid
                                     else None
                                 )
-                                if srow is None or not str(srow["external_session_ref"] or "").strip():
+                                candidate = conn.execute(
+                                    "SELECT t.active_attempt_id,t.verified_commit_sha,a.attempt_id,a.model_id,"
+                                    "s.external_session_ref FROM tasks t JOIN attempts a ON a.attempt_id=t.verified_attempt_id "
+                                    "LEFT JOIN sessions s ON s.session_id=a.session_id WHERE t.task_id=?", (task_id,),
+                                ).fetchone()
+                                if candidate and (
+                                    not writer or not self._writer_binding(conn, self.get_attempt(candidate["attempt_id"]))
+                                    or not srow or source != "antigravity-8766" or srow["adapter_id"] != source
+                                    or not session_id or session_id != att["session_id"]
+                                    or srow["status"] != "ACTIVE" or srow["trust_level"] not in ("L2", "L3")
+                                    or not srow["session_token_hash"] or (srow["token_expires_at"] or 0) <= now
+                                    or srow["requested_model"] != expected_family or not candidate["external_session_ref"]
+                                    or not srow["external_session_ref"]
+                                    or srow["external_session_ref"] == candidate["external_session_ref"]
+                                    or candidate["model_id"] == expected_family or candidate["active_attempt_id"] != attempt_id
+                                    or candidate["verified_commit_sha"] != reported_sha or reported_sha != expected_sha
+                                    or not conn.execute(
+                                        "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                                        "AND event_type='qa.dispatched'", (task_id, attempt_id, dispatch_id),
+                                    ).fetchone()
+                                ):
+                                    reject_info = (403, "SESSION_MISMATCH", "current candidate requires distinct bound QA")
+                                elif candidate and (
+                                    body_checked_sha != reported_sha or body.get("verdict") != ev_type[3:]
+                                    or (ev_type == "QA_FAILED" and (body.get("failure_kind") != "candidate"
+                                        or not isinstance(body.get("findings"), list)
+                                        or not any(isinstance(x, str) and x.strip() for x in body["findings"])))
+                                ):
+                                    reject_info = (409, "QA_INCONCLUSIVE", "需要明确的同 SHA 裁决；基础设施故障请回报 FAILED")
+                                elif candidate and (not worktree_manager or not worktree_manager.review_matches(
+                                        att["workspace_path"], reported_sha)):
+                                    reject_info = (409, "QA_CHECKOUT_MISMATCH", "独立复核工作区必须干净且位于当前候选版本")
+                                elif srow is None or not str(srow["external_session_ref"] or "").strip():
                                     reject_info = (
                                         403,
                                         "SESSION_MISMATCH",
@@ -1611,6 +1839,8 @@ class V1ControlEngine:
                                             "family_matched": True,
                                             "effort_deviation": effort_deviation,
                                         }
+                                        if candidate:
+                                            qa_model_verification["reviewed_attempt_id"] = candidate["attempt_id"]
                                         param_st = "DEVIATED" if effort_deviation else "MATCHED"
                                         obs_m_val = str(obs.get("primary_model") or "UNKNOWN")
                                         obs_e_val = str(obs.get("primary_effort") or "UNKNOWN")
@@ -1665,7 +1895,9 @@ class V1ControlEngine:
                     logged_event_type = (
                         f"qa.{ev_type[3:].lower()}" if ev_type in ("QA_PASSED", "QA_FAILED") else f"client.{ev_type.lower()}"
                     )
-                    summary_payload = {"event_type": ev_type, "commit_sha": commit_sha or att["commit_sha"], **body}
+                    summary_payload = {**body, "event_type": ev_type, "commit_sha": commit_sha or att["commit_sha"]}
+                    if writer:
+                        summary_payload["writer"] = writer
                     if qa_model_verification is not None:
                         summary_payload["model_verification"] = qa_model_verification
                     self._append_event(
@@ -1685,6 +1917,11 @@ class V1ControlEngine:
                     out_res: dict[str, Any] = {"outcome": "RECORDED", "attempt": self._attempt_dict(updated)}
                     if qa_model_verification is not None:
                         out_res["model_verification"] = qa_model_verification
+                        if ev_type == "QA_FAILED" and qa_model_verification.get("reviewed_attempt_id"):
+                            task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                            out_res["returned"] = self._return_candidate(
+                                conn, task, "independent_qa", "QA_FAILED", candidate["model_id"], attempt_id,
+                            )
                     return out_res
 
         st, cd, dt = reject_info
@@ -1692,6 +1929,40 @@ class V1ControlEngine:
         raise EngineError(st, cd, dt)
 
     # ---------------------------------------------- Timeout, Cancel & Reconciliation
+
+    def hold_uncertain_dispatch(self, *, attempt_id: str, dispatch_id: str, source: str) -> dict[str, Any]:
+        """Keep the original attempt and worktree occupied until the runner can be reconciled."""
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt not found")
+            if att["status"] in ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING"):
+                held = conn.execute(
+                    "SELECT 1 FROM events WHERE attempt_id=? AND dispatch_id=?"
+                    " AND event_type='attempt.dispatch_uncertain' LIMIT 1",
+                    (attempt_id, dispatch_id),
+                ).fetchone()
+                if att["status"] == "RECONCILING" and held:
+                    return self._attempt_dict(att)
+                conn.execute(
+                    "UPDATE attempts SET status='RECONCILING', updated_at=? WHERE attempt_id=?",
+                    (self._now_iso(), attempt_id),
+                )
+                self._append_event(
+                    conn,
+                    event_type="attempt.dispatch_uncertain",
+                    source=source,
+                    payload_summary={"previous_status": att["status"]},
+                    task_id=att["task_id"],
+                    attempt_id=attempt_id,
+                    dispatch_id=dispatch_id,
+                    session_id=att["session_id"],
+                )
+                att = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            return self._attempt_dict(att)
 
     def reconcile_timeouts(self) -> list[dict[str, Any]]:
         """Move timed-out DISPATCHING/RUNNING attempts into RECONCILING while retaining slot & dispatch_id."""
@@ -1989,6 +2260,12 @@ class V1ControlEngine:
                 or task["verified_evidence_ref"] != evidence_ref
             ):
                 reject_info = (409, "STALE_APPROVAL", "approval binding does not match latest verified attempt/SHA/evidence")
+            elif task["active_attempt_id"]:
+                reject_info = (409, "ATTEMPT_IN_FLIGHT", "review has not completed")
+            elif (review := self.review_constraints(task))["rejected"]:
+                reject_info = (409, "QA_REJECTED", "independent reviewer rejected this SHA")
+            elif not review["passed"]:
+                reject_info = (409, "QA_REQUIRED", "independent review of the current candidate is incomplete")
             else:
                 approval_id = uuid4().hex
                 conn.execute(
@@ -2109,7 +2386,7 @@ class V1ControlEngine:
     def list_pool_states(self) -> list[dict[str, Any]]:
         now = self._now()
         with self._lock:
-            rows = self._conn.execute("SELECT pool_id FROM pool_states ORDER BY pool_id").fetchall()
+            rows = self._conn.execute("SELECT pool_id FROM pool_states WHERE pool_id != 'dot' ORDER BY pool_id").fetchall()
             return [self._effective_pool_state(self._conn, str(r["pool_id"]), now) for r in rows]
 
     def list_overrides(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -2136,44 +2413,88 @@ class V1ControlEngine:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
-    def reopen_verified_task(self, *, actor: str, task_id: str, reason: str) -> dict[str, Any]:
+    def reopen_verified_task(
+        self, *, actor: str, task_id: str, reason: str,
+        attempt_id: str | None = None, commit_sha: str | None = None,
+    ) -> dict[str, Any]:
         """Reopen a VERIFIED task to OPEN for a fresh attempt, invalidating prior verification binding."""
         if actor != "owner":
             self._audit_rejection(code="AUTH_FAILED", detail="only owner can reopen verified task", source=actor, task_id=task_id)
             raise EngineError(403, "AUTH_FAILED", "仅 Owner 可重开已验证任务")
         clean_reason = _clean_text(reason, "reason", max_len=500)
-        now_iso = self._now_iso()
         with self._tx() as conn:
             task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task is None:
                 raise EngineError(404, "NOT_FOUND", "task not found")
             if task["status"] != "VERIFIED":
                 raise EngineError(409, "INVALID_STATE", f"only VERIFIED tasks can be reopened, got {task['status']}")
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status='OPEN',
-                    verified_attempt_id=NULL,
-                    verified_commit_sha=NULL,
-                    verified_evidence_ref=NULL,
-                    updated_at=?
-                WHERE task_id=?
-                """,
-                (now_iso, task_id),
-            )
-            self._append_event(
-                conn,
-                event_type="task.reopened",
-                source=actor,
-                task_id=task_id,
-                payload_summary={
-                    "reason": clean_reason,
-                    "invalidated_attempt_id": task["verified_attempt_id"],
-                    "invalidated_commit_sha": task["verified_commit_sha"],
-                },
-            )
+            if task["active_attempt_id"]:
+                raise EngineError(409, "ATTEMPT_IN_FLIGHT", "cannot reopen during an active review")
+            review = self.review_constraints(task)
+            if (review["rejected"] or review["executor"] or attempt_id is not None or commit_sha is not None) and (
+                attempt_id != task["verified_attempt_id"] or commit_sha != task["verified_commit_sha"]
+            ):
+                raise EngineError(409, "STALE_REWORK", "return requires the current verified attempt and SHA")
+            rework_executor = review["executor"] if not review["passed"] else None
+            if review["rejected"]:
+                rework_executor = self.get_attempt(task["verified_attempt_id"])["model_id"]
+            self._return_candidate(conn, task, actor, clean_reason, rework_executor)
             updated = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         return self._task_dict(updated)
+
+    def rework_feedback(self, task_id, attempt_id):
+        with self._lock:
+            prior = self._last_return(self._conn, task_id)
+            qa_id = prior.get("review_attempt_id")
+            if not qa_id or self.get_task(task_id)["active_attempt_id"] != attempt_id:
+                return None
+            row = self._conn.execute(
+                "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND event_type='qa.failed'",
+                (task_id, qa_id),
+            ).fetchone()
+            if row:
+                findings = json.loads(row[0]).get("findings", [])
+                return {"rejected_sha": prior["invalidated_commit_sha"],
+                        "findings": [x[:500] for x in findings if isinstance(x, str)][:8]}
+            return None
+
+    def rework_context(self, task_id, qa_id):
+        """Resolve a single automatic return from committed records, never request fields."""
+        with self._lock:
+            conn = self._conn
+            info = self._last_return(conn, task_id)
+            if not qa_id or info.get("review_attempt_id") != qa_id:
+                raise EngineError(409, "STALE_REWORK", "当前退回已失效")
+            original = self.get_attempt(info["invalidated_attempt_id"])
+            sess = self._writer_binding(conn, original)
+            event = conn.execute(
+                "SELECT payload_summary FROM events WHERE attempt_id=? AND event_type='attempt.dispatched'",
+                (original["attempt_id"],),
+            ).fetchone()
+            prior = json.loads(event[0]) if event else {}
+            if (not sess or sess["status"] != "ACTIVE" or (sess["token_expires_at"] or 0) <= self._now()
+                    or not prior.get("task_kind") or prior.get("rework_from") or original["override_id"]
+                    or original["model_id"] != "gemini-neon" or original["status"] != "VERIFIED"):
+                raise EngineError(409, "MANUAL_REWORK_REQUIRED", "原会话、派单计划或自动退回次数不满足")
+            return original, sess["external_session_ref"], prior["task_kind"]
+
+    def _return_candidate(self, conn, task, actor, reason, executor, reviewer_attempt=None):
+        # Called in the same transaction as the accepted rejection or explicit Owner reopen.
+        task_id = task["task_id"]
+        changed = conn.execute(
+            "UPDATE tasks SET status='OPEN', verified_attempt_id=NULL, verified_commit_sha=NULL, "
+            "verified_evidence_ref=NULL, updated_at=? WHERE task_id=? AND status='VERIFIED' "
+            "AND active_attempt_id IS NULL AND verified_attempt_id=? AND verified_commit_sha=?",
+            (self._now_iso(), task_id, task["verified_attempt_id"], task["verified_commit_sha"]),
+        )
+        if changed.rowcount != 1:
+            raise EngineError(409, "STALE_REWORK", "当前候选已改变")
+        info = {"reason": reason, "invalidated_attempt_id": task["verified_attempt_id"],
+                "invalidated_commit_sha": task["verified_commit_sha"], "rework_executor": executor,
+                "review_attempt_id": reviewer_attempt}
+        self._append_event(conn, event_type="task.reopened", source=actor, task_id=task_id,
+                           attempt_id=reviewer_attempt, payload_summary=info)
+        return info
 
     # --------------------------------------- Parameter Audit & Shared Handoffs
 
@@ -2187,6 +2508,9 @@ class V1ControlEngine:
         observed_provider: str = "",
         evidence_ref: str = "",
         source: str = "client_evidence",
+        writer_token: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Record trusted client-observed model/effort for a dispatch (unverifiable fields stay UNKNOWN)."""
         clean_did = _clean_text(dispatch_id, "dispatch_id", max_len=128)
@@ -2198,6 +2522,12 @@ class V1ControlEngine:
                 "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
                 (attempt_id, clean_did),
             ).fetchone()
+            writer = None
+            if writer_token is not None or source in ("bridge_client", "antigravity-8766") or self._writer_binding(conn, att):
+                writer = self._authenticate_writer(conn, att, task_id, session_id, writer_token,
+                                                   [observed_model, observed_effort, clean_prov, clean_ref])
+                self._require_live_writer(conn, att)
+                source = writer["client"]
             if att is None:
                 raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
             verdict = evaluate_param_verification(
@@ -2206,6 +2536,16 @@ class V1ControlEngine:
                 observed_model=observed_model,
                 observed_effort=observed_effort,
             )
+            if att["pool_id"] == "deepseek":
+                provider = (clean_prov or "").lower()
+                verdict["expected_provider"] = DSH_EXECUTION_PROVIDER
+                verdict["provider_matched"] = (
+                    None if provider in ("", "unknown") else provider == DSH_EXECUTION_PROVIDER
+                )
+                if verdict["provider_matched"] is False:
+                    verdict["status"] = "MISMATCH"
+                elif verdict["provider_matched"] is None and verdict["status"] == "MATCHED":
+                    verdict["status"] = "UNKNOWN"
             conn.execute(
                 """
                 UPDATE attempts
@@ -2235,6 +2575,7 @@ class V1ControlEngine:
                 payload_summary={
                     "client_entrypoint": att["client_entrypoint"],
                     "observed_provider": clean_prov,
+                    **({"writer": writer} if writer else {}),
                     **verdict,
                 },
             )
@@ -2983,6 +3324,12 @@ class V1ControlEngine:
                         f"模型 {prof.model_id} 不支持档位 {resolved_effort}（禁止静默降档）",
                     )
 
+            if reject_info is None and prof.client_app == "chatgpt":
+                if target_ep == "codex_cli_exec":
+                    prof = replace(prof, pool="work_codex")
+                else:
+                    reject_info = (403, "QUOTA_NOT_GOVERNED", "普通 ChatGPT 对话没有受控额度池")
+
             if reject_info is None and target_ep:
                 req_caps: tuple[str, ...] = ("new_session", "select_model")
                 if target_effort_raw:
@@ -3069,9 +3416,10 @@ class V1ControlEngine:
                 elif eff_avail == "EXHAUSTED":
                     reject_info = (409, "QUOTA_EXHAUSTED", f"pool {prof.pool} is EXHAUSTED")
                 elif eff_avail == "UNKNOWN":
-                    if not override_id:
+                    if self.require_attested_quota or not override_id:
                         code = "QUOTA_EXPIRED" if pool["expired"] else "QUOTA_UNKNOWN"
-                        reject_info = (403, code, f"pool {prof.pool} is {code}; Owner audit override required")
+                        detail = "fresh verified quota required" if self.require_attested_quota else "Owner audit override required"
+                        reject_info = (403, code, f"pool {prof.pool} is {code}; {detail}")
                     else:
                         ov = conn.execute("SELECT * FROM audit_overrides WHERE override_id=?", (override_id,)).fetchone()
                         if (

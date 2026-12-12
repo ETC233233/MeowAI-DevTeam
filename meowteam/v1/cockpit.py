@@ -28,6 +28,9 @@ from uuid import uuid4
 
 from .engine import EngineError, V1ControlEngine
 from .neon_bridge import RealAgentApiClient
+from .profiles import ASTRA_LABEL
+
+COCKPIT_HEARTBEAT_TTL_SECONDS = 120.0
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -1308,18 +1311,8 @@ class LiveAntigravityDriver:
         model: str | None = None,
         title: str | None = None,
     ) -> dict[str, Any]:
-        args = ["new-conversation"]
-        if model:
-            args.append(f"--model={model}")
-        if title:
-            args.append(f"--title={title}")
-        args.append(prompt)
-        proc = self._base._run(*args)
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", combined, re.I)
-        if not m:
-            raise EngineError(502, "UNAVAILABLE", f"agentapi new-conversation returned no conversation_id: {combined[:240]}")
-        return {"conversation_id": m.group(0), "stdout": combined.strip()}
+        raise EngineError(403, "EXECUTION_ADMISSION_REQUIRED",
+                          "Antigravity 新会话需要受控执行授权和可验证的额度上限")
 
 
 class CockpitService:
@@ -1662,6 +1655,30 @@ class CockpitService:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def revoke_mcp_binding(self, binding_id: str) -> dict[str, str]:
+        """Disable a credential in place while retaining its binding history."""
+        with self.engine._lock:
+            row = self.engine._conn.execute(
+                "UPDATE cockpit_mcp_bindings SET status='REVOKED' WHERE binding_id=?", (binding_id,)
+            )
+            if row.rowcount == 0:
+                raise EngineError(404, "MCP_BINDING_NOT_FOUND", "MCP 绑定不存在")
+            self.engine._conn.commit()
+        return {"binding_id": binding_id, "status": "REVOKED"}
+
+    def active_mcp_bindings(self, *, now: float, binding_id: str | None = None) -> list[dict[str, Any]]:
+        """Active binding metadata for server-side organization checks."""
+        query = (
+            "SELECT binding_id, client_app, model_id, session_id FROM cockpit_mcp_bindings "
+            "WHERE status='ACTIVE' AND (expires_at IS NULL OR expires_at>?)"
+        )
+        params = (now,)
+        if binding_id is not None:
+            query += " AND binding_id=?"
+            params += (binding_id,)
+        with self.engine._lock:
+            return [dict(row) for row in self.engine._conn.execute(query, params)]
+
     def verify_mcp_binding(self, raw_token: str) -> dict[str, Any]:
         tok = (raw_token or "").strip()
         if not tok:
@@ -1764,7 +1781,11 @@ class CockpitService:
 
         active_binding_by_model: dict[str, dict[str, Any]] = {}
         for b in bindings:
-            if b["status"] == "ACTIVE" and b["model_id"] not in active_binding_by_model:
+            if (
+                b["status"] == "ACTIVE"
+                and (b["expires_at"] is None or float(b["expires_at"]) > now)
+                and b["model_id"] not in active_binding_by_model
+            ):
                 active_binding_by_model[b["model_id"]] = b
 
         with self.engine._lock:
@@ -1791,12 +1812,19 @@ class CockpitService:
             sel_info = latest_selected_by_model.get(mid)
             bound = active_binding_by_model.get(mid)
 
-            mcp_online = bool(pres and (now - float(pres.get("last_seen_at") or 0)) <= 120.0)
+            mcp_online = bool(
+                pres and pres.get("channel_type") == "mcp"
+                and (now - float(pres.get("last_seen_at") or 0)) <= COCKPIT_HEARTBEAT_TTL_SECONDS
+                and self._has_active_mcp_binding(
+                    model_id=mid, client_app=client_app,
+                    session_id=pres.get("active_conversation_id") or "",
+                )
+            )
             if prof.get("status") == "PAUSED":
                 live_status = "PAUSED"
                 activity = "本周已暂停（服务端禁止新建/发送/唤醒；选定历史会话仅可只读）"
                 channel_label = "Antigravity 内置（只读暂停）" if client_app == "antigravity" else "MCP 插件（只读暂停）"
-            elif client_app == "antigravity" and sel_info:
+            elif client_app == "antigravity" and sel_info and not mcp_online:
                 live_status = str(sel_info.get("live_status") or "IDLE")
                 activity = str(sel_info.get("last_preview") or "已镜像 Owner 选定会话")
                 channel_label = "Antigravity 选定镜像"
@@ -1832,8 +1860,8 @@ class CockpitService:
                 channel_label = "待接入 MCP 插件"
 
             active_conv = (
-                (sel_info["conversation_id"] if sel_info else "")
-                or (pres.get("active_conversation_id") if mcp_online and pres else "")
+                (pres.get("active_conversation_id") if mcp_online and pres else "")
+                or (sel_info["conversation_id"] if sel_info else "")
                 or (bound["session_id"] if bound else "")
             )
             lease_cnt, lease_exp = active_leases_by_model.get(mid, (0, None))
@@ -1938,17 +1966,20 @@ class CockpitService:
                 else:
                     event_source = self.deepseek_reader.source_label
 
+        select_messages = """
+            SELECT msg.*, target.delivery_status AS target_delivery_status, target.acked_at AS target_acked_at
+            FROM cockpit_messages AS msg
+            LEFT JOIN cockpit_messages AS target ON target.message_id = msg.target_message_id
+            WHERE msg.model_id=?
+        """
+        params: tuple[Any, ...] = (model_id,)
+        if resolved_conv:
+            select_messages += " AND (msg.conversation_id=? OR msg.session_id=?)"
+            params += (resolved_conv, resolved_conv)
         with self.engine._lock:
-            if resolved_conv:
-                rows = self.engine._conn.execute(
-                    "SELECT * FROM cockpit_messages WHERE model_id=? AND (conversation_id=? OR session_id=?) ORDER BY seq DESC LIMIT ?",
-                    (model_id, resolved_conv, resolved_conv, limit),
-                ).fetchall()
-            else:
-                rows = self.engine._conn.execute(
-                    "SELECT * FROM cockpit_messages WHERE model_id=? ORDER BY seq DESC LIMIT ?",
-                    (model_id, limit),
-                ).fetchall()
+            rows = self.engine._conn.execute(
+                select_messages + " ORDER BY msg.seq DESC LIMIT ?", (*params, limit)
+            ).fetchall()
 
         db_msgs: list[dict[str, Any]] = []
         for r in reversed(rows):
@@ -1962,7 +1993,7 @@ class CockpitService:
             src_ver = bool(int(r["source_verified"] or 0))
             tgt_mid = str(r["target_model_id"] or "")
             tgt_cid = str(r["target_conversation_id"] or "")
-            d_status = str(r["delivery_status"] or "")
+            d_status = str(r["target_delivery_status"] or r["delivery_status"] or "")
             db_msgs.append(
                 {
                     "seq": r["seq"],
@@ -1978,7 +2009,7 @@ class CockpitService:
                     "delivery_label": delivery_status_label(d_status),
                     "lease_id": r["lease_id"],
                     "delivery_attempts": r["delivery_attempts"],
-                    "acked_at": r["acked_at"],
+                    "acked_at": r["target_acked_at"] or r["acked_at"],
                     "source_client_app": src_app,
                     "source_model_id": src_mid,
                     "source_conversation_id": src_cid,
@@ -2294,34 +2325,38 @@ class CockpitService:
                 activity=f"收到 {resolved_sender} 回复：{text[:36]}",
                 active_conversation_id=target_conv_id,
             )
-        else:
-            target_msg = self._insert_message(
-                model_id=target_model_id,
-                session_id=target_conv_id,
-                conversation_id=target_conv_id,
-                role="user",
+        with self.engine._lock, self.engine._conn:
+            self.engine._conn.execute("BEGIN IMMEDIATE")
+            if target_app != "antigravity":
+                target_msg = self._insert_message(
+                    model_id=target_model_id,
+                    session_id=target_conv_id,
+                    conversation_id=target_conv_id,
+                    role="user",
+                    sender=resolved_sender,
+                    content=text,
+                    delivery_status="QUEUED",
+                    source_client_app=replier_app if replier_verified else "",
+                    source_model_id=replier_mid if replier_verified else "",
+                    source_conversation_id=replier_cid if replier_verified else "",
+                    source_verified=replier_verified,
+                    reply_to_message_id=orig_id,
+                    commit=False,
+                )
+            outbound_record = self._insert_message(
+                model_id=str(orig["model_id"]),
+                session_id=str(orig["session_id"] or orig["conversation_id"] or ""),
+                conversation_id=str(orig["conversation_id"] or orig["session_id"] or ""),
+                role="assistant",
                 sender=resolved_sender,
                 content=text,
-                delivery_status="QUEUED",
-                source_client_app=replier_app if replier_verified else "",
-                source_model_id=replier_mid if replier_verified else "",
-                source_conversation_id=replier_cid if replier_verified else "",
-                source_verified=replier_verified,
+                delivery_status=target_msg["delivery_status"],
                 reply_to_message_id=orig_id,
+                target_model_id=target_model_id,
+                target_conversation_id=target_conv_id,
+                target_message_id=target_msg["message_id"],
+                commit=False,
             )
-
-        outbound_record = self._insert_message(
-            model_id=str(orig["model_id"]),
-            session_id=str(orig["session_id"] or orig["conversation_id"] or ""),
-            conversation_id=str(orig["conversation_id"] or orig["session_id"] or ""),
-            role="assistant",
-            sender=resolved_sender,
-            content=text,
-            delivery_status=target_msg["delivery_status"],
-            reply_to_message_id=orig_id,
-            target_model_id=target_model_id,
-            target_conversation_id=target_conv_id,
-        )
         if binding is not None:
             self._upsert_presence(
                 model_id=binding["model_id"],
@@ -2364,7 +2399,9 @@ class CockpitService:
         reply_to_message_id: str = "",
         target_model_id: str = "",
         target_conversation_id: str = "",
+        target_message_id: str | None = None,
         created_at: str | None = None,
+        commit: bool = True,
     ) -> dict[str, Any]:
         mid = uuid4().hex
         now_iso = created_at or _utc_now_iso()
@@ -2379,8 +2416,8 @@ class CockpitService:
                     message_id, model_id, session_id, conversation_id, role, sender, content,
                     progress_summary, tool_calls_json, delivery_status,
                     source_client_app, source_model_id, source_conversation_id, source_verified,
-                    reply_to_message_id, target_model_id, target_conversation_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reply_to_message_id, target_model_id, target_conversation_id, created_at, target_message_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -2401,10 +2438,12 @@ class CockpitService:
                     target_model_id,
                     target_conversation_id,
                     now_iso,
+                    target_message_id,
                 ),
             )
             seq = int(cur.lastrowid)
-            self.engine._conn.commit()
+            if commit:
+                self.engine._conn.commit()
         return {
             "seq": seq,
             "message_id": mid,
@@ -2778,7 +2817,7 @@ class CockpitService:
                 "mcpServers": {"meowai-antigravity": _entry("antigravity", "gemini-neon", "sess-agy-01")},
             },
             "chatgpt": {
-                "title": "ChatGPT 客户端（GPT-6.2 Sol / Astra）",
+                "title": f"ChatGPT 客户端（GPT-6.2 Sol / {ASTRA_LABEL}）",
                 "note": "先在工作台签发绑定到 (chatgpt, gpt-6.2-sol, session_id) 的独立凭据，拉取消息先租约后确认送达。",
                 "mcpServers": {"meowai-chatgpt": _entry("chatgpt", "gpt-6.2-sol", "sess-chatgpt-01")},
             },

@@ -119,8 +119,6 @@ def run_bridge_acceptance(args: argparse.Namespace) -> int:
         "model": "gemini-neon",
         "effort": "high",
         "session_id": bind_body["session_id"],
-        "session_token": bind_body["session_token"],
-        "report_url": f"{base}/api/v1/bridge/report",
     }
     st_disp, disp_body = _http_json(
         f"{base}/api/v1/bridge/dispatch",

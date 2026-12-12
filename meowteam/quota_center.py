@@ -41,10 +41,8 @@ GROUPS = (
      "Antigravity / Models & Usage", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
     ("deepseek", "DeepSeek · 钱包", "DeepSeek Harness", "账户钱包", "DeepSeek V4.1 Flash",
      "Harness 客户端余额面板", (("balance_cny", "钱包余额", "CNY"), ("today_cny", "今日已用", "CNY"))),
-    ("work_codex", "Work / Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Work、Codex（默认禁用）",
-     "OpenAI 账户用量读取", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
-    ("dot", "Dot · 独立额度", "OpenAI", "未核实", "Dot（协调入口）",
-     "未接入独立额度来源；不使用 Work / Codex 数字", ()),
+    ("work_codex", "Codex · 账户用量", "OpenAI", "ChatGPT Plus", "Codex 产品额度",
+     "Codex App Server", (("five_hour_pct", "5 小时剩余", "%"), ("weekly_pct", "本周剩余", "%"))),
 )
 
 MAX_AGE_SECONDS = 900
@@ -56,7 +54,6 @@ TRUSTED_COLLECTOR_SOURCES = {
     "antigravity_claude_gpt": frozenset({"collector:antigravity_usage"}),
     "deepseek": frozenset({"collector:deepseek_wallet"}),
     "work_codex": frozenset({"collector:openai_usage"}),
-    "dot": frozenset(),
 }
 
 # Required metric fields per pool (all must be present and valid for status="snapshot").
@@ -65,7 +62,6 @@ REQUIRED_FIELDS = {
     "antigravity_claude_gpt": ("five_hour_pct", "weekly_pct"),
     "deepseek": ("balance_cny",),
     "work_codex": ("five_hour_pct", "weekly_pct"),
-    "dot": (),
 }
 
 
@@ -181,14 +177,19 @@ def _observation_file_lock(path: Path, timeout_seconds: float = 10.0):
 
 
 def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> dict:
-    """Atomically sign and update a single pool entry without wiping sibling pools.
+    """Update a signed observation without wiping sibling pools."""
+    return update_signed_pool_observations(path, {pool: row}, secret)[pool]
+
+
+def update_signed_pool_observations(path: Path, rows: dict[str, dict], secret: bytes) -> dict:
+    """Atomically sign observations without wiping sibling pools.
 
     Protected by both an in-process per-path lock and an OS-level `<path>.lock` file lock
     across the entire read -> modify -> temp-write -> os.replace cycle.
     Raises ValueError if an existing observations file is corrupt or not a JSON object.
     """
-    if not isinstance(row, dict):
-        raise ValueError("observation row must be a dict")
+    if not rows or any(not isinstance(row, dict) for row in rows.values()):
+        raise ValueError("observations must contain pool rows")
     target = Path(path)
     with _observation_file_lock(target):
         if target.exists():
@@ -204,8 +205,9 @@ def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: byt
             data = {}
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        signed_row = {**row, "signature": sign_observation(pool, row, secret)}
-        data[pool] = signed_row
+        signed_rows = {pool: {**row, "signature": sign_observation(pool, row, secret)}
+                       for pool, row in rows.items()}
+        data.update(signed_rows)
 
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
         tmp_path = Path(tmp_name)
@@ -225,7 +227,7 @@ def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: byt
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-        return signed_row
+        return signed_rows
 
 
 def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
@@ -241,11 +243,40 @@ def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
     return hmac.compare_digest(expected, sig)
 
 
+IDENTITY_BASES = {
+    "gemini": "antigravity_local_account",
+    "antigravity_claude_gpt": "antigravity_local_account",
+    "work_codex": "codex_app_server",
+}
+
+
+def matches_quota_binding(pool: str, row: dict, expected: str | None) -> bool:
+    """Match an operator-pinned account and an implemented identity-bearing source."""
+    ref = row.get("account_ref")
+    basis = IDENTITY_BASES.get(pool)
+    return bool(
+        expected and isinstance(ref, str)
+        and hmac.compare_digest(ref.encode("utf-8"), expected.encode("utf-8"))
+        and basis and row.get("identity_basis") == basis
+    )
+
+
+def permits_inapplicable_window(pool: str, row: dict) -> bool:
+    # A verified weekly exhaustion is sufficient to deny; an absent/disabled short bucket never increases quota.
+    weekly = row.get("weekly_pct")
+    return bool(
+        pool in ("gemini", "antigravity_claude_gpt")
+        and row.get("five_hour_state") == "not_applicable" and row.get("five_hour_pct") is None
+        and type(weekly) in (int, float) and weekly == 0
+    )
+
+
 def read_quota_center(
     path: Path,
     *,
     now: datetime | None = None,
     collector_secret: bytes | None = None,
+    expected_pool_accounts: dict[str, str] | None = None,
 ) -> dict:
     """Read and validate quota observations from disk (strictly fail-closed).
 
@@ -321,14 +352,36 @@ def read_quota_center(
 
         required = REQUIRED_FIELDS.get(key, ())
         has_all_required = bool(required) and all(f in valid_fields for f in required)
-
+        strict = expected_pool_accounts is not None
+        if strict and permits_inapplicable_window(key, row) and "weekly_pct" in valid_fields:
+            has_all_required = True
+        if (strict and key in ("gemini", "antigravity_claude_gpt") and checked_iso is not None
+                and not ttl_invalid and not expires_invalid and trusted_src is not None and sig_valid
+                and matches_quota_binding(key, row, expected_pool_accounts.get(key))
+                and (expires_dt is None or now < expires_dt) and age < ttl_seconds):
+            for (field, _, unit), metric in zip(fields, metrics):
+                if unit == "%" and row.get(field.removesuffix("_pct") + "_state") == "not_applicable" and row.get(field) is None:
+                    metric["state"] = "not_applicable"
+        if strict and key in IDENTITY_BASES:
+            for (field, _, unit), metric in zip(fields, metrics):
+                skip_short = field == "five_hour_pct" and permits_inapplicable_window(key, row)
+                if unit == "%" and not skip_short and metric.get("state") != "not_applicable":
+                    name = field.removesuffix("_pct") + "_reset_at"
+                    reset = _parse_iso(row.get(name))
+                    if reset is not None:
+                        metric["reset_at"] = reset.isoformat()
+                        expires_dt = min(expires_dt, reset) if expires_dt else reset
+                    else:
+                        has_all_required = False
         if ttl_invalid or expires_invalid:
             status = "invalid_ttl"
         elif not has_all_required:
             status = "unknown"
         elif trusted_src is None or not sig_valid:
             status = "unverified"
-        elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age > ttl_seconds):
+        elif strict and not matches_quota_binding(key, row, expected_pool_accounts.get(key)):
+            status = "unknown"
+        elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age >= ttl_seconds):
             status = "historical"
         else:
             status = "snapshot"

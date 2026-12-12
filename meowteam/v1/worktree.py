@@ -8,6 +8,7 @@ Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -125,6 +126,11 @@ class WorktreeManager:
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
             target = (self.root / tid / aid).resolve()
+            # Git for Windows derives its administrative directory from the leaf.
+            # Keep both paths short while retaining the full IDs in PreparedWorktree.
+            if os.name == "nt" and (len(str(target)) > 180 or len(str(repo)) + len(aid) > 180):
+                key = hashlib.sha256(f"{tid}/{aid}".encode("ascii")).hexdigest()[:24]
+                target = (self.root / ("w-" + key)).resolve()
             if self.root not in target.parents:
                 raise WorktreeError("UNSAFE_WORKTREE_PATH", "worktree escaped workspaces_root")
             if target.exists():
@@ -150,6 +156,18 @@ class WorktreeManager:
                 detached=detached,
                 clean=clean,
             )
+
+    def review_matches(self, worktree_path: str | None, sha: str) -> bool:
+        """Confirm the assigned QA checkout has not drifted since preparation."""
+        if not worktree_path:
+            return False
+        try:
+            path = Path(worktree_path).resolve(strict=True)
+            return (path == Path(worktree_path) and self.root in path.parents
+                    and self._run_git(path, "rev-parse", "HEAD").stdout.strip() == sha
+                    and not self._run_git(path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
+        except (OSError, WorktreeError, subprocess.TimeoutExpired):
+            return False
 
     def inspect_candidate_commit(
         self,

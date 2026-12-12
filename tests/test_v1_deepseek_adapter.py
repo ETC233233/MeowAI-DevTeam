@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from meowteam.budget import BudgetGate
 from meowteam.quota_center import write_signed_observations
@@ -15,6 +16,7 @@ from meowteam.v1.cockpit import zstd_decompression_available
 from meowteam.v1.deepseek_adapter import (
     DeepSeekHarnessAdapter,
     DeepSeekWakeStore,
+    RunnerNotStarted,
     build_dsh_model_patch_yaml,
     build_handoff_recovery_prompt,
     extract_deepseek_param_evidence,
@@ -74,7 +76,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.addCleanup(gate.close)
         return gate
 
-    def _create_open_attempt(self, *, effort: str = "low", dispatch_id: str = "dsh-disp-01") -> tuple[dict, dict]:
+    def _create_open_attempt(self, *, entrypoint: str = "deepseek_harness_headless", effort: str = "low", dispatch_id: str = "dsh-disp-01") -> tuple[dict, dict]:
         task = self.engine.create_task(
             actor="owner",
             objective="DSH fixture low-risk offline task",
@@ -93,7 +95,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     pool_id, model_id, effort, status, cancel_requested,
                     workspace_path, lease_expires_at, infra_heartbeat_at,
                     client_entrypoint, created_at, updated_at
-                ) VALUES (?, ?, NULL, ?, ?, 'deepseek', 'deepseek-v4.1-flash-1017', ?, 'DISPATCHING', 0, ?, ?, ?, 'deepseek_harness_headless', ?, ?)
+                ) VALUES (?, ?, NULL, ?, ?, 'deepseek', 'deepseek-v4.1-flash-1017', ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     att_id,
@@ -101,9 +103,10 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     dispatch_id,
                     f"hash-{dispatch_id}",
                     effort,
-                    str(self.root / "wt-dsh"),
+                    str(self.root),
                     self.engine._now() + 300,
                     self.engine._now(),
+                    entrypoint,
                     now_iso,
                     now_iso,
                 ),
@@ -113,6 +116,170 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                 (att_id, now_iso, task["task_id"]),
             )
         return task, self.engine.get_attempt(att_id)
+
+    @staticmethod
+    def _receipt(session_id="session-fixture", **changes):
+        return {**dict(evidence_found=True, session_id=session_id, observed_provider="deepseek-account",
+                       observed_model="deepseek-flash", observed_effort="low", observed_cost_cny=0.05,
+                       evidence_ref="fixture"), **changes}
+
+    def _settlement_fixture(self):
+        self._enable_deepseek_pool_in_fixture()
+        task, att = self._create_open_attempt()
+        budget = self._make_funded_budget_gate()
+        calls = []
+        def runner(cmd, **kwargs):
+            calls.append(1)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"sessionId":"session-fixture"}', stderr="")
+        adapter = DeepSeekHarnessAdapter(engine=self.engine, state_store=self.store, budget_gate=budget,
+                                         dsh_bin="dsh.cmd", sessions_dir=self.sessions_dir, runner=runner)
+        args = dict(task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                    prompt="fixture", workspace_path=str(self.root))
+        return adapter, budget, args, calls
+
+    def test_callable_is_not_identity_proof(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        self.engine.require_attested_quota = True
+        with patch.object(adapter, "_check_v1_pool_only", return_value={"allowed": True}):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "ACCOUNT_UNVERIFIED")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_model_patch_failure_releases_before_launch(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch("meowteam.v1.deepseek_adapter.tempfile.mkstemp", side_effect=OSError("full")):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "FAILED_NOT_STARTED")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_disconnect_after_send_keeps_budget_and_redacts_command(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        def disconnect(*a, **kw):
+            calls.append(1)
+            raise BrokenPipeError("private-command-marker")
+        adapter._runner = disconnect
+        result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertNotIn("private-command-marker", str(result))
+        self.assertEqual(adapter.trigger_attempt(**args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+
+    def test_pending_webhook_is_never_overwritten(self):
+        self._enable_deepseek_pool_in_fixture()
+        entry = "deepseek_harness_webhook"
+        task, att = self._create_open_attempt(dispatch_id="pending-wh", entrypoint=entry)
+        budget = self._make_funded_budget_gate()
+        adapter = DeepSeekHarnessAdapter(engine=self.engine, state_store=self.store,
+            budget_gate=budget, dsh_bin="dsh.cmd", sessions_dir=self.sessions_dir,
+            runner=lambda *a, **kw: self.fail("unexpected launch"))
+        target = self.root / "pending.trigger"
+        target.write_bytes(b"prior dispatch")
+        with self.assertRaises(EngineError) as error:
+            adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                dispatch_id=att["dispatch_id"], prompt="new", workspace_path=str(self.root),
+                entrypoint=entry, effort=None, webhook_trigger_file=target)
+        self.assertEqual(error.exception.code, "WEBHOOK_TRIGGER_FAILED")
+        self.assertEqual(target.read_bytes(), b"prior dispatch")
+        self.assertFalse(list(self.root.glob("*.tmp")))
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_same_model_on_api_key_route_does_not_settle_account_wallet(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        evidence = dict(evidence_found=True, observed_model="deepseek-flash", observed_effort="low",
+                        observed_provider="deepseek-official", observed_cost_cny=0.1, evidence_ref="fixture")
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=evidence):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertEqual(result["param_verification"]["status"], "MISMATCH")
+        self.assertFalse(result["param_verification"]["provider_matched"])
+        self.assertTrue(result["param_verification"]["model_matched"])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertEqual(adapter.trigger_attempt(**args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(len(calls), 1)
+
+    def test_wallet_drop_after_reserve_denies_before_runner(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        reserve = budget.reserve
+        def drain(**kwargs):
+            result = reserve(**kwargs)
+            self.assertTrue(result["allow"])
+            write_signed_observations(budget.observations_path, {"deepseek": {
+                "source": "collector:deepseek_wallet", "balance_cny": 0.0, "today_cny": 0.0,
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            }}, TEST_COLLECTOR_SECRET)
+            return result
+        with patch.object(budget, "reserve", side_effect=drain):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "QUOTA_EXHAUSTED")
+        self.assertFalse(budget.list_active_reservations())
+        self.assertFalse(calls)
+
+    def test_racing_claimant_never_releases_or_exposes_receipt(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        consume = budget.consume_launch
+        receipts = []
+        def race(*a, **kw):
+            receipts.append(consume(*a, **kw)["receipt"])
+            return consume(*a, **kw)
+        with patch.object(budget, "consume_launch", side_effect=race):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertNotIn(receipts[0], str(result))
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertFalse(calls)
+
+    def test_cancel_after_reservation_releases_only_unstarted_work(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        reserve = budget.reserve
+        def cancel(**kwargs):
+            result = reserve(**kwargs)
+            self.assertTrue(result["allow"])
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET cancel_requested=1 WHERE attempt_id=?", (args["attempt_id"],))
+            return result
+        with patch.object(budget, "reserve", side_effect=cancel):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_no_entrypoint_or_effort_switch_and_expired_lease(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        for change in (dict(effort="high"), dict(entrypoint="deepseek_harness_webhook", effort=None)):
+            result = adapter.trigger_attempt(**args, **change)
+            self.assertEqual(result["gate"]["code"], "ATTEMPT_PARAMETER_MISMATCH")
+        with self.engine._tx() as conn:
+            conn.execute("UPDATE attempts SET lease_expires_at=0 WHERE attempt_id=?", (args["attempt_id"],))
+        self.assertEqual(adapter.trigger_attempt(**args)["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(calls)
+        self.assertFalse(budget.list_active_reservations())
+
+    def test_crash_before_settlement_keeps_reservation_for_restart(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=self._receipt()), \
+                patch.object(budget, "commit", side_effect=RuntimeError("simulated crash")):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                adapter.trigger_attempt(**args)
+        self.assertEqual(self.store.list_incomplete()[0]["state"], "settling")
+        adapter.store = DeepSeekWakeStore(self.root / "dsh_wake.sqlite3")
+        result = adapter.reconcile_after_restart()
+        self.assertEqual(result[0]["action"], "held_reconciling")
+        self.assertFalse(result[0]["relaunched"])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(adapter.reconcile_after_restart(), [])
+
+    def test_failed_settlement_cannot_report_completion(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=self._receipt()), \
+                patch.object(budget, "commit", return_value={"committed": False, "code": "CONFLICT"}):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertEqual(result["launch"]["state"], "uncertain")
+        self.assertEqual(len(budget.list_active_reservations()), 1)
 
     def test_cash_pool_gate_blocks_when_balance_unknown_never_bypasses(self) -> None:
         gate = BudgetGate(self.root / "budget.sqlite3", self.root / "quota-observations.json")
@@ -237,10 +404,12 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
 
         th1 = threading.Thread(target=worker, args=(t1, a1, "1"))
         th2 = threading.Thread(target=worker, args=(t2, a2, "2"))
-        th1.start()
-        th2.start()
-        th1.join(timeout=10)
-        th2.join(timeout=10)
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence",
+                   return_value=self._receipt("session-conc-1")):
+            th1.start()
+            th2.start()
+            th1.join(timeout=10)
+            th2.join(timeout=10)
 
         outcomes = sorted(r["outcome"] for r in results)
         self.assertEqual(outcomes, ["COMPLETED", "GATE_BLOCKED"])
@@ -252,7 +421,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.engine.fail_attempt(attempt_id=a1["attempt_id"], dispatch_id=a1["dispatch_id"], reason="cleanup", source="fixture")
         self.engine.fail_attempt(attempt_id=a2["attempt_id"], dispatch_id=a2["dispatch_id"], reason="cleanup", source="fixture")
         funded_gate = self._make_funded_budget_gate(balance_cny=5.0, name="budget_wh_uncertain")
-        t_wh, a_wh = self._create_open_attempt(dispatch_id="dsh-wh-01")
+        t_wh, a_wh = self._create_open_attempt(dispatch_id="dsh-wh-01", entrypoint="deepseek_harness_webhook")
         wh_file = self.root / "wh.trigger"
         adapter_wh = DeepSeekHarnessAdapter(
             engine=self.engine,
@@ -305,10 +474,10 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertIn(r_wh["reservation_id"], {x["reservation_id"] for x in funded_gate.list_active_reservations()})
         self.engine.fail_attempt(attempt_id=a_wh["attempt_id"], dispatch_id=a_wh["dispatch_id"], reason="cleanup", source="fixture")
 
-        # 3. Explicit pre-launch failure (OSError spawn failure) RELEASES reservation!
+        # 3. Explicit pre-launch failure (explicit no-start receipt) RELEASES reservation!
         t_spawn, a_spawn = self._create_open_attempt(dispatch_id="dsh-spawn-fail-01")
         def fail_spawn(*args, **kwargs):
-            raise FileNotFoundError("dsh not found at exec time")
+            raise RunnerNotStarted("dsh not found at exec time")
 
         adapter_spawn = DeepSeekHarnessAdapter(
             engine=self.engine,
@@ -748,7 +917,8 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
     def test_wake_readiness_probe_mjs_parses_structured_trigger_and_rejects_effort(self) -> None:
         probe = Path(__file__).resolve().parents[1] / "integrations" / "deepseek" / "wake-readiness-probe.mjs"
         script = (
-            f"import {{ parseTriggerPayload }} from {json.dumps(probe.as_uri())};\n"
+            f"import {{ apply, parseTriggerPayload }} from {json.dumps(probe.as_uri())};\n"
+            "apply(new Proxy({}, {get() { throw new Error('disabled plugin accessed a live API'); }}));\n"
             "const a = parseTriggerPayload('0123456789abcdef0123456789abcdef');\n"
             "const b = parseTriggerPayload(JSON.stringify({task_id:'0123456789abcdef0123456789abcdef', attempt_id:'att-1', effort:'high'}));\n"
             "const c = parseTriggerPayload(JSON.stringify({task_id:'0123456789abcdef0123456789abcdef', attempt_id:'att-2', provider:'deepseek-account', model:'deepseek-flash'}));\n"
@@ -767,6 +937,252 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(out["b"]["code"], "CAPABILITY_UNSUPPORTED")
         self.assertEqual(out["c"]["dedupKey"], "0123456789abcdef0123456789abcdef:att-2")
         self.assertEqual(out["c"]["model"], "deepseek-flash")
+
+
+class ControlledDeepSeekLaunchTests(unittest.TestCase):
+    """In-process supplier only. Exercises the pre-existing isolated runner seam."""
+
+    model = "deepseek-v4.1-flash-1017"
+    sid = "external-fixture-session"
+    account = "fixture-identity"
+    token = "fixture-session-generation-a"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
+        self.workspace = self.root / "attempt"
+        self.workspace.mkdir()
+        self.other = self.root / "different"
+        self.other.mkdir()
+        policy = dict(enable_deepseek_dispatch=True, expected_pool_accounts={"deepseek": self.account},
+                      agy_brain_dir=self.root / "empty")
+        self.engine = V1ControlEngine(self.root / "engine.sqlite", **policy)
+        self.addCleanup(self.engine.close)
+        self.engine.set_pool_state(pool_id="deepseek", availability="AVAILABLE", max_slots=1, ttl_seconds=300)
+        self.task = self.engine.create_task(actor="owner", objective="Synthetic offline launch")
+        snapshot = self.root / "wallet.json"
+        write_signed_observations(snapshot, {"deepseek": {
+            "source": "collector:deepseek_wallet", "balance_cny": 1.0,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }}, TEST_COLLECTOR_SECRET)
+        self.gate = BudgetGate(self.root / "budget.sqlite", snapshot, collector_secret=TEST_COLLECTOR_SECRET)
+        self.addCleanup(self.gate.close)
+        self.adapter = DeepSeekHarnessAdapter(
+            engine=self.engine, state_store=DeepSeekWakeStore(self.root / "wake.sqlite"),
+            budget_gate=self.gate, dsh_bin="in-process.invalid", sessions_dir=self.root / "sessions",
+            runner=self.fake_runner,
+        )
+        self.calls = []
+        self.mode = "ok"
+
+    def admit(self, bound=False, **session_changes):
+        sid = None
+        if bound:
+            session = dict(adapter_id="deepseek_harness_adapter", external_session_ref=self.sid,
+                           provider_account_ref=self.account, requested_model=self.model, verified_model=self.model,
+                           requested_effort="low", verified_effort="low", trust_level="L3", session_token=self.token)
+            sid = self.engine.bind_session(**{**session, **session_changes})["session_id"]
+        dispatch = dict(task_id=self.task["task_id"], dispatch_id="fixture-launch-01",
+                        workspace_path=str(self.workspace), model=self.model, effort="low", session_id=sid)
+        att = self.engine.dispatch_attempt(actor="owner", **dispatch)["attempt"]
+        self.args = {k: att[k] for k in ("task_id", "attempt_id", "dispatch_id", "workspace_path")}
+        self.args.update(prompt="fixture", model_id=self.model)
+        if bound:
+            self.args.update(resume_session_id=self.sid, session_token=self.token)
+        return sid
+
+    def fake_runner(self, cmd, **kwargs):
+        if self.mode == "not-started":
+            raise RunnerNotStarted("synthetic transport did not start")
+        patch_path = Path(cmd[cmd.index("--patch") + 1])
+        route = json.loads(patch_path.read_text(encoding="utf-8"))[0]["config"]
+        self.calls.append((route, kwargs["cwd"], list(cmd)))
+        if self.mode == "lost":
+            raise TimeoutError("lost after synthetic handoff")
+        if hasattr(self, "events"):
+            self.write_transcript(self.events)
+        event = json.dumps({"sessionId": self.sid}) + "\n"
+        other = json.dumps({"sessionId": "other-session"}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=event + (other if self.mode == "mixed" else event))
+
+    def assert_denied(self, code, **changes):
+        result = self.adapter.trigger_attempt(**{**self.args, **changes})
+        self.assertEqual((result["outcome"], result["gate"]["code"]), ("GATE_BLOCKED", code))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.gate.list_active_reservations(), [])
+
+    def test_cross_binding_and_unapproved_route_denied_before_reservation(self):
+        self.admit()
+        for key in ("task_id", "attempt_id", "dispatch_id"):
+            self.assert_denied("ATTEMPT_NOT_LAUNCHABLE", **{key: "different-id"})
+        for path in ("", ".", str(self.other)):
+            self.assert_denied("WORKSPACE_MISMATCH", workspace_path=path)
+        self.assert_denied("SESSION_MISMATCH", resume_session_id=self.sid)
+        with patch.dict("meowteam.v1.deepseek_adapter.DSH_MODEL_MAP",
+                        {self.model: ("deepseek-official", "deepseek-flash")}):
+            self.assert_denied("ATTEMPT_PARAMETER_MISMATCH")
+        self.assertIsNone(self.adapter.store.get_by_dispatch(dispatch_id=self.args["dispatch_id"]))
+
+    def test_session_external_id_generation_and_loss_blocked(self):
+        sid = self.admit(bound=True)
+        self.assert_denied("SESSION_MISMATCH", resume_session_id="another-session")
+        self.assert_denied("SESSION_MISMATCH", session_token="fixture-session-generation-b")
+        self.assert_denied("SESSION_MISMATCH", session_token=None)
+        self.engine.mark_session_lost(session_id=sid, reason="fixture")
+        self.assert_denied("SESSION_MISMATCH")
+
+    def test_expired_session_denied(self):
+        self.admit(bound=True, token_ttl_seconds=-1)
+        self.assert_denied("SESSION_MISMATCH")
+
+    def test_session_pinned_to_wrong_account_denied(self):
+        self.admit(bound=True, provider_account_ref="other-fixture-account")
+        self.assert_denied("SESSION_MISMATCH")
+
+    def test_session_revoked_during_claim_blocks_before_send(self):
+        sid = self.admit(bound=True)
+        consume = self.gate.consume_launch
+
+        def revoke(*args, **kwargs):
+            claim = consume(*args, **kwargs)
+            self.engine.mark_session_lost(session_id=sid, reason="fixture")
+            return claim
+        with patch.object(self.gate, "consume_launch", side_effect=revoke):
+            self.assert_denied("SESSION_MISMATCH")
+
+    def test_idempotency_key_cannot_replay_on_another_session(self):
+        self.admit(bound=True)
+        with self.assertRaises(EngineError) as denied:
+            self.engine.dispatch_attempt(actor="owner", task_id=self.task["task_id"], model=self.model,
+                workspace_path=str(self.workspace), dispatch_id=self.args["dispatch_id"], session_id="other")
+        self.assertEqual(denied.exception.code, "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.gate.list_active_reservations(), [])
+
+    def test_directory_change_during_claim_releases_before_handoff(self):
+        self.admit()
+        consume = self.gate.consume_launch
+
+        def changed(*args, **kwargs):
+            claim = consume(*args, **kwargs)
+            self.engine.set_attempt_workspace(attempt_id=self.args["attempt_id"],
+                dispatch_id=self.args["dispatch_id"], workspace_path=str(self.other))
+            return claim
+        with patch.object(self.gate, "consume_launch", side_effect=changed):
+            self.assert_denied("WORKSPACE_MISMATCH")
+
+    def test_expiry_between_claim_and_send_releases_without_a_request(self):
+        self.admit()
+        consume = self.gate.consume_launch
+
+        def delay(*args, **kwargs):
+            claim = consume(*args, **kwargs)
+            self.gate._clock = lambda: claim["expires_at"]
+            return claim
+        with patch.object(self.gate, "consume_launch", side_effect=delay):
+            self.assert_denied("QUOTA_EXPIRED")
+
+    def test_bound_resume_passes_only_the_external_id_and_cannot_settle_accumulated_history(self):
+        self.admit(bound=True)
+        receipt = DeepSeekAdapterFixtureTests._receipt(self.sid)
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=receipt):
+            result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertEqual(len(self.calls), 1)
+        route, cwd, cmd = self.calls[0]
+        self.assertEqual((route["provider"], route["model"], cwd), ("deepseek-account", "deepseek-flash", str(self.workspace)))
+        self.assertEqual(cmd[cmd.index("--session-id") + 1], self.sid)
+        self.assertNotIn(self.token, str((cmd, result)))
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    def test_not_started_and_lost_after_send_are_distinct_after_restart(self):
+        self.admit()
+        self.mode = "not-started"
+        result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual((result["outcome"], self.calls), ("FAILED_NOT_STARTED", []))
+        self.assertEqual(self.gate.list_active_reservations(), [])
+        self.engine.fail_attempt(attempt_id=self.args["attempt_id"], dispatch_id=self.args["dispatch_id"],
+                                 source="fixture", reason="did not start")
+        retry = self.engine.dispatch_attempt(actor="owner", task_id=self.task["task_id"], model=self.model,
+                    workspace_path=str(self.workspace), dispatch_id="fixture-launch-02")["attempt"]
+        self.args.update(attempt_id=retry["attempt_id"], dispatch_id=retry["dispatch_id"])
+        self.mode = "lost"
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "UNCERTAIN")
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.adapter.store = DeepSeekWakeStore(self.root / "wake.sqlite")
+        self.assertFalse(self.adapter.reconcile_after_restart()[0]["relaunched"])
+        self.assertEqual(self.adapter.reconcile_after_restart(), [])
+        self.assertFalse(self.adapter.trigger_attempt(**self.args)["dispatched"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    def test_conflicting_output_never_selects_a_foreign_session(self):
+        self.admit()
+        self.mode = "mixed"
+        result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual((result["outcome"], result["external_session_id"]), ("UNCERTAIN", ""))
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    def test_wrong_observed_model_does_not_commit_or_retry(self):
+        self.admit()
+        receipt = DeepSeekAdapterFixtureTests._receipt(self.sid, observed_model="unexpected-model")
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=receipt):
+            result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertIsNone(result["budget_commit"])
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    def test_clean_exit_without_cost_is_not_settled_at_estimate(self):
+        self.admit()
+        receipt = DeepSeekAdapterFixtureTests._receipt(self.sid, observed_cost_cny=None)
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=receipt):
+            result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertIsNone(result["budget_commit"])
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    def write_transcript(self, events):
+        path = self.adapter.sessions_dir / self.sid / "session.v4.jsonl.zstd"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(_compress_zstd_events(*events))
+        return path
+
+    @staticmethod
+    def usage_events():
+        selection = {"type": "model/selection", "seq": 1, "data": {
+            "provider": "deepseek-account", "model": "deepseek-flash", "reasoningEffort": "low"}}
+        usage = {"type": "model/usage", "seq": 2, "data": {"cost_cny": 0.03}}
+        return selection, usage
+
+    @unittest.skipUnless(zstd_decompression_available(), "requires zstd decompression support")
+    def test_old_session_cannot_settle_new_launch(self):
+        self.admit()
+        path = self.write_transcript(self.usage_events())
+        import os
+        os.utime(path, (1, 1))
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "UNCERTAIN")
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    @unittest.skipUnless(zstd_decompression_available(), "requires zstd decompression support")
+    def test_conflicting_usage_for_same_event_does_not_settle(self):
+        self.admit()
+        selection, usage = self.usage_events()
+        self.events = (selection, usage, {**usage, "data": {"cost_cny": 0.01}})
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "UNCERTAIN")
+        self.assertEqual(len(self.gate.list_active_reservations()), 1)
+
+    @unittest.skipUnless(zstd_decompression_available(), "requires zstd decompression support")
+    def test_repeated_identical_session_and_usage_events_settle_just_once(self):
+        self.admit()
+        selection, usage = self.usage_events()
+        self.events = (selection, selection, usage, usage)
+        result = self.adapter.trigger_attempt(**self.args)
+        self.assertEqual(result["outcome"], "COMPLETED")
+        self.assertEqual(result["budget_commit"]["actual_cost"], 0.03)
+        self.assertEqual(self.adapter.trigger_attempt(**self.args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.gate.list_active_reservations(), [])
 
 
 if __name__ == "__main__":

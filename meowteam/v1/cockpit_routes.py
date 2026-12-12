@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import secrets
+import time
 from typing import Any, Callable
 
 from pydantic import Field
@@ -112,21 +112,19 @@ def build_cockpit_routes(
     cockpit: CockpitService,
     *,
     resolve_auth: Callable[[Request], tuple[str, Any]],
-    owner_only: Callable[[str, Any], None] | None = None,
+    owner_only: Callable[[str, Any], None],
     port: int = 8770,
-    mcp_token: str | None = None,
+    on_mcp_heartbeat: Callable[[dict[str, Any], str, float], None] | None = None,
 ) -> list[Route]:
     def require_owner_or_session(r: Request) -> tuple[str, Any]:
-        return resolve_auth(r)
+        bearer, sess = resolve_auth(r)
+        if sess is None:
+            owner_only(bearer, sess)
+        return bearer, sess
 
     def require_binding_owner(r: Request) -> None:
         bearer, sess = resolve_auth(r)
-        if owner_only is not None:
-            owner_only(bearer, sess)
-        if mcp_token and bearer:
-            _, _, supplied = bearer.partition(" ")
-            if not secrets.compare_digest(supplied, mcp_token):
-                raise Problem(403, "Owner 令牌无效")
+        owner_only(bearer, sess)
 
     def resolve_scoped_mcp_binding(r: Request) -> dict[str, Any]:
         bearer, sess = resolve_auth(r)
@@ -237,6 +235,12 @@ def build_cockpit_routes(
         )
         return JSONResponse(res, status_code=201)
 
+    async def revoke_mcp_binding(r: Request):
+        require_binding_owner(r)
+        binding_id = r.path_params["binding_id"]
+        res = await asyncio.to_thread(cockpit.revoke_mcp_binding, binding_id)
+        return JSONResponse(res)
+
     async def mcp_config(r: Request):
         require_owner_or_session(r)
         return JSONResponse(cockpit.build_mcp_configs(port=port))
@@ -262,6 +266,7 @@ def build_cockpit_routes(
     async def mcp_heartbeat(r: Request):
         binding = resolve_scoped_mcp_binding(r)
         body = await payload(r, McpHeartbeatInput)
+        observed_at = time.time()
         res = await asyncio.to_thread(
             cockpit.mcp_heartbeat,
             binding=binding,
@@ -274,6 +279,8 @@ def build_cockpit_routes(
             model_id=body.model_id,
             session_id=body.session_id,
         )
+        if on_mcp_heartbeat is not None:
+            await asyncio.to_thread(on_mcp_heartbeat, binding, body.live_status, observed_at)
         return JSONResponse(res, status_code=200)
 
     async def mcp_poll(r: Request):
@@ -349,6 +356,7 @@ def build_cockpit_routes(
         Route("/api/v1/cockpit/sessions/{conversation_id}/progress-summary", toggle_progress_summary, methods=["POST"]),
         Route("/api/v1/cockpit/sessions/{conversation_id}", unselect_session, methods=["DELETE"]),
         Route("/api/v1/cockpit/mcp/bindings", mcp_bindings, methods=["GET", "POST"]),
+        Route("/api/v1/cockpit/mcp/bindings/{binding_id}", revoke_mcp_binding, methods=["DELETE"]),
         Route("/api/v1/cockpit/mcp-config", mcp_config, methods=["GET"]),
         Route("/api/v1/cockpit/stream", stream, methods=["GET"]),
         Route("/api/v1/cockpit/mcp/heartbeat", mcp_heartbeat, methods=["POST"]),

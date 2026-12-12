@@ -45,6 +45,28 @@ function el(tag, text, cls) {
   return n;
 }
 
+function actionButton(key, cls, run) {
+  const button = el("button", undefined, cls);
+  button.type = "button";
+  button.dataset.focusKey = key;
+  button.addEventListener("click", run);
+  return button;
+}
+
+// Match the same business object, never the previous list index.
+function updateList(list, children) {
+  const active = document.activeElement;
+  const key = list.contains(active) ? active.dataset.focusKey : null;
+  list.replaceChildren(...children);
+  if (!key) return;
+  const same = [...list.querySelectorAll("[data-focus-key]")].find(n => n.dataset.focusKey === key);
+  if (same) same.focus({ preventScroll: true });
+  else {
+    list.tabIndex = -1;
+    list.focus({ preventScroll: true });
+  }
+}
+
 function notice(msg = "", tone = "") {
   const box = byId("notice");
   if (!box) return;
@@ -130,7 +152,7 @@ async function api(path, { method = "GET", body, headers = {}, suppressLockOn401
 function setConnStatus(label, cls) {
   const chip = byId("conn");
   const txt = byId("conn-label");
-  if (chip) chip.className = `status-chip ${cls}`;
+  if (chip) chip.className = "v2-conn-chip " + cls;
   if (txt) txt.textContent = label;
   else if (chip) chip.textContent = label;
 }
@@ -158,8 +180,35 @@ const UNLOCK_MODES = {
 
 function showLocked(reason, mode = "no_session") {
   renderTeamOverview([], true);
+  closeConfirmModal(false);
+  toggleCmdPalette(false);
+  toggleMcpModal(false);
+  toggleDrawer(false);
+  toggleMobileSidebar(false);
+  sessionState = { authenticated: false, role: "" };
+  cockpitRequest++;
+  if (cockpitEventSource) cockpitEventSource.close();
+  cockpitEventSource = null;
+  cockpitMcpConfigs = null;
+  byId("mcp-config-code").textContent = "";
+  for (const field of document.querySelectorAll('input[type="password"]')) field.value = "";
   authed = false;
+  ++dsReadVersion;
+  clearTimeout(dsExpiryTimer);
+  for (const id of ["v2-ds-owner", "v2-ds-query", "v2-ds-wake", "v2-ds-budget", "v2-ds-key-feedback"]) {
+    byId(id)?.replaceChildren();
+  }
+  if (byId("v2-ds-api-key-input")) byId("v2-ds-api-key-input").value = "";
+  renderDeepSeekSettingsStatus(null);
+  ++quotaRequest;
+  ++overviewRequest;
+  resetTeamPlan();
+  quotaState = { loaded: false, error: "", data: null };
+  v1OverviewState = { loaded: false, error: "", updatedAt: null };
+  v1CachedPools = [];
+  byId("quota-groups")?.replaceChildren();
   csrfToken = "";
+  orgOverview = { loaded: false, error: "", members: [] };
   const cfg = UNLOCK_MODES[mode] || UNLOCK_MODES.no_session;
   setConnStatus(mode === "expired" ? "链接已失效" : "未解锁", mode === "expired" ? "st-bad" : "st-warn");
   const badge = byId("unlock-badge");
@@ -176,6 +225,8 @@ function showLocked(reason, mode = "no_session") {
 let sessionState = { authenticated: false, role: "" };
 let v1OverviewState = { loaded: false, error: "", updatedAt: null };
 let cockpitOverviewState = { loaded: false, error: "", updatedAt: null };
+let orgOverview = { loaded: false, error: "", members: [] };
+let orgLoading = false;
 let quotaState = { loaded: false, error: "", data: null };
 let bridgeSummaryState = { loaded: false, complete: false, error: "", tasks: [] };
 let v1CachedEvents = [];
@@ -185,8 +236,12 @@ let v1CachedCapabilities = null;
 let opsActiveTab = "events";
 
 function showReady(info) {
+  if (info?.authenticated !== true || !info.role || !(info.csrf_token || info.csrf)) {
+    showLocked("未取得完整的登录信息，请使用当前实例的新链接。");
+    return;
+  }
   authed = true;
-  sessionState = { authenticated: true, role: String(info?.role || "owner") };
+  sessionState = { authenticated: true, role: String(info.role) };
   if (typeof info?.csrf_token === "string") csrfToken = info.csrf_token;
   else if (typeof info?.csrf === "string") csrfToken = info.csrf;
   setConnStatus("本机已连接", "st-ok");
@@ -198,8 +253,7 @@ function showReady(info) {
   if (byId("workbench")) byId("workbench").hidden = false;
   switchWorkspaceView(v1ActiveView || "overview");
   void loadQuotaCenter();
-  void loadV1Overview();
-  void loadCockpitOverview();
+  void loadOrgOverview();
   void loadBridgeSummaryForOverview();
   void loadDeepSeekSettings();
   startCockpitStream();
@@ -209,13 +263,14 @@ async function loadBridgeSummaryForOverview() {
   if (!authed) return;
   try {
     const data = await api("/api/hub/tasks?limit=40");
+    if (!Array.isArray(data?.tasks)) throw new Error("历史任务数据不完整");
     const errs = Array.isArray(data.errors) ? data.errors : [];
-    const incomplete = Boolean(data.partial_failure || errs.length > 0);
+    const incomplete = Boolean(data.partial_failure || errs.length > 0 || data.tasks.length >= 40);
     const errText = errs.map(e => (typeof e === "string" ? e : (e.detail || e.error || e.bridge || "离线"))).join("；");
     bridgeSummaryState = {
       loaded: true,
       complete: !incomplete,
-      error: incomplete ? (errText || "部分旧桥不可用") : "",
+      error: incomplete ? (errText || "仅显示部分历史任务") : "",
       tasks: Array.isArray(data.tasks) ? data.tasks : [],
     };
   } catch (err) {
@@ -226,6 +281,21 @@ async function loadBridgeSummaryForOverview() {
 
 let quotaRequest = 0;
 
+function quotaResetHint(metric, resetAt, historical) {
+  if (metric.unit !== "%" || !Number.isFinite(metric.value)) return "";
+  if (resetAt) {
+    return " · 重置 " + new Date(resetAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+  }
+  return !historical && metric.value === 100
+    ? " · 首次使用后再计算重置周期"
+    : " · 重置时间暂未提供";
+}
+
+function appendQuotaMetric(list, label, value, reset) {
+  list.append(el("dt", label), el("dd", value));
+  if (reset) list.append(el("dd", reset.replace(/^ · /, ""), "quota-reset"));
+}
+
 async function loadQuotaCenter() {
   const list = byId("quota-groups"), status = byId("quota-status");
   if (!authed || !list || !status) return;
@@ -235,10 +305,10 @@ async function loadQuotaCenter() {
     if (!authed || request !== quotaRequest) return;
     if (!Array.isArray(data.groups)) throw new Error("quota data");
     quotaState = { loaded: true, error: "", data };
-    const displayGroups = data.groups.filter(g => g.id !== "antigravity_claude_gpt" && g.id !== "dot");
-    list.replaceChildren(...displayGroups.map(g => {
-      const isChatGPT = g.id === "work_codex";
-      const title = isChatGPT ? "ChatGPT" : g.id === "gemini" ? "Gemini" : g.title;
+    list.replaceChildren(...data.groups.map(g => {
+      const ref = data.widget_readings?.[g.id];
+      const isCodex = g.id === "work_codex";
+      const title = isCodex ? "Codex" : g.id === "gemini" ? "Gemini" : g.title;
       const card = el("article", undefined, "quota-card");
       const known = g.status === "snapshot" || g.status === "historical";
       const state = g.status === "snapshot" ? "最近核验快照" : g.status === "historical" ? "历史读数 · 当前未知" : "额度未知";
@@ -246,21 +316,32 @@ async function loadQuotaCenter() {
       for (const m of g.metrics || []) {
         const value = known && Number.isFinite(m.value)
           ? m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(2)
-          : "未知";
-        dl.append(el("dt", m.label), el("dd", value));
+          : m.state === "not_applicable" ? "不适用" : "未知";
+        const reset = known ? quotaResetHint(m, m.reset_at, g.status === "historical") : "";
+        appendQuotaMetric(dl, m.label, value, reset);
       }
       const when = g.checked_at ? " · " + new Date(g.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
       card.append(
         el("h3", title),
         el("p", g.provider + " · " + g.plan, "muted"),
-        ...(isChatGPT || !g.models ? [] : [el("p", g.models, "muted")]),
-        el("p", state, "quota-state"),
-        dl,
-        el("p", (g.source || "未采集") + when, "muted")
+        ...(isCodex || !g.models ? [] : [el("p", g.models, "muted")]),
+        el("p", !known && ref ? "派单额度未核验" : state, "quota-state"),
+        ...(!known && ref ? [] : [dl, el("p", (g.source || "未采集") + when, "muted")])
       );
+      if (ref) {
+        const localTime = iso => new Date(iso).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+        const values = el("dl");
+        for (const m of ref.metrics) {
+          const amount = m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(4);
+          const reset = quotaResetHint(m, m.reset, m.historical);
+          appendQuotaMetric(values, m.label, (m.historical ? "历史 " : "") + amount, reset);
+        }
+        card.append(el("strong", ref.source + " · 仅供参考", "quota-reference"), values,
+          el("p", localTime(ref.at) + " 采集", "muted"));
+      }
       return card;
     }));
-    status.textContent = "已读取本机记录。刷新按钮不会登录厂商或消耗模型额度。";
+    status.textContent = "挂件读数仅供参考，不用于派单。刷新只读取本机记录。";
     renderV2Pages();
   } catch (err) {
     if (!authed || request !== quotaRequest) return;
@@ -540,6 +621,9 @@ byId("tab-all")?.addEventListener("click", () => setFilter("all"));
 byId("tab-attention")?.addEventListener("click", () => setFilter("attention"));
 byId("retry-auth")?.addEventListener("click", boot);
 byId("refresh")?.addEventListener("click", refresh);
+setInterval(() => {
+  if (authed && !document.hidden && v1ActiveView === "quota") void loadQuotaCenter();
+}, 60000);
 byId("quota-refresh")?.addEventListener("click", loadQuotaCenter);
 boot();
 setInterval(() => { if (authed) refresh(); }, 4000);
@@ -673,9 +757,9 @@ const HUMAN_TASK_STATUS = {
 
 const HUMAN_POOL_NAMES = {
   gemini: "Gemini 订阅",
-  work_codex: "ChatGPT",
+  work_codex: "Codex",
   deepseek: "DeepSeek 按量钱包",
-  claude: "Claude 订阅池（本周暂停）",
+  claude: "Claude 订阅池",
 };
 
 const HUMAN_POOL_STATUS = {
@@ -683,10 +767,12 @@ const HUMAN_POOL_STATUS = {
   LOW: ["额度偏低", "st-warn"],
   COOLDOWN: ["限流冷却中", "st-bad"],
   EXHAUSTED: ["额度已用完", "st-bad"],
+  STALE: ["已过期", "st-warn"],
   UNKNOWN: ["未同步额度", "st-warn"],
 };
 
 const HUMAN_EVENT_LABELS = {
+  "task.verified": "验证通过",
   "task.created": "发布了新任务",
   "task.merged": "负责人批准并完成合并",
   "task.closed": "负责人关闭了任务",
@@ -733,12 +819,8 @@ function applyPrefs() {
 
   if (byId("v1-kpi-wrap")) byId("v1-kpi-wrap").hidden = !prefs.showKpi;
   if (byId("v1-template-row")) byId("v1-template-row").hidden = !prefs.showTemplates;
-  if (byId("left-rail")) byId("left-rail").hidden = !prefs.showLeft;
   if (byId("right-rail")) byId("right-rail").hidden = !prefs.showRight;
-  if (byId("v1-ops-panel")) byId("v1-ops-panel").hidden = !prefs.showOps;
 
-  const shell = byId("workbench");
-  if (shell) shell.classList.toggle("hide-left", !prefs.showLeft);
 
   document.querySelectorAll("[data-set-theme]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.setTheme === prefs.theme)));
   document.querySelectorAll("[data-set-accent]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.setAccent === prefs.accent)));
@@ -854,9 +936,24 @@ function renderTemplatesUI() {
 }
 
 // Drawer & Command Palette Controls
+let dialogTrigger = null;
+function setDialogFocus(open, target) {
+  const shell = byId("workbench");
+  if (open) {
+    dialogTrigger = document.activeElement;
+    shell.inert = true;
+    byId(target)?.focus();
+  } else if (!document.querySelector('[aria-modal="true"]:not([hidden])')) {
+    shell.inert = false;
+    dialogTrigger?.focus({ preventScroll: true });
+    dialogTrigger = null;
+  }
+}
+
 function toggleDrawer(open) {
   if (byId("customize-drawer")) byId("customize-drawer").hidden = !open;
   if (byId("customizer-backdrop")) byId("customizer-backdrop").hidden = !open;
+  setDialogFocus(open, "close-customizer-btn");
 }
 
 function toggleCmdPalette(open) {
@@ -865,6 +962,7 @@ function toggleCmdPalette(open) {
   if (!dlg || !bg) return;
   dlg.hidden = !open;
   bg.hidden = !open;
+  setDialogFocus(open, "cmd-input");
   if (open) {
     const inp = byId("cmd-input");
     if (inp) { inp.value = ""; inp.focus(); }
@@ -929,14 +1027,35 @@ byId("cmd-backdrop")?.addEventListener("click", () => toggleCmdPalette(false));
 byId("cmd-input")?.addEventListener("input", e => renderCmdResults(e.target.value));
 
 document.addEventListener("keydown", e => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  if (!authed) return;
+  const modal = document.querySelector('[aria-modal="true"]:not([hidden])');
+  const drawer = byId("left-rail").classList.contains("drawer-open");
+  const layer = modal || (drawer && byId("left-rail"));
+  if (e.key === "Tab" && layer) {
+    const nodes = [...layer.querySelectorAll("button, input, select, textarea, a[href], summary")]
+      .filter(n => !n.disabled && n.tabIndex >= 0 && n.getClientRects().length);
+    const first = nodes[0], last = nodes.at(-1);
+    if (first && (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    const isOpen = !byId("cmd-dialog")?.hidden;
-    toggleCmdPalette(!isOpen);
+    if (!layer || layer.id === "cmd-dialog") toggleCmdPalette(!modal);
   } else if (e.key === "Escape") {
-    toggleCmdPalette(false);
-    toggleDrawer(false);
-    toggleMcpModal(false);
+    if (modal?.id === "cmd-dialog") toggleCmdPalette(false);
+    else if (modal?.id === "customize-drawer") toggleDrawer(false);
+    else if (modal?.id === "mcp-modal") toggleMcpModal(false);
+    else if (drawer) toggleMobileSidebar(false);
+  } else if (modal?.id === "cmd-dialog" && !e.isComposing) {
+    const results = [...byId("cmd-results").querySelectorAll("button")];
+    const i = results.indexOf(document.activeElement);
+    if (e.key === "Enter" && e.target === byId("cmd-input")) results[0]?.click();
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = e.key === "ArrowDown" ? i + 1 : i < 0 ? results.length - 1 : i - 1;
+      (results[next] || byId("cmd-input")).focus();
+    }
   }
 });
 
@@ -1061,7 +1180,7 @@ byId("v1-task-search")?.addEventListener("input", e => {
 });
 
 const V2_PAGE_TITLES = {
-  overview: "工作台 · 团队运营总览",
+  overview: "工作台",
   projects: "项目中心",
   v1: "任务中心",
   team: "团队成员",
@@ -1075,9 +1194,28 @@ function toggleMobileSidebar(open) {
   const rail = byId("left-rail");
   const bg = byId("sidebar-backdrop");
   if (!rail || !bg) return;
+  const wasOpen = rail.classList.contains("drawer-open");
   rail.classList.toggle("drawer-open", Boolean(open));
   bg.hidden = !open;
+  const toggle = byId("sidebar-mobile-toggle");
+  toggle.setAttribute("aria-expanded", String(open));
+  document.querySelector(".v2-content-col").inert = open;
+  if (open) rail.querySelector('[aria-selected="true"]')?.focus();
+  else if (wasOpen) toggle.focus({ preventScroll: true });
 }
+
+const compactNav = matchMedia("(max-width: 900px)");
+compactNav.addEventListener("change", () => toggleMobileSidebar(false));
+byId("sidebar-close").addEventListener("click", () => toggleMobileSidebar(false));
+byId("left-rail").addEventListener("keydown", e => {
+  if (!e.target.matches("[data-view]")) return;
+  const tabs = [...document.querySelectorAll("[data-view]")];
+  const i = tabs.indexOf(e.target);
+  const next = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  tabs[(next + tabs.length) % tabs.length].focus();
+});
 
 function switchOpsSubTab(tab) {
   opsActiveTab = tab || "events";
@@ -1108,6 +1246,7 @@ function switchWorkspaceView(view) {
     target = "ops";
     opsActiveTab = "bridge";
   }
+  if (v1ActiveView !== target) byId("result-notice").textContent = "";
   v1ActiveView = target;
   const views = {
     overview: byId("view-overview"),
@@ -1123,11 +1262,20 @@ function switchWorkspaceView(view) {
     if (node) node.hidden = k !== target;
   });
   document.querySelectorAll("[data-view]").forEach(btn => {
-    btn.setAttribute("aria-selected", String(btn.dataset.view === target));
+    const selected = btn.dataset.view === target;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.tabIndex = selected ? 0 : -1;
+    const panel = views[btn.dataset.view];
+    btn.setAttribute("aria-controls", panel.id);
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", btn.id);
   });
   const crumb = byId("topbar-page-title");
   if (crumb) crumb.textContent = V2_PAGE_TITLES[target] || target;
+  const fromSidebar = byId("left-rail").contains(document.activeElement);
   toggleMobileSidebar(false);
+  if (authed && (!fromSidebar || compactNav.matches)) byId("main-content").focus({ preventScroll: true });
+  window.scrollTo({ top: 0, behavior: "instant" });
 
   if (target === "ops") switchOpsSubTab(opsActiveTab);
   if (target === "quota") void loadQuotaCenter();
@@ -1135,6 +1283,7 @@ function switchWorkspaceView(view) {
   if (target === "overview" || target === "projects" || target === "v1" || target === "team" || target === "approvals" || target === "settings") {
     void loadV1Overview();
   }
+  if (target === "approvals") void loadBridgeSummaryForOverview();
   if (target === "overview" || target === "team") {
     void loadCockpitOverview();
   }
@@ -1149,6 +1298,7 @@ document.querySelectorAll("[data-ops-tab]").forEach(btn => {
 });
 document.querySelectorAll("[data-goto-view]").forEach(node => {
   node.addEventListener("click", () => switchWorkspaceView(node.dataset.gotoView));
+  if (node.tagName === "BUTTON") return;
   node.addEventListener("keydown", e => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -1166,39 +1316,251 @@ byId("ops-open-mcp-btn")?.addEventListener("click", () => void openMcpModal());
 byId("settings-mcp-btn")?.addEventListener("click", () => void openMcpModal());
 
 function v1Notice(msg, tone = "") {
-  const node = byId("v1-notice");
+  const node = byId(v1ActiveView === "v1" ? "v1-notice" : "result-notice");
   if (!node) return;
   node.textContent = msg || "";
   node.className = "live-notice" + (tone ? ` notice-${tone}` : "");
 }
 
-function populateDispatchModelPicker(profilesData) {
-  const sel = byId("v1-dispatch-model");
-  if (!sel) return;
-  const activeModels = Array.isArray(profilesData?.active_route_models) ? profilesData.active_route_models : [];
-  const allModels = Array.isArray(profilesData?.models) ? profilesData.models : [];
-  const prev = sel.value;
-  if (!activeModels.length && !allModels.length) {
-    sel.replaceChildren(el("option", "暂无可用模型（未知）"));
-    return;
+let teamTarget = "", teamEpoch = 0, teamTask = "", teamSubmitting = false;
+let teamPreview = null, teamContext = "", restoreTeam = false;
+
+function populateDispatchModelPicker(profiles) {
+  // Never fall back to the full catalog when an active route is missing.
+  for (const [id, ids] of [["v1-dispatch-model", profiles?.active_route_models], ["team-qa", profiles?.qa_route_models]]) {
+    const field = byId(id);
+    const routes = Array.isArray(ids) ? ids : [];
+    const old = field.value;
+    const opts = routes.map(mid => new Option(NAMES[mid] || mid, mid));
+    field.replaceChildren(new Option(opts.length ? "待定" : "暂无可用成员", ""), ...opts);
+    field.value = routes.includes(old) ? old : "";
   }
-  const opts = [];
-  const list = activeModels.length ? activeModels : allModels.filter(m => !m.paused).map(m => m.model_id);
-  for (const mid of list) {
-    const prof = allModels.find(m => m.model_id === mid);
-    const label = prof ? `${NAMES[mid] || mid}（${prof.default_effort || "默认档位"}）` : (NAMES[mid] || mid);
-    const o = el("option", label);
-    o.value = mid;
-    if (mid === prev) o.selected = true;
-    opts.push(o);
-  }
-  sel.replaceChildren(...opts);
 }
 
+let teamWeights = {};
+function teamInput() {
+  const mode = byId("team-mode").value;
+  return { task_id: teamTask, mode, weights:structuredClone(teamWeights), kind: byId("team-kind").value,
+    model: mode === "manual" ? byId("v1-dispatch-model").value : "",
+    reviewer: mode === "manual" ? byId("team-qa").value : "" };
+}
+
+function applyTeamInput(saved) {
+  teamWeights = saved?.weights || {};
+  byId("team-weights").replaceChildren();
+  byId("team-weighted").hidden = true;
+  byId("team-mode").value = saved?.mode || "ability";
+  byId("team-kind").value = saved?.kind || "bugfix";
+  for (const [id, key] of [["v1-dispatch-model","model"],["team-qa","reviewer"]]) {
+    const field = byId(id);
+    field.value = saved?.[key] || "";
+    field.disabled = byId("team-mode").value !== "manual";
+  }
+}
+
+function showWeights(result, who) {
+  byId("team-weighted").hidden = result.mode !== "weighted";
+  if (result.mode !== "weighted") return;
+  const roles = {leader:"值班 Leader", execute:"执行", qa:"复核"};
+  const {queues} = result.roster;
+  byId("team-roster").textContent = Object.entries(roles).map(([role, label]) => {
+    const names = queues[role].filter(r => !r.skip.length).map(r => who(r.id));
+    if (role === "execute" && result.stage === "qa") return "已执行 " + who(result.model);
+    return label + " · " + (names.join(" → ") || "空缺");
+  }).join("　");
+  const grid = byId("team-weights");
+  result.candidates.forEach((c, i) => {
+    let row = grid.children[i];
+    if (!row || row.dataset.mid !== c.id) {
+      const prev = row;
+      row = el("div", "", "weight-row");
+      row.dataset.mid = c.id;
+      row.append(el("strong", c.name));
+      for (const [key, label] of Object.entries(roles)) {
+        const cell = el("label", label);
+        const field = document.createElement("input");
+        Object.assign(field, {type:"number", min:"0", max:"100", step:"1", value:c.weights[key]});
+        field.setAttribute("aria-label", c.name + " " + label);
+        field.addEventListener("change", () => {
+          const current = teamWeights[c.id] || c.weights;
+          if (!field.value || !field.validity.valid) { field.value = current[key]; return; }
+          teamWeights[c.id] = {...current, [key]:Number(field.value)};
+          invalidateTeamPreview("权重已修改，请重新预览。");
+        });
+        cell.append(field, el("small", ""));
+        row.append(cell);
+      }
+      if (prev) prev.replaceWith(row); else grid.append(row);
+    }
+    Object.keys(roles).forEach((key, j) => {
+      const item = queues[key].find(r => r.id === c.id);
+      row.children[j+1].querySelector("small").textContent = item.skip.join(" · ") || "可候选";
+    });
+  });
+}
+
+function showTeam(result) {
+  const manual = result.mode === "manual";
+  const target = [result.task_id, result.stage, result.model, result.reviewer].join("/");
+  if (target !== teamTarget) byId("team-conversation").value = "";
+  teamTarget = target;
+  for (const [id, key] of [["v1-dispatch-model","model"], ["team-qa","reviewer"]]) {
+    const field = byId(id);
+    field.disabled = !manual || (key === "model" && result.stage === "qa");
+    if (!result[key] && !field.querySelector('option[value=""]')) {
+      field.prepend(new Option("待定", ""));
+    }
+    field.value = result[key];
+  }
+  const who = mid => NAMES[mid] || mid || "待定";
+  showWeights(result, who);
+  byId("team-explain").textContent = who(result.model) + " → " + who(result.reviewer) + " · " + result.reason;
+  const blocks = [...result.blockers, ...result.runtime];
+  byId("team-blocks").textContent = blocks.length ? "暂不可派发 · " + blocks.join("；") : "";
+  const button = byId("v1-sel-dispatch-btn");
+  button.textContent = result.stage === "qa" ? "预览独立复核" : "预览并派发执行";
+  button.disabled = teamSubmitting || blocks.length > 0;
+  const matrix = byId("team-matrix");
+  matrix.replaceChildren();
+  const row = (...cells) => {
+    const wrap = el("div", "", "plan-row");
+    wrap.append(...cells.map(c => typeof c === "string" ? el("span", c) : c));
+    matrix.append(wrap);
+  };
+  row("成员", "基准版本 / 成绩", "本仓通过 / 总数", "执行条件");
+  for (const c of result.candidates) {
+    let bench = "无同版数据";
+    if (c.benchmark) {
+      bench = el("a", c.benchmark.version + " · " + c.benchmark.score + "%");
+      bench.href = c.benchmark.url;
+      bench.target = "_blank";
+      bench.rel = "noopener noreferrer";
+    }
+    row(c.name, bench, c.samples ? c.passed + " / " + c.samples : "暂无样本",
+        c.blockers.join(" · ") || (c.id === result.reviewer ? "拟独立复核" : "通过初筛"));
+  }
+}
+
+// Task selection and polling are GET-only. A plan is valid only for the exact
+// task revision, route lists and capacity state the user explicitly previewed.
+function teamContextFor(task) {
+  return JSON.stringify([
+    task.task_id, task.updated_at, task.status, task.dispatch_frozen, task.active_attempt_id,
+    task.verified_attempt_id, task.verified_commit_sha, task.objective, task.base_sha,
+    v1CachedProfiles?.active_route_models, v1CachedProfiles?.qa_route_models,
+    v1CachedPools.map(p => [p.pool_id, p.effective_availability, p.expired, p.effective_max_slots, p.in_use_slots]),
+  ]);
+}
+
+function invalidateTeamPreview(message) {
+  ++teamEpoch;
+  teamPreview = null;
+  teamTarget = "";
+  restoreTeam = false;
+  byId("team-conversation").value = "";
+  byId("team-explain").textContent = message;
+  byId("team-blocks").textContent = "";
+  byId("team-matrix").replaceChildren();
+  byId("team-roster").textContent = "";
+  byId("team-save").disabled = true;
+  byId("team-preview").disabled = teamSubmitting || !teamTask;
+  byId("v1-sel-dispatch-btn").disabled = true;
+  if (byId("team-mode").value !== "weighted") byId("team-weighted").hidden = true;
+}
+
+function resetTeamPlan(task = null) {
+  teamTask = task?.task_id || "";
+  teamContext = task ? teamContextFor(task) : "";
+  applyTeamInput(null);
+  invalidateTeamPreview("点击预览可读取已有编制。浏览任务不会保存或派发。");
+  restoreTeam = Boolean(task);
+}
+
+async function previewTeam() {
+  if (!authed || !teamTask || !v1OverviewState.loaded || teamSubmitting) return;
+  const restore = restoreTeam;
+  const epoch = ++teamEpoch;
+  teamPreview = null;
+  byId("team-preview").disabled = true;
+  byId("team-save").disabled = true;
+  byId("v1-sel-dispatch-btn").disabled = true;
+  byId("team-explain").textContent = "正在核对候选成员与派发条件…";
+  try {
+    const request = () => {
+      const input = teamInput();
+      const task = v1CachedTasks.find(t => t.task_id === input.task_id);
+      if (input.mode === "manual" && ((!task?.verified_attempt_id && !input.model) || !input.reviewer)) {
+        throw new Error("手动模式请明确选择执行与复核成员，不会自动替换。");
+      }
+      return api("/api/v1/engine/team/preview", { method: "POST", body: input });
+    };
+    let result = await request();
+    if (epoch !== teamEpoch || !authed) return;
+    if (restore && result.saved && result.saved.task_id === teamTask) {
+      applyTeamInput(result.saved);
+      result = await request();
+    }
+    if (epoch !== teamEpoch || !authed || !v1OverviewState.loaded) return;
+    const task = v1CachedTasks.find(t => t.task_id === teamTask);
+    if (!task || result.task_id !== teamTask || result.revision !== task.updated_at ||
+        result.mode !== byId("team-mode").value || result.kind !== byId("team-kind").value) {
+      throw new Error("任务或编制已变化，请刷新后重新预览");
+    }
+    const requested = teamInput();
+    if (requested.mode === "manual" &&
+        ((result.stage !== "qa" && result.model !== requested.model) || result.reviewer !== requested.reviewer)) {
+      throw new Error("候选成员与手动选择不一致，请重新核对。");
+    }
+    showTeam(result);
+    restoreTeam = false;
+    teamPreview = { result, input: teamInput(), epoch };
+    byId("team-save").disabled = false;
+  } catch (err) {
+    if (epoch !== teamEpoch) return;
+    invalidateTeamPreview("未能获取编制 · " + err.message);
+    byId("team-weighted").hidden = true;
+  } finally {
+    if (epoch === teamEpoch) byId("team-preview").disabled = false;
+  }
+}
+
+byId("team-preview").addEventListener("click", previewTeam);
+for (const id of ["team-mode", "team-kind", "v1-dispatch-model", "team-qa"]) {
+  byId(id).addEventListener("change", () => {
+    if (id === "team-mode") {
+      const manual = byId(id).value === "manual";
+      for (const key of ["v1-dispatch-model", "team-qa"]) {
+        byId(key).disabled = !manual;
+        byId(key).value = "";
+      }
+    }
+    invalidateTeamPreview("编制已调整，请重新预览。");
+  });
+}
+
+function currentPreview(preview) {
+  return Boolean(preview && preview === teamPreview && preview.epoch === teamEpoch &&
+    authed && v1OverviewState.loaded && teamTask === v1SelectedTaskId &&
+    JSON.stringify(preview.input) === JSON.stringify(teamInput()));
+}
+
+byId("team-save").addEventListener("click", async () => {
+  const preview = teamPreview;
+  if (!currentPreview(preview) || teamSubmitting) return;
+  try {
+    await api("/api/v1/engine/team/save", { method: "POST", body: preview.input });
+    if (currentPreview(preview)) v1Notice("已保存本任务编制，未派单。");
+  } catch (err) { v1Notice(err.message, "warn"); }
+});
+
+let overviewRequest = 0;
 async function loadV1Overview() {
   if (!authed) return;
+  const request = ++overviewRequest;
   try {
     const data = await api("/api/v1/engine/overview");
+    if (!authed || request !== overviewRequest) return;
+    if (![data?.tasks, data?.pools, data?.events].every(Array.isArray)) throw new Error("任务数据不完整");
     v1CachedTasks = data.tasks || [];
     v1CachedPools = data.pools || [];
     v1CachedEvents = data.events || [];
@@ -1214,13 +1576,32 @@ async function loadV1Overview() {
     if (v1SelectedTaskId) {
       const found = v1CachedTasks.find(t => t.task_id === v1SelectedTaskId);
       if (found) renderV1Selected(found);
+      else {
+        v1SelectedTaskId = null;
+        resetTeamPlan();
+        byId("v1-selected-detail").hidden = true;
+      }
     } else if (v1CachedTasks.length) {
       selectV1Task(v1CachedTasks[0]);
     }
     renderV2Pages();
   } catch (err) {
+    if (!authed || request !== overviewRequest) return;
+    resetTeamPlan();
+    v1CachedOverrides = [];
     v1OverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
-    v1Notice(`读取任务状态失败：${err.message}`, "err");
+    v1CachedTasks = [];
+    v1CachedPools = [];
+    v1CachedEvents = [];
+    v1CachedProfiles = v1CachedCapabilities = null;
+    populateDispatchModelPicker(null);
+    renderV1Kpis([], []);
+    byId("v1-selected-detail").hidden = true;
+    byId("proj-detail-panel").hidden = true;
+    updateList(byId("v1-task-list"), [el("p", "无法读取任务列表。", "empty-state")]);
+    for (const id of ["v1-pool-list", "v1-event-list"]) {
+      byId(id).replaceChildren(el("li", "当前状态未知。", "muted"));
+    }
     renderV2Pages();
   }
 }
@@ -1239,17 +1620,22 @@ function renderV1Kpis(tasks, pools) {
   setTxt("nav-v1-count", tasks.length);
   setTxt("kpi-open", tasks.filter(t => t.status === "OPEN").length);
   setTxt("kpi-verified", tasks.filter(t => t.status === "VERIFIED" || t.status === "MERGED").length);
-  const gem = pools.find(p => p.pool_id === "gemini");
+  const gem = pools.find(p => p.pool_id === "gemini" && Number.isFinite(p.max_slots) && Number.isFinite(p.in_use_slots));
   setTxt("kpi-slot", gem ? `${Math.max(0, gem.max_slots - gem.in_use_slots)}/${gem.max_slots}` : "未知");
 }
 
 function selectV1Task(task) {
   v1SelectedTaskId = task.task_id;
   if (byId("v1-ov-task-id")) byId("v1-ov-task-id").value = task.task_id;
-  if (byId("v1-merge-task-id")) byId("v1-merge-task-id").value = task.task_id;
-  if (byId("v1-merge-attempt-id")) byId("v1-merge-attempt-id").value = task.verified_attempt_id || task.active_attempt_id || "";
-  if (byId("v1-merge-commit-sha")) byId("v1-merge-commit-sha").value = task.verified_commit_sha || "";
-  if (byId("v1-merge-evidence-ref")) byId("v1-merge-evidence-ref").value = task.verified_evidence_ref || "";
+  const verified = task.status === "VERIFIED";
+  if (byId("v1-merge-task-id").value !== task.task_id) {
+    byId("v1-merge-sha").value = "";
+    byId("v1-owner-token").value = "";
+  }
+  byId("v1-merge-task-id").value = verified ? task.task_id : "";
+  if (byId("v1-merge-attempt-id")) byId("v1-merge-attempt-id").value = verified ? task.verified_attempt_id || "" : "";
+  if (byId("v1-merge-commit-sha")) byId("v1-merge-commit-sha").value = verified ? task.verified_commit_sha || "" : "";
+  if (byId("v1-merge-evidence-ref")) byId("v1-merge-evidence-ref").value = verified ? task.verified_evidence_ref || "" : "";
   renderV1Tasks(v1CachedTasks);
   renderV1Selected(task);
 }
@@ -1259,7 +1645,9 @@ function renderV1Selected(task) {
   if (!box) return;
   box.hidden = false;
   if (byId("v1-sel-title")) byId("v1-sel-title").textContent = task.objective;
-  const [stLabel, stCls] = HUMAN_TASK_STATUS[task.status] || [task.status, "", "dot-idle"];
+  const [stLabel, stCls] = task.status === "OPEN" && task.active_attempt_id
+    ? ["已有执行记录", "st-rev"]
+    : HUMAN_TASK_STATUS[task.status] || [task.status, "", "dot-idle"];
   const pill = byId("v1-sel-status");
   if (pill) {
     pill.textContent = task.dispatch_frozen ? `${stLabel} · 已冻结` : stLabel;
@@ -1267,7 +1655,7 @@ function renderV1Selected(task) {
   }
 
   const order = ["OPEN", "SUBMITTED", "VERIFIED", "MERGED"];
-  const currentIdx = task.status === "MERGED" ? 3 : task.status === "VERIFIED" ? 2 : task.active_attempt_id ? 1 : 0;
+  const currentIdx = task.status === "MERGED" ? 3 : task.status === "VERIFIED" ? 2 : task.status === "SUBMITTED" ? 1 : 0;
   document.querySelectorAll("#v1-sel-stepper .step-node").forEach(node => {
     const idx = order.indexOf(node.dataset.step);
     node.className = "step-node" + (idx < currentIdx ? " done" : idx === currentIdx ? " active" : "");
@@ -1275,7 +1663,7 @@ function renderV1Selected(task) {
 
   const hint = byId("v1-next-step-hint");
   const gem = v1CachedPools.find(p => p.pool_id === "gemini");
-  const gemUnknown = !gem || gem.effective_availability === "UNKNOWN";
+  const gemUnknown = gem?.effective_availability !== "AVAILABLE";
   if (hint) {
     if (task.dispatch_frozen) {
       hint.className = "guide-banner warn";
@@ -1285,32 +1673,28 @@ function renderV1Selected(task) {
       hint.replaceChildren(el("span", "自动测试与负责人合并均已完成，这张任务已经收尾。"));
     } else if (task.status === "VERIFIED") {
       hint.className = "guide-banner ok";
-      const openBtn = el("button", "展开批准合并", "btn-subtle btn-sm");
+      const openBtn = el("button", "查看合并审批", "btn-subtle btn-sm");
+      openBtn.dataset.focusKey = task.task_id;
       openBtn.type = "button";
       openBtn.addEventListener("click", () => {
         if (prefs.layout === "focus") { prefs.layout = "balanced"; savePrefs(); applyPrefs(); }
+        switchWorkspaceView("approvals");
         const boxAppr = byId("v1-owner-approval-box");
-        if (boxAppr) { boxAppr.open = true; boxAppr.scrollIntoView({ behavior: "smooth", block: "center" }); }
+        if (boxAppr) { boxAppr.open = true; boxAppr.scrollIntoView({ block: "center" }); }
         byId("v1-owner-token")?.focus();
       });
-      hint.replaceChildren(el("span", "自动测试已经全部通过！你可以展开「负责人批准合并」完成最终确认。"), openBtn);
+      updateList(hint, [el("span", "平台验证通过，等待负责人审批。"), openBtn]);
     } else if (task.active_attempt_id) {
       hint.className = "guide-banner";
-      hint.replaceChildren(el("span", "AI 助手正在隔离工位中处理这张任务，完成后会自动运行测试。"));
+      hint.replaceChildren(el("span", "已有执行记录，请核对最新回报与验证结果。"));
     } else if (gemUnknown) {
       hint.className = "guide-banner warn";
-      const ovBtn = el("button", "去临时放行一次", "btn-subtle btn-sm");
-      ovBtn.type = "button";
-      ovBtn.addEventListener("click", () => {
-        if (prefs.layout === "focus") { prefs.layout = "balanced"; savePrefs(); applyPrefs(); }
-        const ovBox = byId("v1-override-box");
-        if (ovBox) { ovBox.open = true; ovBox.scrollIntoView({ behavior: "smooth", block: "center" }); }
-        byId("v1-ov-reason")?.focus();
-      });
-      hint.replaceChildren(el("span", "当前 Gemini 额度尚未同步，系统出于安全已拦下自动派单。若你确认有额度，可点右侧临时放行一次。"), ovBtn);
+      const btn = actionButton(task.task_id, "btn-subtle btn-sm", () => switchWorkspaceView("quota"));
+      btn.textContent = "查看额度";
+      updateList(hint, [el("span", "Gemini 额度未就绪。派发前请核对目标成员的额度与工位。"), btn]);
     } else {
       hint.className = "guide-banner";
-      hint.replaceChildren(el("span", "额度正常、工位空闲，点击右上角「让 AI 开始做」即可立即启动。"));
+      hint.replaceChildren(el("span", "派发前请核对目标成员和额度，实际准入以服务端检查为准。"));
     }
   }
 
@@ -1319,7 +1703,7 @@ function renderV1Selected(task) {
     const rows = [
       ["所属项目", task.repo_ref || "未指定"],
       ["自动测试项", task.verify_cmd_id || "未指定"],
-      ["当前进度", task.verified_commit_sha ? "已拿到测试通过证据" : (task.active_attempt_id ? "AI 执行中" : "等待启动")],
+      ["当前进度", task.verified_commit_sha ? "已拿到测试通过证据" : (task.active_attempt_id ? "已有执行记录" : "等待启动")],
     ];
     if (prefs.showTech) {
       rows.push(["Task ID", task.task_id]);
@@ -1335,9 +1719,11 @@ function renderV1Selected(task) {
     }));
   }
 
-  const dispBtn = byId("v1-sel-dispatch-btn");
-  if (dispBtn) {
-    dispBtn.disabled = task.status !== "OPEN" || Boolean(task.dispatch_frozen) || Boolean(task.active_attempt_id);
+  if (teamTask !== task.task_id) {
+    resetTeamPlan(task);
+  } else if (teamContext !== teamContextFor(task)) {
+    teamContext = teamContextFor(task);
+    invalidateTeamPreview("任务、额度或执行条件已变化，请重新预览。");
   }
 }
 
@@ -1360,10 +1746,13 @@ function renderV1Tasks(tasks) {
     return;
   }
 
-  box.replaceChildren(...filtered.slice(0, 25).map(t => {
-    const [stLabel, stCls, dotCls] = HUMAN_TASK_STATUS[t.status] || [t.status, "", "dot-idle"];
-    const row = el("div", "", "task-row" + (t.task_id === v1SelectedTaskId ? " selected" : ""));
-    row.setAttribute("role", "listitem");
+  updateList(box, filtered.slice(0, 25).map(t => {
+    const [stLabel, stCls, dotCls] = t.status === "OPEN" && t.active_attempt_id
+      ? ["已有执行记录", "st-rev", "dot-accent"]
+      : HUMAN_TASK_STATUS[t.status] || [t.status, "", "dot-idle"];
+    const selected = t.task_id === v1SelectedTaskId;
+    const row = actionButton(t.task_id, "task-row" + (selected ? " selected" : ""), () => selectV1Task(t));
+    row.setAttribute("aria-pressed", String(selected));
 
     const left = el("div", "", "task-row-left");
     left.append(el("span", "", `dot ${t.dispatch_frozen ? "dot-bad" : dotCls} task-status-dot`));
@@ -1382,7 +1771,6 @@ function renderV1Tasks(tasks) {
     right.append(el("span", stLabel, `pill ${stCls}`));
 
     row.append(left, right);
-    row.addEventListener("click", () => selectV1Task(t));
     return row;
   }));
 }
@@ -1405,7 +1793,8 @@ function renderV1Pools(pools, overrides) {
     const fillCls = "slot-fill " + barWidthClass(pct) + (p.max_slots === 0 ? " disabled" : pct >= 100 ? " full" : "");
     track.append(el("div", "", fillCls));
 
-    const slotText = p.max_slots === 0
+    const slotText = !Number.isFinite(p.max_slots) || !Number.isFinite(p.in_use_slots)
+      ? "工位状态未知" : p.max_slots === 0
       ? "当前阶段未开放自动派单"
       : `占用工位 ${p.in_use_slots} / ${p.max_slots}`;
     li.append(top, track, el("div", slotText, "muted"));
@@ -1446,6 +1835,7 @@ function renderV1Events(events) {
 async function v1OwnerPost(path, body) {
   const token = (byId("v1-owner-token")?.value || "").trim();
   if (!token) throw new Error("请先在「负责人批准合并」中填入负责人密钥（Owner Token）");
+  byId("v1-owner-token").value = "";
   const res = await fetch(path, {
     method: "POST",
     headers: {
@@ -1468,8 +1858,11 @@ byId("v1-objective")?.addEventListener("keydown", e => {
 
 byId("v1-refresh")?.addEventListener("click", () => {
   loadV1Overview();
-  if (v1ActiveView === "bridge") refresh();
-  if (v1ActiveView === "quota") loadQuotaCenter();
+  void loadQuotaCenter();
+  void loadBridgeSummaryForOverview();
+  void loadOrgOverview();
+  void loadCockpitOverview();
+  if (v1ActiveView === "ops" && opsActiveTab === "bridge") void refresh();
 });
 
 byId("v1-create-form")?.addEventListener("submit", async e => {
@@ -1512,41 +1905,61 @@ byId("v1-create-form")?.addEventListener("submit", async e => {
 });
 
 byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
-  if (!v1SelectedTaskId) return;
-  const task = v1CachedTasks.find(t => t.task_id === v1SelectedTaskId);
-  const selModel = byId("v1-dispatch-model")?.value?.trim() || "";
-  if (!selModel) {
-    v1Notice("请先在后端返回可用模型后再派发任务。", "warn");
-    return;
-  }
-  const prof = (v1CachedProfiles?.models || []).find(m => m.model_id === selModel);
-  const targetPool = prof?.pool || "未知";
-  const poolRow = v1CachedPools.find(p => p.pool_id === targetPool);
-  const poolAvail = poolRow ? (HUMAN_POOL_STATUS[poolRow.effective_availability]?.[0] || poolRow.effective_availability) : "未知";
-  const eff = prof?.default_effort || "high";
-  const ok = await requestActionConfirm({
-    title: "确认派发任务给 AI 成员",
-    badge: "真实派单确认",
-    okLabel: "确认派发执行",
-    rows: [
-      ["任务目标", task ? task.objective : v1SelectedTaskId],
-      ["目标成员", NAMES[selModel] || selModel],
-      ["执行档位", eff],
-      ["额度池与门禁", `${HUMAN_POOL_NAMES[targetPool] || targetPool} · ${poolAvail}`],
-    ],
-    warning: poolAvail !== "额度充足" ? "当前资源池额度未就绪或未知，后端额度门禁默认阻断（除非已有 Owner 短期审计放行）。" : "",
-  });
-  if (!ok) return;
+  const preview = teamPreview;
+  if (!currentPreview(preview) || teamSubmitting) return;
+  const task = v1CachedTasks.find(t => t.task_id === teamTask);
+  const { result } = preview;
+  if (!task || result.blockers.length || result.runtime.length) return;
+  const conversation = byId("team-conversation").value.trim();
+  if (!conversation) return v1Notice("请填写本次执行或复核的目标会话 ID。", "warn");
+  teamSubmitting = true;
+  byId("team-preview").disabled = true;
+  byId("v1-sel-dispatch-btn").disabled = true;
   try {
-    const res = await api("/api/v1/engine/dispatch", {
-      method: "POST",
-      headers: { "Idempotency-Key": `ui-${newUuid().replace(/-/g, "").slice(0, 20)}` },
-      body: { task_id: v1SelectedTaskId, model: selModel, effort: eff },
+    const qa = result.stage === "qa";
+    const model = qa ? result.reviewer : result.model;
+    const selection = { ...preview.input, revision:result.revision,
+      selected_model:result.model, selected_reviewer:result.reviewer };
+    const confirmedTarget = teamTarget;
+    const ok = await requestActionConfirm({
+      title: qa ? "确认派发独立复核" : "确认派发任务给 AI 成员",
+      badge:"真实派单确认", okLabel:"确认派发",
+      rows:[["任务目标", task.objective], ["执行", NAMES[result.model] || result.model],
+            ["独立复核", NAMES[result.reviewer] || result.reviewer], ["选择依据", result.reason],
+            ["目标会话", conversation], ["提交", qa ? result.sha : task.base_sha]],
+      warning:"只派发本次操作，服务端将再次核验额度和权限。",
     });
-    v1Notice(`已派发给 ${NAMES[selModel] || selModel} 执行（${res.outcome}）。`);
-    await loadV1Overview();
+    if (!ok) return;
+    if (!currentPreview(preview) || teamTarget !== confirmedTarget ||
+        byId("team-conversation").value.trim() !== conversation) {
+      return v1Notice("任务、人选或目标会话已变化，请重新预览。", "warn");
+    }
+    // Selection is pinned; check_selection rechecks revision, member, QA SHA,
+    // runtime and budget on the server. Never retry with a different member.
+    invalidateTeamPreview("请在下一次派发前重新预览。");
+    const res = await api(qa ? "/api/v1/engine/qa/dispatch" : "/api/v1/engine/dispatch", {
+      method:"POST", headers:{"Idempotency-Key":"ui-"+newUuid().replace(/-/g,"").slice(0,20)},
+      body:{task_id:task.task_id, model, conversation_id:conversation, selection,
+            ...(qa ? {target_commit_sha:result.sha} : {})}
+    });
+    const resultCode = res.deepseek_dispatch?.outcome;
+    if (resultCode && resultCode !== "COMPLETED") {
+      const failed = resultCode === "FAILED_NOT_STARTED";
+      v1Notice(failed ? "派发未启动，请核对派发记录。" : "派发结果待核对，请勿重复提交。", "warn");
+    } else if (resultCode === "COMPLETED") {
+      v1Notice("执行端已回报，验证状态请查看任务详情。");
+    } else {
+      v1Notice(res.bridge_dispatch?.dispatch?.status === "ACCEPTED" ? "客户端桥已接收" : "尚未确认客户端接收，请核对派单记录。");
+    }
+    byId("team-conversation").value = "";
   } catch (err) {
-    v1Notice(`暂未启动：${err.message}`, "warn");
+    const prefix = err.uncertain ? "派发结果待核对，请勿重复提交" : "派发被拒绝";
+    v1Notice(prefix + " · " + err.message, "warn");
+  }
+  finally {
+    teamSubmitting = false;
+    byId("team-preview").disabled = !teamTask;
+    if (currentPreview(preview)) byId("v1-sel-dispatch-btn").disabled = false;
     await loadV1Overview();
   }
 });
@@ -1598,6 +2011,7 @@ byId("v1-merge-form")?.addEventListener("submit", async e => {
     okLabel: "确认批准合并",
     rows: [
       ["任务编号", tid],
+      ["执行编号", attId],
       ["验证 Commit SHA", commitSha],
       ["合并后 SHA", mergedSha],
       ["证据引用", evRef],
@@ -1660,8 +2074,11 @@ byId("v1-reconcile-btn")?.addEventListener("click", async () => {
 });
 
 applyPrefs();
-setTimeout(() => { if (authed) loadV1Overview(); }, 350);
-setInterval(() => { if (authed) loadV1Overview(); }, 5000);
+setInterval(() => {
+  if (!authed) return;
+  void loadV1Overview();
+  void loadOrgOverview();
+}, 5000);
 
 // ==========================================================================
 // Phase 2A: Live Multi-Model Cockpit & MCP Setup Modal
@@ -1683,6 +2100,19 @@ const COCKPIT_STATUS_META = {
   PAUSED: ["本周暂停", "st-bad", "dot-bad"],
   OFFLINE: ["待接入 MCP", "", "dot-idle"],
 };
+
+const MCP_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
+
+function isCockpitOnline(model) {
+  return model.mcp_online === true && MCP_ONLINE_STATES.has(model.live_status);
+}
+
+function cockpitStatusMeta(model) {
+  if (!model.mcp_online && MCP_ONLINE_STATES.has(model.live_status)) {
+    return ["会话镜像", "", "dot-idle"];
+  }
+  return COCKPIT_STATUS_META[model.live_status] || [model.live_status || "未知", "", "dot-idle"];
+}
 
 const DELIVERY_LABELS = {
   MIRRORED: "本地会话镜像",
@@ -1722,15 +2152,18 @@ function getActiveCockpitModel() {
   return cockpitModels.find(m => m.model_id === cockpitActiveModelId) || cockpitModels[0] || null;
 }
 
+let cockpitRequest = 0;
 async function loadCockpitOverview() {
   if (!authed) return;
+  const request = ++cockpitRequest;
   try {
     const data = await api("/api/v1/cockpit/overview");
+    if (!authed || request !== cockpitRequest) return;
+    if (!Array.isArray(data?.models)) throw new Error("缺少成员数据");
     cockpitModels = data.models || [];
     cockpitSelectedSessions = data.selected_sessions || [];
     cockpitOverviewState = { loaded: true, error: "", updatedAt: new Date() };
-    const REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
-    const onlineCount = cockpitModels.filter(m => REAL_ONLINE_STATES.has(m.live_status)).length;
+    const onlineCount = cockpitModels.filter(isCockpitOnline).length;
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = String(onlineCount);
     if (!cockpitModels.some(m => m.model_id === cockpitActiveModelId) && cockpitModels.length) {
       cockpitActiveModelId = cockpitModels[0].model_id;
@@ -1743,9 +2176,15 @@ async function loadCockpitOverview() {
     renderCockpitHeader();
     renderV2Pages();
   } catch (err) {
+    if (!authed || request !== cockpitRequest) return;
+    cockpitModels = [];
+    cockpitSelectedSessions = [];
+    renderCockpitRoster();
+    byId("cockpit-active-name").textContent = "成员状态未知";
+    byId("cockpit-active-status").textContent = "未知";
+    byId("cockpit-send-btn").disabled = true;
     cockpitOverviewState = { loaded: false, error: err?.message || "读取失败", updatedAt: null };
     if (byId("nav-cockpit-online")) byId("nav-cockpit-online").textContent = "?";
-    if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
     cockpitNotice(`读取会话舱状态失败：${err.message}`, "err");
     renderV2Pages();
   }
@@ -1762,9 +2201,10 @@ function renderCockpitRoster() {
     const wrap = el("div");
     wrap.append(el("div", CLIENT_GROUP_TITLES[app] || app, "cockpit-group-label"));
     for (const m of groupModels) {
-      const [stText, stCls, dotCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, "", "dot-idle"];
+      const [stText, stCls, dotCls] = cockpitStatusMeta(m);
       const btn = el("button", undefined, "cockpit-model-item" + (m.model_id === cockpitActiveModelId ? " active" : ""));
       btn.type = "button";
+      btn.dataset.focusKey = m.model_id;
       const top = el("div", "", "cockpit-model-top");
       const nameWrap = el("span", "", "cockpit-model-name");
       nameWrap.append(el("span", "", `dot ${dotCls}`), el("span", m.display_name));
@@ -1788,7 +2228,7 @@ function renderCockpitRoster() {
     }
     sections.push(wrap);
   }
-  box.replaceChildren(...sections);
+  updateList(box, sections);
 }
 
 let cockpitLastEventSource = "";
@@ -1799,7 +2239,7 @@ let cockpitDecompressionNotice = "";
 function renderCockpitHeader() {
   const m = getActiveCockpitModel();
   if (!m) return;
-  const [stText, stCls] = COCKPIT_STATUS_META[m.live_status] || [m.live_status, ""];
+  const [stText, stCls] = cockpitStatusMeta(m);
   if (byId("cockpit-active-name")) byId("cockpit-active-name").textContent = m.display_name;
   if (byId("cockpit-active-channel")) byId("cockpit-active-channel").textContent = m.channel_label;
   const stEl = byId("cockpit-active-status");
@@ -1875,8 +2315,8 @@ function renderCockpitHeader() {
     input.placeholder = isPaused
       ? `${m.display_name} 本周暂停中（仅支持历史选定会话只读）`
       : cockpitReplyContext
-        ? `输入回复内容，将直接发回 ${cockpitReplyContext.reply_target.display_name} 原会话（Ctrl+Enter 发送）…`
-        : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 立即发送…`;
+        ? `输入回复内容，将回复 ${cockpitReplyContext.reply_target.display_name} 原会话（Ctrl+Enter 预览）…`
+        : `向 ${m.display_name} 发送消息或追问，Ctrl+Enter 预览…`;
   }
   if (sendBtn) sendBtn.disabled = isPaused;
   renderCockpitRecipientBar();
@@ -1960,10 +2400,12 @@ function renderCockpitRecipientBar() {
 
 async function loadCockpitMessages() {
   if (!authed || !cockpitActiveModelId) return;
+  const source = { model: cockpitActiveModelId, conversation: cockpitActiveConvId };
   try {
     const qs = new URLSearchParams({ model_id: cockpitActiveModelId });
     if (cockpitActiveConvId) qs.set("conversation_id", cockpitActiveConvId);
     const data = await api(`/api/v1/cockpit/messages?${qs.toString()}`);
+    if (!authed || source.model !== cockpitActiveModelId || source.conversation !== cockpitActiveConvId) return;
     if (data.conversation_id && !cockpitActiveConvId) {
       cockpitActiveConvId = data.conversation_id;
     }
@@ -2078,7 +2520,7 @@ function startCockpitStream() {
     cockpitEventSource.addEventListener("update", () => {
       if (!authed) return;
       void loadCockpitOverview();
-      if (v1ActiveView === "cockpit") void loadCockpitMessages();
+      if (v1ActiveView === "ops" && opsActiveTab === "cockpit") void loadCockpitMessages();
     });
     cockpitEventSource.onerror = () => {
       if (cockpitEventSource) {
@@ -2187,11 +2629,12 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
   e.preventDefault();
   const m = getActiveCockpitModel();
   const input = byId("cockpit-input");
-  if (!m || !input) return;
+  if (!m || !input || input.disabled) return;
   const text = input.value.trim();
   if (!text) return;
 
-  const isReply = Boolean(cockpitReplyContext && cockpitReplyContext.message_id);
+  const recipient = { model: m.model_id, conversation: cockpitActiveConvId, reply: cockpitReplyContext?.message_id };
+  const isReply = Boolean(recipient.reply);
   const rcptPreview = isReply && cockpitReplyContext.reply_target
     ? `${cockpitReplyContext.reply_target.display_name}（${cockpitReplyContext.reply_target.conversation_id || "原会话"}）`
     : `${m.display_name}（${cockpitActiveConvId || m.active_conversation_id || "未绑定会话"}）`;
@@ -2207,6 +2650,12 @@ byId("cockpit-send-form")?.addEventListener("submit", async e => {
     warning: "确认后将向真实客户端/MCP 收件箱发送消息，普通浏览绝不触发此操作。",
   });
   if (!ok) return;
+  if (!authed || recipient.model !== getActiveCockpitModel()?.model_id ||
+      recipient.conversation !== cockpitActiveConvId || recipient.reply !== cockpitReplyContext?.message_id ||
+      byId("cockpit-send-btn").disabled) {
+    cockpitNotice("会话状态已改变，请重新核对收件人。", "warn");
+    return;
+  }
 
   const btn = byId("cockpit-send-btn");
   if (btn) btn.disabled = true;
@@ -2274,12 +2723,13 @@ byId("cockpit-promote-btn")?.addEventListener("click", () => {
 function toggleMcpModal(open) {
   if (byId("mcp-modal")) byId("mcp-modal").hidden = !open;
   if (byId("mcp-backdrop")) byId("mcp-backdrop").hidden = !open;
+  setDialogFocus(open, "close-mcp-modal-btn");
 }
 
 function renderMcpModalTab(tab) {
   cockpitMcpTab = tab;
   document.querySelectorAll("[data-mcp-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.mcpTab === tab)));
-  if (!cockpitMcpConfigs || !cockpitMcpConfigs[tab]) return;
+  if (!authed || !cockpitMcpConfigs || !cockpitMcpConfigs[tab]) return;
   const cfg = cockpitMcpConfigs[tab];
   if (byId("mcp-tab-note")) byId("mcp-tab-note").textContent = `${cfg.title}：${cfg.note}`;
   const payloadOut = cfg.recommended_permissions
@@ -2293,7 +2743,9 @@ async function openMcpModal(defaultTab) {
   toggleMcpModal(true);
   if (!cockpitMcpConfigs) {
     try {
-      cockpitMcpConfigs = await api("/api/v1/cockpit/mcp-config");
+      const config = await api("/api/v1/cockpit/mcp-config");
+      if (!authed) return;
+      cockpitMcpConfigs = config;
     } catch (err) {
       if (byId("mcp-tab-note")) byId("mcp-tab-note").textContent = `加载配置失败：${err.message}`;
       return;
@@ -2332,6 +2784,7 @@ function closeConfirmModal(accepted) {
   const bg = byId("confirm-action-backdrop");
   if (modal) modal.hidden = true;
   if (bg) bg.hidden = true;
+  setDialogFocus(false);
   const fn = activeConfirmResolve;
   activeConfirmResolve = null;
   if (fn) fn(Boolean(accepted));
@@ -2340,7 +2793,7 @@ function closeConfirmModal(accepted) {
 function requestActionConfirm({ title, badge = "需确认", okLabel = "确认执行", rows = [], warning = "" }) {
   const modal = byId("confirm-action-modal");
   const bg = byId("confirm-action-backdrop");
-  if (!modal || !bg) return Promise.resolve(false);
+  if (!authed || !modal || !bg) return Promise.resolve(false);
   if (activeConfirmResolve) closeConfirmModal(false);
   if (byId("confirm-action-title")) byId("confirm-action-title").textContent = title || "确认执行操作";
   if (byId("confirm-action-badge")) byId("confirm-action-badge").textContent = badge;
@@ -2365,7 +2818,7 @@ function requestActionConfirm({ title, badge = "需确认", okLabel = "确认执
   }
   modal.hidden = false;
   bg.hidden = false;
-  byId("confirm-action-cancel")?.focus();
+  setDialogFocus(true, "confirm-action-cancel");
   return new Promise(resolve => {
     activeConfirmResolve = resolve;
   });
@@ -2379,107 +2832,54 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && activeConfirmResolve) closeConfirmModal(false);
 });
 
-const V2_MEMBER_CATALOG = [
-  {
-    key: "gpt-6.2-sol",
-    matchIds: ["gpt-6.2-sol", "gpt-6.2", "gpt"],
-    name: "GPT-6.2 Sol",
-    duty: "Leader · 整体规划与终审",
-    provider: "OpenAI",
-    clientLabel: "ChatGPT",
-    poolId: "work_codex",
-    poolLabel: "ChatGPT",
-  },
-  {
-    key: "deepseek-v4.1-flash-1017",
-    matchIds: ["deepseek-v4.1-flash-1017", "deepseek"],
-    name: "DeepSeek v4.1 Flash",
-    duty: "协调员 · 任务组织与跟进",
-    provider: "DeepSeek",
-    clientLabel: "DeepSeek Harness",
-    poolId: "deepseek",
-    poolLabel: "DeepSeek 按量钱包（CNY）",
-  },
-  {
-    key: "gemini-neon",
-    matchIds: ["gemini-neon"],
-    name: "Gemini Neon",
-    duty: "开发执行 · 隔离实现与回归",
-    provider: "Google",
-    clientLabel: "Antigravity",
-    poolId: "gemini",
-    poolLabel: "Gemini 订阅",
-  },
-  {
-    key: "gemini-hydrogen",
-    matchIds: ["gemini-hydrogen"],
-    name: "Gemini Hydrogen",
-    duty: "独立复核 · 只读 QA 核验",
-    provider: "Google",
-    clientLabel: "Antigravity",
-    poolId: "gemini",
-    poolLabel: "Gemini 订阅",
-  },
-  {
-    key: "claude-sonnet-5.5",
-    matchIds: ["claude-sonnet-5.5", "claude"],
-    name: "Claude Sonnet 5.5",
-    duty: "高级顾问 · 按需逐单审批",
-    provider: "Anthropic",
-    clientLabel: "Antigravity",
-    poolId: "claude",
-    poolLabel: "Claude 订阅池（按需审批）",
-  },
-];
+const ORG_STATUS_META = {
+  ONLINE: ["在线", "st-ok"],
+  IDLE: ["在线待命", "st-ok"],
+  BUSY: ["忙碌", "st-run"],
+  SLEEPING: ["休眠", ""],
+  OFFLINE: ["离线", ""],
+  NEEDS_APPROVAL: ["等待授权", "st-warn"],
+  ERROR: ["异常", "st-bad"],
+};
+const ORG_ONLINE_STATES = new Set(["ONLINE", "IDLE", "BUSY", "NEEDS_APPROVAL"]);
 
-const V2_REAL_ONLINE_STATES = new Set(["ACTIVE", "IDLE", "THINKING", "RUNNING_TOOL", "WAITING_APPROVAL", "WAITING_USER"]);
+function collectOrgMembers(groups) {
+  return groups.flatMap(group => [...group.members, ...collectOrgMembers(group.children)]);
+}
 
-function resolveMemberSnapshot(spec) {
-  const cm = cockpitModels.find(m => spec.matchIds.includes(m.model_id));
-  const prof = (v1CachedProfiles?.models || []).find(p => spec.matchIds.includes(p.model_id));
-  const pool = v1CachedPools.find(p => p.pool_id === (prof?.pool || spec.poolId));
-  const isPaused = Boolean(prof?.paused || cm?.live_status === "PAUSED");
-
-  let statusText = "未知";
-  let statusCls = "st-warn";
-  let isOnline = false;
-  let isStandby = false;
-  if (isPaused) {
-    statusText = "已暂停";
-    statusCls = "st-bad";
-  } else if (cm) {
-    const meta = COCKPIT_STATUS_META[cm.live_status];
-    statusText = meta ? meta[0] : (cm.live_status || "未知");
-    statusCls = meta ? meta[1] : "";
-    isOnline = V2_REAL_ONLINE_STATES.has(cm.live_status);
-    isStandby = cm.live_status === "STANDBY";
-  } else if (cockpitOverviewState.loaded) {
-    statusText = "未连接";
-    statusCls = "";
+async function loadOrgOverview() {
+  if (!authed || orgLoading) return;
+  orgLoading = true;
+  try {
+    const data = await api("/api/hub/org");
+    if (authed) orgOverview = { loaded: true, error: "", members: collectOrgMembers(data.groups) };
+  } catch (err) {
+    if (authed) orgOverview = { loaded: false, error: err?.message || "读取组织成员失败", members: [] };
+  } finally {
+    orgLoading = false;
+    if (authed) renderV2Pages();
   }
+}
 
-  const sessionText = cm
-    ? (cm.active_conversation_id ? `已绑定（${cm.active_conversation_id.slice(0, 8)}）` : "未绑定")
-    : (cockpitOverviewState.loaded ? "未绑定" : "未知");
-
-  let poolText = "未知";
-  if (pool) {
-    const ps = HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability;
-    poolText = `${spec.poolLabel} · ${ps}`;
-  }
-
+function resolveMemberSnapshot(member) {
+  const active = member.mcp_binding_active === true && member.status_source === "mcp_heartbeat";
+  const online = ORG_ONLINE_STATES.has(member.status);
+  const [statusText, statusCls] = online && !active ? ["未核验", "st-warn"]
+    : ORG_STATUS_META[member.status] || ["未知", "st-warn"];
+  const pool = v1CachedPools.find(p => p.pool_id === member.pool_id);
+  const poolStatus = pool && (HUMAN_POOL_STATUS[pool.effective_availability]?.[0] || pool.effective_availability);
   return {
-    ...spec,
-    cockpit: cm || null,
-    profile: prof || null,
-    pool: pool || null,
+    ...member,
+    duty: [member.role, member.duties].filter(Boolean).join(" · "),
+    clientLabel: CLIENT_GROUP_TITLES[member.client_kind] || member.client_kind || "未绑定",
     statusText,
     statusCls,
-    isOnline,
-    isStandby,
-    sessionText,
-    poolText,
-    activity: cm?.activity || "暂无实时任务",
+    isOnline: active && online,
+    sessionText: member.mcp_binding_active ? member.session_id
+      : member.mcp_binding_id ? `${member.session_id}（绑定已失效）` : "未绑定",
+    poolText: [member.pool_id, poolStatus].filter(Boolean).join(" · ") || "未知",
+    statusSource: member.status_source === "mcp_heartbeat" ? "MCP 心跳" : "暂无心跳",
+    observedAt: Number.isFinite(member.status_at) ? new Date(member.status_at * 1000).toLocaleString() : "暂无",
   };
 }
 
@@ -2504,16 +2904,24 @@ function buildRealProjectGroups() {
 }
 
 function renderOverviewDashboard() {
+  byId("scope-note").hidden = v1CachedTasks.length < 50 && v1CachedEvents.length < 60;
+  const status = byId("sync-status");
+  const missing = [
+    v1OverviewState.error && "任务与资源池",
+    orgOverview.error && "组织成员",
+    cockpitOverviewState.error && "客户端会话",
+    bridgeSummaryState.error && "历史审批",
+    quotaState.error && "订阅与钱包",
+  ].filter(Boolean);
+  status.hidden = !missing.length;
+  const message = missing.length ? "部分数据不可用：" + missing.join("、") + "。请刷新重试。" : "";
+  if (status.textContent !== message) status.textContent = message;
   const stamp = byId("ov-updated-at");
   if (stamp) {
-    const ts = v1OverviewState.updatedAt || cockpitOverviewState.updatedAt;
+    const ts = v1OverviewState.updatedAt;
     stamp.textContent = ts
-      ? `数据更新时间：${ts.toLocaleTimeString("zh-CN", { hour12: false })}`
-      : (v1OverviewState.error ? `数据同步受阻：${v1OverviewState.error}` : "数据更新时间：待同步");
-  }
-  const envChip = byId("ov-env-chip");
-  if (envChip) {
-    envChip.textContent = `本机控制面 · ${sessionState.role ? sessionState.role.toUpperCase() : "未认证"}`;
+      ? "任务更新于 " + ts.toLocaleTimeString("zh-CN", { hour12: false })
+      : (v1OverviewState.error ? "任务状态未知" : "正在读取任务…");
   }
 
   // 1. Core KPIs — NEVER coerce unknown/unfetched to 0!
@@ -2523,10 +2931,10 @@ function renderOverviewDashboard() {
   };
 
   if (!v1OverviewState.loaded) {
-    setKpi("ov-kpi-running", "ov-kpi-running-sub", "未知", v1OverviewState.error || "尚未获取 V1 任务数据");
+    setKpi("ov-kpi-running", "ov-kpi-running-sub", "未知", v1OverviewState.error ? "暂时无法读取任务" : "尚未获取任务数据");
   } else {
-    const runningCount = v1CachedTasks.filter(t => t.status === "OPEN" && t.active_attempt_id).length;
-    const openCount = v1CachedTasks.filter(t => t.status === "OPEN").length;
+    const runningCount = v1CachedTasks.filter(t => t.status === "OPEN" && !t.dispatch_frozen && t.active_attempt_id).length;
+    const openCount = v1CachedTasks.filter(t => t.status === "OPEN" && !t.active_attempt_id && !t.dispatch_frozen).length;
     const verifiedCount = v1CachedTasks.filter(t => t.status === "VERIFIED").length;
     setKpi(
       "ov-kpi-running",
@@ -2552,15 +2960,15 @@ function renderOverviewDashboard() {
       "ov-kpi-approvals",
       "ov-kpi-approvals-sub",
       totalPending,
-      `V1 待合并 ${v1PendingMerge.length} · 旧桥待决 ${bridgePending.length}`
+      `待合并 ${v1PendingMerge.length} · 历史待决 ${bridgePending.length}`
     );
     if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = String(totalPending);
   } else {
     // At least one approval source failed or returned partial_failure -> NEVER show full 0!
     const knownSubtotal = (v1Ok ? v1PendingMerge.length : 0) + (bridgeOk ? bridgePending.length : 0);
-    const v1Part = v1Ok ? `V1 待合并 ${v1PendingMerge.length}` : "V1 未知";
+    const v1Part = v1Ok ? `待合并 ${v1PendingMerge.length}` : "合并状态未知";
     const bridgePart = bridgeComplete
-      ? `旧桥待决 ${bridgePending.length}`
+      ? `历史待决 ${bridgePending.length}`
       : (bridgeOk ? `旧桥部分待决 ${bridgePending.length}（数据不完整）` : "旧桥不可用（数据不完整）");
     setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "总量未知", `${v1Part} · ${bridgePart}`);
     if (byId("nav-approvals-count")) {
@@ -2568,26 +2976,23 @@ function renderOverviewDashboard() {
     }
   }
 
-  const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
-  if (!cockpitOverviewState.loaded) {
-    setKpi("ov-kpi-online", "ov-kpi-online-sub", "未知", cockpitOverviewState.error || "尚未同步客户端真实心跳");
+  const members = orgOverview.members.map(resolveMemberSnapshot);
+  if (!orgOverview.loaded) {
+    setKpi("ov-kpi-online", "ov-kpi-online-sub", "未知", orgOverview.error || "尚未读取组织成员");
     if (byId("nav-team-online")) byId("nav-team-online").textContent = "?";
   } else {
     const online = members.filter(m => m.isOnline).length;
-    const standby = members.filter(m => m.isStandby).length;
     if (byId("nav-team-online")) byId("nav-team-online").textContent = `${online}/${members.length}`;
-    const subText = online
-      ? `基于真实活跃心跳${standby ? ` · ${standby} 项直连就绪` : ""}`
-      : (standby ? `暂无活跃心跳 · ${standby} 项直连就绪` : "当前无已连接客户端心跳");
+    const subText = online ? "基于有效绑定与 MCP 心跳" : "暂无成员在线";
     setKpi("ov-kpi-online", "ov-kpi-online-sub", `${online} / ${members.length}`, subText);
   }
 
-  if (!v1OverviewState.loaded && !quotaState.loaded) {
-    setKpi("ov-kpi-quota", "ov-kpi-quota-sub", "未知", "尚未读取额度池与现金池门禁");
+  if (!v1OverviewState.loaded || !v1CachedPools.length) {
+    setKpi("ov-kpi-quota", "ov-kpi-quota-sub", "未知", "未取得资源池状态");
   } else {
     const avail = v1CachedPools.filter(p => p.effective_availability === "AVAILABLE").length;
     const unknownOrBlocked = v1CachedPools.filter(p => p.effective_availability !== "AVAILABLE").length;
-    const label = avail > 0 && unknownOrBlocked === 0 ? "正常可用" : avail > 0 ? "部分可用" : "待核验 / 阻断";
+    const label = avail > 0 && unknownOrBlocked === 0 ? "全部可用" : avail > 0 ? "部分可用" : "暂无可用池";
     setKpi(
       "ov-kpi-quota",
       "ov-kpi-quota-sub",
@@ -2596,116 +3001,52 @@ function renderOverviewDashboard() {
     );
   }
 
-  // 2. Project Overview
-  const projBox = byId("ov-projects-grid");
-  if (projBox) {
-    if (!v1OverviewState.loaded) {
-      projBox.replaceChildren(el("p", "尚未读取真实任务数据，项目进展当前为「未知」。", "muted"));
-    } else {
-      const groups = buildRealProjectGroups();
-      projBox.replaceChildren(...groups.map(g => {
-        const openCnt = g.tasks.filter(t => t.status === "OPEN").length;
-        const verCnt = g.tasks.filter(t => t.status === "VERIFIED").length;
-        const mergedCnt = g.tasks.filter(t => t.status === "MERGED").length;
-        const frozenCnt = g.tasks.filter(t => t.dispatch_frozen).length;
-        const card = el("article", undefined, "v2-proj-card");
-        const top = el("div", "", "v2-proj-top");
-        top.append(
-          el("strong", g.label, "v2-proj-name"),
-          el("span", g.tasks.length ? `${g.tasks.length} 项任务` : "暂无任务", g.tasks.length ? "pill st-rev" : "pill")
-        );
-        const meta = el("div", "", "v2-proj-meta");
-        meta.append(
-          (() => { const d = el("div"); d.append(el("span", "仓库标识"), document.createTextNode(g.repoRef)); return d; })(),
-          (() => { const d = el("div"); d.append(el("span", "当前阶段 / 里程碑"), document.createTextNode("未知（待接入项目接口）")); return d; })(),
-          (() => { const d = el("div"); d.append(el("span", "任务进展"), document.createTextNode(`待处理 ${openCnt} · 已过测 ${verCnt} · 已合并 ${mergedCnt}`)); return d; })(),
-          (() => { const d = el("div"); d.append(el("span", "当前阻塞"), document.createTextNode(frozenCnt ? `${frozenCnt} 项冻结任务` : "无已知阻塞")); return d; })()
-        );
-        card.append(top, meta);
-        card.addEventListener("click", () => {
-          switchWorkspaceView("projects");
-          showProjectDetail(g);
-        });
-        return card;
-      }));
-    }
-  }
-
-  // 3. Team Members (5 Real AI Members) + Separate Execution Capabilities Strip
+  renderProjectList(byId("ov-projects-grid"), true);
   const memBox = byId("ov-members-grid");
-  if (memBox) {
-    memBox.replaceChildren(...members.map(m => {
-      const card = el("article", undefined, "v2-member-card");
-      const head = el("div", "", "v2-member-head");
-      const titleWrap = el("div");
-      titleWrap.append(el("div", m.name, "v2-member-name"), el("div", m.duty, "v2-member-duty"));
-      head.append(titleWrap, el("span", m.statusText, `pill ${m.statusCls}`));
-      const kv = el("div", "", "v2-member-kv");
-      for (const [k, v] of [
-        ["真实客户端", m.clientLabel],
-        ["会话绑定", m.sessionText],
-        ["额度池", m.poolText],
-      ]) {
-        const row = el("div");
-        row.append(el("span", k), el("strong", v));
-        kv.append(row);
-      }
-      card.append(head, kv);
-      return card;
-    }));
-  }
+  if (!members.length) {
+    const label = orgOverview.loaded ? "暂无已注册成员" : (orgOverview.error || "正在读取组织成员");
+    memBox.replaceChildren(el("p", label, "muted"));
+  } else memBox.replaceChildren(...members.map(m => {
+    const row = el("div", undefined, "member-row");
+    const copy = el("div");
+    copy.append(el("strong", m.name, "v2-member-name"), el("div", m.duty, "v2-member-duty"));
+    row.append(memberMark(m), copy, el("span", m.statusText, "pill " + m.statusCls));
+    return row;
+  }));
 
-  const capStrip = byId("ov-capabilities-strip");
-  if (capStrip) {
-    const caps = [
-      ["Codex CLI（codex_cli_exec）", v1CachedCapabilities?.entrypoints?.codex_cli_exec ? "已接入 · 独立于桌面会话" : "执行能力"],
-      ["本地终端 / Git Worktree", "只读与隔离执行"],
-      ["MCP 统一通道", "8770 作用域令牌"],
-    ];
-    capStrip.replaceChildren(...caps.map(([name, desc]) => el("span", `${name} · ${desc}`, "pill")));
+  const items = [];
+  function addTodo(id, title, context, badge, tone, action) {
+    const li = el("li");
+    const btn = actionButton(id, "v2-list-item", action);
+    const left = el("span");
+    left.append(el("strong", title), el("span", context, "muted"));
+    btn.append(left, el("span", badge, "pill " + tone));
+    li.append(btn);
+    items.push(li);
   }
-
-  // 4. Owner Pending Todo + Recent Key Events
-  const todoBox = byId("ov-todo-list");
-  if (todoBox) {
-    const items = [];
-    for (const t of v1PendingMerge) {
-      const li = el("li", undefined, "v2-list-item");
-      const left = el("div");
-      left.append(el("strong", t.objective), el("div", `已通过自动测试 · SHA ${(t.verified_commit_sha || "").slice(0, 8) || "未知"}`, "muted"));
-      li.append(left, el("span", "待批准合并", "pill st-ok"));
-      li.addEventListener("click", () => {
+  const blocked = v1CachedPools.filter(p => p.effective_availability !== "AVAILABLE");
+  if (blocked.length) {
+    addTodo("quota", blocked.length + " 个资源池需核对",
+      blocked.map(p => HUMAN_POOL_NAMES[p.pool_id] || p.pool_id).join("、"),
+      "查看额度", "st-warn", () => switchWorkspaceView("quota"));
+  }
+  for (const t of v1PendingMerge) {
+    addTodo(t.task_id, t.objective, "验证通过 · " + (t.verified_commit_sha?.slice(0, 8) || "版本未知"),
+      "待批准合并", "st-rev", () => {
         selectV1Task(t);
         switchWorkspaceView("approvals");
       });
-      items.push(li);
-    }
-    for (const bt of bridgePending) {
-      const li = el("li", undefined, "v2-list-item");
-      const left = el("div");
-      left.append(el("strong", bt.objective || bt.task_id), el("div", `历史桥 ${bt.bridge_label || bt.bridge || ""}`, "muted"));
-      li.append(left, el("span", statusMeta(bt.status)[0], `pill ${statusMeta(bt.status)[1]}`));
-      li.addEventListener("click", () => switchWorkspaceView("bridge"));
-      items.push(li);
-    }
-    const unknownPools = v1CachedPools.filter(p => p.effective_availability === "UNKNOWN" || p.effective_availability === "EXHAUSTED");
-    if (unknownPools.length) {
-      const li = el("li", undefined, "v2-list-item");
-      const left = el("div");
-      left.append(
-        el("strong", `${unknownPools.length} 个资源池额度未知或受阻`),
-        el("div", unknownPools.map(p => HUMAN_POOL_NAMES[p.pool_id] || p.pool_id).join("、"), "muted")
-      );
-      li.append(left, el("span", "门禁阻断", "pill st-warn"));
-      li.addEventListener("click", () => switchWorkspaceView("quota"));
-      items.push(li);
-    }
-    if (!items.length) {
-      todoBox.replaceChildren(el("li", v1OverviewState.loaded ? "当前暂无需要 Owner 立即处理的审批事项。" : "等待同步审批与任务状态…", "muted"));
-    } else {
-      todoBox.replaceChildren(...items.slice(0, 6));
-    }
   }
+  for (const t of bridgePending) {
+    const [label, cls] = statusMeta(t.status);
+    addTodo([t.bridge, t.task_id].join(":"), t.objective || t.task_id, t.bridge_label || "历史通道",
+      label, cls, () => switchWorkspaceView("bridge"));
+  }
+  if (!items.length) {
+    const empty = v1Ok && bridgeComplete ? "暂无待处理事项" : "数据不完整，待办总数未知";
+    items.push(el("li", empty, "muted empty-state"));
+  }
+  updateList(byId("ov-todo-list"), items.slice(0, 5));
 
   const evBox = byId("ov-recent-events");
   if (evBox) {
@@ -2714,10 +3055,12 @@ function renderOverviewDashboard() {
     } else if (!v1CachedEvents.length) {
       evBox.replaceChildren(el("li", "暂无平台任务事件记录。", "muted"));
     } else {
-      evBox.replaceChildren(...v1CachedEvents.slice(0, 8).map(ev => {
+      evBox.replaceChildren(...v1CachedEvents.slice(-5).reverse().map(ev => {
         const li = el("li");
         const label = HUMAN_EVENT_LABELS[ev.event_type] || ev.event_type;
-        const when = ev.created_at ? new Date(ev.created_at).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+        const when = ev.created_at ? new Date(ev.created_at).toLocaleString("zh-CN", {
+          month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+        }) : "时间未知";
         li.append(
           el("div", `${label}${ev.source ? ` · ${NAMES[ev.source] || ev.source}` : ""}`),
           el("div", `${when}${ev.task_id ? ` · 任务 ${ev.task_id.slice(0, 8)}` : ""}`, "muted")
@@ -2728,80 +3071,128 @@ function renderOverviewDashboard() {
   }
 }
 
+function memberMark(member) {
+  const mark = el("span", undefined, "member-mark");
+  mark.dataset.provider = member.provider;
+  const name = (member.name || "").trim();
+  mark.textContent = (member.provider === "Google" ? name.split(" ").at(-1)[0] : name[0]) || "?";
+  mark.setAttribute("aria-hidden", "true");
+  return mark;
+}
+
+// Each segment denotes a task state, not a guessed percentage of roadmap completion.
+function projectBreakdown(tasks) {
+  const track = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  track.setAttribute("viewBox", "0 0 " + (tasks.length || 1) + " 1");
+  track.setAttribute("preserveAspectRatio", "none");
+  track.setAttribute("aria-hidden", "true");
+  track.classList.add("project-track");
+  const labels = el("span", undefined, "project-states");
+  let offset = 0;
+  for (const [state, label] of [["MERGED", "已合并"], ["VERIFIED", "已验证"], ["OPEN", "待处理"], ["OTHER", "其他"]]) {
+    const count = state === "OTHER" ? tasks.length - offset : tasks.filter(t => t.status === state).length;
+    if (!count) continue;
+    const part = document.createElementNS(track.namespaceURI, "rect");
+    part.setAttribute("class", "state-" + state);
+    part.setAttribute("width", String(count));
+    part.setAttribute("x", String(offset));
+    part.setAttribute("height", "1");
+    track.append(part);
+    offset += count;
+    labels.append(el("span", label + " " + count, "state-" + state));
+  }
+  return [track, labels];
+}
+
+function renderProjectList(box, compact) {
+  if (!v1OverviewState.loaded) {
+    updateList(box, [el("p", "项目进展未知", "muted")]);
+    return;
+  }
+  const groups = buildRealProjectGroups();
+  const visible = compact ? groups.slice(0, 4) : groups;
+  updateList(box, visible.map(group => {
+    const card = actionButton(group.repoRef, "v2-proj-card", () => {
+      if (compact) switchWorkspaceView("projects");
+      showProjectDetail(group);
+      byId("proj-detail-close")?.focus();
+    });
+    const top = el("span", undefined, "v2-proj-top");
+    const total = group.tasks.length;
+    const frozen = group.tasks.filter(t => t.dispatch_frozen).length;
+    top.append(el("strong", group.label, "v2-proj-name"),
+      el("span", total ? total + " 项任务" : "暂无任务", "muted"));
+    card.append(top);
+    if (!compact) card.append(el("span", group.repoRef, "muted"));
+    if (total) card.append(...projectBreakdown(group.tasks));
+    if (frozen) card.append(el("span", frozen + " 项任务已冻结", "pill st-warn"));
+    return card;
+  }));
+}
+
+let detailRepo = "";
 function showProjectDetail(group) {
+  detailRepo = group.repoRef;
   const panel = byId("proj-detail-panel");
   if (!panel) return;
   panel.hidden = false;
   if (byId("proj-detail-title")) byId("proj-detail-title").textContent = `${group.label}（${group.repoRef}）`;
-  if (byId("proj-detail-meta")) byId("proj-detail-meta").textContent = `真实关联任务 ${group.tasks.length} 项 · 里程碑/文档：暂无数据`;
+  if (byId("proj-detail-meta")) byId("proj-detail-meta").textContent = `关联任务 ${group.tasks.length} 项`;
   const box = byId("proj-detail-tasks");
   if (box) {
     if (!group.tasks.length) {
       box.replaceChildren(el("p", "该项目下暂无真实任务记录。", "muted"));
     } else {
-      box.replaceChildren(...group.tasks.map(t => {
-        const row = el("div", undefined, "task-row");
-        const [stLabel, stCls] = HUMAN_TASK_STATUS[t.status] || [t.status, ""];
-        row.append(el("strong", t.objective), el("span", stLabel, `pill ${stCls}`));
-        row.addEventListener("click", () => {
+      updateList(box, group.tasks.map(t => {
+        const row = actionButton(t.task_id, "task-row", () => {
           selectV1Task(t);
           switchWorkspaceView("v1");
+          byId("v1-selected-detail").scrollIntoView({ block: "center" });
         });
+        const [stLabel, stCls] = HUMAN_TASK_STATUS[t.status] || [t.status, ""];
+        row.append(el("strong", t.objective), el("span", stLabel, "pill " + stCls));
         return row;
       }));
     }
   }
 }
 byId("proj-detail-close")?.addEventListener("click", () => {
-  if (byId("proj-detail-panel")) byId("proj-detail-panel").hidden = true;
+  byId("proj-detail-panel").hidden = true;
+  const items = byId("proj-cards-grid").querySelectorAll("button");
+  [...items].find(item => item.dataset.focusKey === detailRepo)?.focus();
+  detailRepo = "";
 });
 
 function renderProjectsPage() {
-  const box = byId("proj-cards-grid");
-  if (!box) return;
-  if (!v1OverviewState.loaded) {
-    box.replaceChildren(el("p", "尚未读取任务数据，项目列表当前为「未知」。", "muted"));
-    return;
+  renderProjectList(byId("proj-cards-grid"), false);
+  if (detailRepo && v1OverviewState.loaded) {
+    const group = buildRealProjectGroups().find(g => g.repoRef === detailRepo);
+    if (group) showProjectDetail(group);
+    else byId("proj-detail-panel").hidden = true;
   }
-  const groups = buildRealProjectGroups();
-  box.replaceChildren(...groups.map(g => {
-    const openCnt = g.tasks.filter(t => t.status === "OPEN").length;
-    const verCnt = g.tasks.filter(t => t.status === "VERIFIED").length;
-    const mergedCnt = g.tasks.filter(t => t.status === "MERGED").length;
-    const card = el("article", undefined, "v2-proj-card");
-    const top = el("div", "", "v2-proj-top");
-    top.append(el("strong", g.label, "v2-proj-name"), el("span", `${g.tasks.length} 项任务`, "pill st-rev"));
-    const meta = el("div", "", "v2-proj-meta");
-    meta.append(
-      (() => { const d = el("div"); d.append(el("span", "仓库标识"), document.createTextNode(g.repoRef)); return d; })(),
-      (() => { const d = el("div"); d.append(el("span", "里程碑与文档"), document.createTextNode("暂无数据")); return d; })(),
-      (() => { const d = el("div"); d.append(el("span", "任务状态"), document.createTextNode(`待处理 ${openCnt} / 已过测 ${verCnt} / 已合并 ${mergedCnt}`)); return d; })(),
-      (() => { const d = el("div"); d.append(el("span", "点击操作"), document.createTextNode("只读查看任务明细")); return d; })()
-    );
-    card.append(top, meta);
-    card.addEventListener("click", () => showProjectDetail(g));
-    return card;
-  }));
 }
 
 function renderTeamPage() {
   const box = byId("team-members-grid");
   if (box) {
-    const members = V2_MEMBER_CATALOG.map(resolveMemberSnapshot);
-    box.replaceChildren(...members.map(m => {
+    const members = orgOverview.members.map(resolveMemberSnapshot);
+    box.replaceChildren(...(members.length ? [] : [
+      el("p", orgOverview.error || (orgOverview.loaded ? "暂无已注册成员" : "正在读取组织成员"), "muted"),
+    ]), ...members.map(m => {
       const card = el("article", undefined, "v2-member-card");
       const head = el("div", "", "v2-member-head");
       const tw = el("div");
       tw.append(el("div", m.name, "v2-member-name"), el("div", m.duty, "v2-member-duty"));
-      head.append(tw, el("span", m.statusText, `pill ${m.statusCls}`));
+      head.append(memberMark(m), tw, el("span", m.statusText, `pill ${m.statusCls}`));
       const kv = el("div", "", "v2-member-kv");
       for (const [k, v] of [
-        ["模型标识", m.profile?.model_id || m.key],
-        ["Provider", m.provider],
+        ["模型标识", m.model],
+        ["服务商", m.provider],
         ["真实客户端", m.clientLabel],
         ["会话绑定", m.sessionText],
         ["额度池", m.poolText],
-        ["当前动态", m.activity],
+        ["状态来源", m.statusSource],
+        ["观测时间", m.observedAt],
       ]) {
         const row = el("div");
         row.append(el("span", k), el("strong", v));
@@ -2871,12 +3262,14 @@ function renderApprovalsPage() {
       el("strong", `待批准合并：${t.objective}`),
       el("div", `任务 ${t.task_id.slice(0, 8)} · Commit ${(t.verified_commit_sha || "未知").slice(0, 10)} · 证据 ${t.verified_evidence_ref || "未知"}`, "muted")
     );
-    const btn = el("button", "载入下方合并审批表", "btn-subtle btn-sm");
+    const btn = el("button", "查看合并审批", "btn-subtle btn-sm");
+    btn.dataset.focusKey = t.task_id;
     btn.type = "button";
     btn.addEventListener("click", () => {
       selectV1Task(t);
       const formBox = byId("v1-owner-approval-box");
-      if (formBox) { formBox.open = true; formBox.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      if (formBox) { formBox.open = true; formBox.scrollIntoView({ block: "center" }); }
+      byId("v1-owner-token").focus({ preventScroll: true });
     });
     card.append(info, btn);
     cards.push(card);
@@ -2888,7 +3281,8 @@ function renderApprovalsPage() {
       el("strong", `历史桥待决：${bt.objective || bt.task_id}`),
       el("div", `${bt.bridge_label || bt.bridge || "桥队列"} · 状态：${statusMeta(bt.status)[0]}`, "muted")
     );
-    const btn = el("button", "前往运行与审计查看", "btn-subtle btn-sm");
+    const btn = el("button", "查看历史任务", "btn-subtle btn-sm");
+    btn.dataset.focusKey = [bt.bridge, bt.task_id].join(":");
     btn.type = "button";
     btn.addEventListener("click", () => switchWorkspaceView("bridge"));
     card.append(info, btn);
@@ -2897,7 +3291,7 @@ function renderApprovalsPage() {
   if (!cards.length) {
     box.replaceChildren(el("p", "当前暂无待 Owner 审批事项。", "muted"));
   } else {
-    box.replaceChildren(...cards);
+    updateList(box, cards);
   }
 }
 
@@ -2933,6 +3327,7 @@ function renderSettingsPage() {
 }
 
 function renderV2Pages() {
+  if (!authed) return;
   renderOverviewDashboard();
   renderProjectsPage();
   renderTeamPage();
@@ -2984,13 +3379,58 @@ function renderDeepSeekSettingsStatus(data) {
   }
 }
 
+let dsReadVersion = 0, dsExpiryTimer;
 async function loadDeepSeekSettings() {
   if (!authed) return;
+  const version = ++dsReadVersion;
+  clearTimeout(dsExpiryTimer);
+  const query = byId("v2-ds-query"), wake = byId("v2-ds-wake");
+  const statement = byId("v2-ds-owner");
+  statement.textContent = "";
+  query.textContent = "钱包来源待核验";
+  wake.textContent = "自动唤醒待检查";
+  const budget = byId("v2-ds-budget");
+  if (budget) budget.textContent = "钱包预算待核验";
   try {
     const data = await api("/api/v1/engine/settings/deepseek-quota");
+    if (!authed || version !== dsReadVersion) return;
+    const evidence = data.wallet_query || {};
+    const remaining = evidence.expires_at * 1000 - Date.now();
+    if (evidence.code === "CURRENT" && remaining > 0 && Number.isFinite(evidence.balance_cny)) {
+      query.textContent = "当前查询密钥已核验 · 钱包余额 ¥" + evidence.balance_cny.toFixed(2) +
+        (evidence.availability === "EXHAUSTED" ? " · 暂不可用" : "");
+      statement.textContent = data.owner_confirmed
+        ? "Owner 已声明本次钱包与登录账户一致 · 换号请手动撤销，执行身份仍待核验"
+        : "Owner 尚未确认本次钱包 · 可在本机运行 scripts/deepseek_wallet.py";
+      dsExpiryTimer = setTimeout(() => {
+        if (version === dsReadVersion) statement.textContent = "";
+        if (version === dsReadVersion) query.textContent = "余额已过期，请刷新";
+      }, remaining);
+    } else {
+      query.textContent = ({KEY_MISSING:"尚未配置余额查询密钥", KEY_CHANGED:"密钥已变更，请重新查询余额",
+        REFRESH_REQUIRED:"旧记录未绑定查询密钥，请刷新", QUOTA_EXPIRED:"余额已过期，请刷新",
+        CURRENT:"余额已过期，请刷新"})[evidence.code] || "当前密钥的余额未核验，请刷新";
+    }
+    const reasons = {ADAPTER_MISSING:"未接入执行器", ROUTE_DISABLED:"派单开关未开启",
+      CLIENT_MISSING:"未找到 Harness", BUDGET_GATE_REQUIRED:"缺少预算门禁",
+      ACCOUNT_UNVERIFIED:"Harness 登录账户与查询钱包尚未核验为同一账户",
+      EXECUTION_ADMISSION_REQUIRED:"受控执行器未接入"};
+    wake.textContent = data.wake_blockers?.length
+      ? "自动唤醒已暂停 · " + data.wake_blockers.map(code => reasons[code] || code).join("；")
+      : "自动唤醒仍需派单时核验额度和授权";
+    const wallet = data.wallet_budget;
+    if (budget && wallet && wallet.task_cap === null && Number.isFinite(wallet.daily_cap)) {
+      budget.textContent = "不设单次上限 · 每日派单预算 ¥" + wallet.daily_cap.toFixed(2) +
+        "（UTC） · 按预估费用准入，实际扣费可能超过预算";
+    }
     renderDeepSeekSettingsStatus(data);
   } catch (err) {
-    if (authed) setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");
+    if (authed && version === dsReadVersion) {
+      renderDeepSeekSettingsStatus(null);
+      query.textContent = "暂时无法核验余额来源";
+      wake.textContent = "自动唤醒状态未知";
+      setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");
+    }
   }
 }
 
@@ -3009,6 +3449,7 @@ async function saveDeepSeekKey() {
     });
     if (input) input.value = "";
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     const col = res?.collect || {};
     if (col.ok) {
       setDeepSeekFeedback(`已保存并同步余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
@@ -3040,6 +3481,7 @@ byId("v2-ds-key-refresh-btn")?.addEventListener("click", async () => {
       body: {},
     });
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     const col = res?.collect || {};
     if (col.ok) {
       setDeepSeekFeedback(`已刷新余额：¥${col.target_total ?? "未知"} (${col.target_currency || "CNY"})`, "ok");
@@ -3070,6 +3512,7 @@ byId("v2-ds-key-clear-btn")?.addEventListener("click", async () => {
     const input = byId("v2-ds-api-key-input");
     if (input) input.value = "";
     renderDeepSeekSettingsStatus(res);
+    void loadDeepSeekSettings();
     setDeepSeekFeedback(res.configured ? `已清除本机保存的 Key；当前回退环境变量 ${res.masked_key}` : "已清除本机保存的 DeepSeek Key。", "ok");
     void loadQuotaCenter();
     void loadV1Overview();

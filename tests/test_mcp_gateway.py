@@ -39,8 +39,9 @@ class McpGatewayTest(unittest.TestCase):
         self.addCleanup(listener.close)
         listener.bind(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
+        self.app = build_app(root, Config(mode="bridge"), port=self.port)
         server = uvicorn.Server(uvicorn.Config(
-            build_app(root, Config(mode="bridge"), port=self.port), log_level="error",
+            self.app, log_level="error",
             access_log=False,
         ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
@@ -97,10 +98,10 @@ class McpGatewayTest(unittest.TestCase):
                 }})
                 self.assertEqual(created["status"], "queued")
                 task_id = created["task_id"]
-                claimed = await self.call(codex, "claim_task")
-                run_id = claimed["run_id"]
-                self.assertEqual(claimed["task"]["task_id"], task_id)
-                self.assertEqual(await self.call(codex, "claim_task"), {"claimed": False})
+                for args in ({"task_id": task_id}, {}):
+                    self.assertTrue((await codex.call_tool("claim_task", args)).is_error)
+                store = self.app.state.store
+                _task, run_id = store.claim("codex", 60, runner="bridge", task_id=task_id)
 
                 pending = await self.call(codex, "request_decision", {
                     "task_id": task_id, "run_id": run_id,
@@ -111,9 +112,11 @@ class McpGatewayTest(unittest.TestCase):
                     "task_id": task_id, "request_id": pending["pending_decision"]["request_id"],
                     "answer": "Use marker B",
                 })
-                resumed = await self.call(codex, "claim_task")
-                self.assertNotEqual(resumed["run_id"], run_id)
-                self.assertEqual(resumed["task"]["decisions"][0]["answer"], "Use marker B")
+                self.assertTrue((await codex.call_tool("claim_task", {})).is_error)
+                resumed_task, resumed_run = store.claim("codex", 60, runner="bridge", task_id=task_id)
+                resumed = {"run_id": resumed_run}
+                self.assertNotEqual(resumed_run, run_id)
+                self.assertEqual(resumed_task["decisions"][0]["answer"], "Use marker B")
                 body = {
                     "task_id": task_id, "run_id": resumed["run_id"], "summary": "Marker B processed",
                     "findings": [{"criterion": "Check report submission", "result": "passed",

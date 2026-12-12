@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
-import secrets
 import subprocess
 import tempfile
 import threading
@@ -20,7 +20,8 @@ from starlette.routing import Route
 from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
-from .engine import V1ControlEngine
+from .engine import EngineError, V1ControlEngine
+from . import team_plan
 from .quota_collector import (
     DEEPSEEK_API_KEY_ENV,
     DEEPSEEK_BALANCE_URL,
@@ -29,6 +30,8 @@ from .quota_collector import (
     DEEPSEEK_EXPECTED_PROVIDER,
     DEEPSEEK_POOL_ID,
     collect_and_write_deepseek_observation,
+    _wallet_tag,
+    wallet_query_status,
     fetch_deepseek_balance_http,
 )
 
@@ -47,6 +50,7 @@ class V1TaskCreateInput(StrictModel):
 
 
 class V1DispatchInput(StrictModel):
+    selection: team_plan.Selection | None = None
     task_id: str = Field(min_length=1, max_length=64)
     model: str = Field(default="gemini-neon", min_length=1, max_length=64)
     effort: str | None = Field(default=None, max_length=32)
@@ -60,6 +64,7 @@ class V1DispatchInput(StrictModel):
 
 
 class V1QaDispatchInput(StrictModel):
+    selection: team_plan.Selection | None = None
     task_id: str = Field(min_length=1, max_length=64)
     target_commit_sha: str | None = Field(default=None, max_length=64)
     model: str = Field(default="gemini-hydrogen", min_length=1, max_length=64)
@@ -108,7 +113,14 @@ class V1ReasonInput(StrictModel):
     reason: ShortText
 
 
+class V1ReopenInput(V1ReasonInput):
+    attempt_id: str | None = Field(default=None, min_length=1, max_length=64)
+    commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class V1ParamEvidenceInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    session_id: str = Field(min_length=1, max_length=64)
     dispatch_id: str = Field(min_length=1, max_length=128)
     observed_model: str | None = Field(default=None, max_length=128)
     observed_effort: str | None = Field(default=None, max_length=64)
@@ -157,6 +169,10 @@ class V1HandoffResumeInput(StrictModel):
     to_session_id: str | None = Field(default=None, max_length=64)
     to_external_session_ref: str = Field(default="", max_length=256)
     require_new_session: bool = True
+
+
+class WalletConfirmation(StrictModel):
+    challenge: str = Field(pattern="^[a-f0-9]{32}$")
 
 
 class V1DeepSeekKeyInput(StrictModel):
@@ -258,32 +274,17 @@ def build_v1_engine_routes(
     resolve_auth: Callable[[Request], tuple[str, Any]],
     owner_only: Callable[[str, Any], None],
     idem_regex,
-    owner_token: str | None = None,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
     deepseek_adapter=None,
 ) -> list[Route]:
-    def require_owner(bearer: str, sess: Any) -> None:
-        owner_only(bearer, sess)
-        if owner_token:
-            _, _, supplied = bearer.partition(" ")
-            if not secrets.compare_digest(supplied, owner_token):
-                raise Problem(403, "Owner 令牌无效")
-
-    def require_settings_auth(r: Request) -> tuple[str, Any]:
+    def require_control_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None:
             if getattr(sess, "role", None) not in ("owner", "leader"):
-                raise Problem(403, "仅限 Owner 或 Leader 会话访问 DeepSeek 设置")
+                raise Problem(403, "This operation requires an Owner or Leader session")
             return bearer, sess
-        scheme, _, supplied = bearer.partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not supplied
-            or not owner_token
-            or not secrets.compare_digest(supplied, owner_token)
-        ):
-            raise Problem(403, "仅限已授权本机会话或 Owner 令牌访问 DeepSeek 设置")
+        owner_only(bearer, sess)
         return bearer, None
 
     default_ds_cred_state = {"lock": threading.Lock(), "generation": 0}
@@ -312,11 +313,12 @@ def build_v1_engine_routes(
         )
 
     async def tasks_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
         if r.method == "GET":
+            resolve_auth(r)
             status_filter = r.query_params.get("status")
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"tasks": engine.list_tasks(status=status_filter, limit=limit)})
+        _, sess = require_control_auth(r)
         body = await payload(r, V1TaskCreateInput)
         actor = sess.role if sess is not None else "owner"
         task = engine.create_task(
@@ -356,11 +358,16 @@ def build_v1_engine_routes(
         )
 
     async def dispatch_endpoint(r: Request):
-        bearer, sess = require_settings_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1DispatchInput)
+        team_plan.check_selection(r, engine, orchestrator, body, "execute")
+        target = engine.profiles.get(body.model)
+        if target and target.pool == "deepseek" and body.workspace_path:
+            if engine.get_task(body.task_id).get("repo_ref"):
+                raise Problem(403, "仓库任务只能使用服务端为本次执行准备的工作区")
         actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_attempt(
             actor=actor,
@@ -373,6 +380,7 @@ def build_v1_engine_routes(
             override_id=body.override_id,
             session_id=body.session_id,
             client_entrypoint=body.client_entrypoint,
+            task_kind=body.selection.kind if body.selection else None,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return JSONResponse(result, status_code=200)
@@ -385,9 +393,17 @@ def build_v1_engine_routes(
         ).strip().startswith("deepseek_harness_")
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
 
-        if is_deepseek and active_dsh_adapter is not None:
+        if is_deepseek and active_dsh_adapter is None:
+            engine.fail_attempt(
+                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                reason="managed DeepSeek adapter unavailable", source="orchestrator",
+            )
+            raise Problem(503, "DeepSeek 派单需要启用受额度门禁管理的执行适配器")
+
+        if is_deepseek:
             task = engine.get_task(body.task_id)
             prepared_wt_path: str | None = None
+            launch_started = False
             try:
                 if orchestrator is not None:
                     wt_info = await asyncio.to_thread(
@@ -435,6 +451,7 @@ def build_v1_engine_routes(
                     else (attempt.get("effort") or body.effort)
                 )
 
+                launch_started = True
                 dsh_res = await asyncio.to_thread(
                     active_dsh_adapter.trigger_attempt,
                     task_id=task["task_id"],
@@ -446,6 +463,7 @@ def build_v1_engine_routes(
                     model_id=attempt["model_id"],
                     effort=resolved_effort,
                     resume_session_id=(body.conversation_id or ""),
+                    session_token=body.session_token,
                     override_id=body.override_id,
                 )
 
@@ -468,7 +486,7 @@ def build_v1_engine_routes(
                     )
                     status_code = (
                         403
-                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED")
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
                         else 409
                     )
                     return JSONResponse(
@@ -535,18 +553,10 @@ def build_v1_engine_routes(
                             },
                             source="deepseek_adapter",
                         )
-                elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN"):
-                    result["report"] = engine.receive_client_report(
-                        task_id=task["task_id"],
+                elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                    engine.hold_uncertain_dispatch(
                         attempt_id=attempt["attempt_id"],
                         dispatch_id=attempt["dispatch_id"],
-                        report_id=report_id,
-                        event_type="PROGRESS",
-                        payload={
-                            "entrypoint": entrypoint,
-                            "outcome": outcome,
-                            "budget_state": dsh_res.get("budget_state") or "",
-                        },
                         source="deepseek_adapter",
                     )
                 else:
@@ -583,7 +593,14 @@ def build_v1_engine_routes(
                     **dsh_res,
                 }
                 return JSONResponse(result, status_code=201)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if launch_started:
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="deepseek_adapter",
+                    )
+                    raise
                 if prepared_wt_path and orchestrator is not None:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,
@@ -624,12 +641,15 @@ def build_v1_engine_routes(
                     attempt=attempt,
                     conversation_id=body.conversation_id,
                     session_id=body.session_id,
-                    session_token=body.session_token,
                 )
                 if bridge_info is not None:
                     result["attempt"] = engine.get_attempt(attempt["attempt_id"])
                     result["bridge_dispatch"] = bridge_info
             except Exception as exc:
+                if isinstance(exc, EngineError) and exc.code in ("DISPATCH_UNCERTAIN", "BRIDGE_UNAVAILABLE"):
+                    engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                                                   source="orchestrator")
+                    raise
                 if prepared_wt_path:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,
@@ -647,11 +667,12 @@ def build_v1_engine_routes(
         return JSONResponse(result, status_code=201)
 
     async def qa_dispatch_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1QaDispatchInput)
+        team_plan.check_selection(r, engine, orchestrator, body, "qa")
         actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_qa_review(
             actor=actor,
@@ -698,7 +719,6 @@ def build_v1_engine_routes(
                     attempt=attempt,
                     conversation_id=body.conversation_id,
                     session_id=body.session_id,
-                    session_token=body.session_token,
                     dispatch_mode="qa_readonly",
                     target_commit_sha=target_sha,
                 )
@@ -706,6 +726,10 @@ def build_v1_engine_routes(
                     result["attempt"] = engine.get_attempt(attempt["attempt_id"])
                     result["bridge_dispatch"] = bridge_info
             except Exception as exc:
+                if isinstance(exc, EngineError) and exc.code in ("DISPATCH_UNCERTAIN", "BRIDGE_UNAVAILABLE"):
+                    engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                                                   source="orchestrator")
+                    raise
                 if prepared_wt_path:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree,
@@ -731,12 +755,17 @@ def build_v1_engine_routes(
 
         return JSONResponse(result, status_code=201)
 
+    def writer_header(r: Request) -> str:
+        token = r.headers.get("x-session-token", "").strip()
+        if not token or r.headers.get("authorization") or r.cookies:
+            raise EngineError(403, "AUTH_FAILED", "仅接受独占派单会话，不接受控制端或普通 Bearer")
+        return token
+
     async def client_report_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        if sess is not None or not bearer:
-            raise Problem(403, "客户端回报入口仅接受已认证 Bridge/Client 令牌")
+        token = writer_header(r)
         body = await payload(r, V1ClientReportInput)
-        res = engine.receive_client_report(
+        res = await asyncio.to_thread(
+            engine.receive_client_report, worktree_manager=getattr(orchestrator, "worktree_manager", None),
             task_id=body.task_id,
             attempt_id=body.attempt_id,
             dispatch_id=body.dispatch_id,
@@ -746,9 +775,11 @@ def build_v1_engine_routes(
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
             session_id=body.session_id,
-            source="bridge_client",
+            source="bridge_client", writer_token=token,
         )
         if orchestrator is not None and res.get("outcome") == "RECORDED":
+            if res.get("returned"):
+                res["rework"] = await orchestrator.rework_once(body.task_id, body.attempt_id)
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,
                 task_id=body.task_id,
@@ -766,9 +797,7 @@ def build_v1_engine_routes(
         return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
 
     async def pool_sync_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        if sess is None and not bearer:
-            raise Problem(401, "未认证")
+        require_control_auth(r)
         pool_id = r.path_params["pool_id"]
         res = engine.sync_pool_from_observations(pool_id)
         status_code = 200 if res.get("synced") else 409
@@ -780,7 +809,7 @@ def build_v1_engine_routes(
             task_id = r.query_params.get("task_id") or None
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
             actor="owner",
@@ -801,7 +830,7 @@ def build_v1_engine_routes(
 
     async def approve_merge_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ApproveMergeInput)
         task = engine.approve_merge(
             actor="owner",
@@ -816,7 +845,7 @@ def build_v1_engine_routes(
 
     async def close_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1CloseTaskInput)
         task = engine.close_task(
             actor="owner",
@@ -827,7 +856,7 @@ def build_v1_engine_routes(
 
     async def unfreeze_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
+        owner_only(bearer, sess)
         body = await payload(r, V1ReasonInput)
         task = engine.unfreeze_task(
             actor="owner",
@@ -838,17 +867,19 @@ def build_v1_engine_routes(
 
     async def reopen_task_endpoint(r: Request):
         bearer, sess = resolve_auth(r)
-        require_owner(bearer, sess)
-        body = await payload(r, V1ReasonInput)
+        owner_only(bearer, sess)
+        body = await payload(r, V1ReopenInput)
         task = engine.reopen_verified_task(
             actor="owner",
+            attempt_id=body.attempt_id,
+            commit_sha=body.commit_sha,
             task_id=r.path_params["task_id"],
             reason=body.reason,
         )
         return JSONResponse(task, status_code=200)
 
     async def reconcile_endpoint(r: Request):
-        resolve_auth(r)
+        require_control_auth(r)
         moved = engine.reconcile_timeouts()
         return JSONResponse({"reconciling": moved})
 
@@ -868,25 +899,26 @@ def build_v1_engine_routes(
         return JSONResponse(engine.get_client_capabilities())
 
     async def param_evidence_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        token = writer_header(r)
         body = await payload(r, V1ParamEvidenceInput)
-        source = "bridge_client" if (sess is None and bearer) else (sess.role if sess is not None else "owner")
         res = engine.record_attempt_param_evidence(
+            task_id=body.task_id, session_id=body.session_id, writer_token=token,
             attempt_id=r.path_params["attempt_id"],
             dispatch_id=body.dispatch_id,
             observed_model=body.observed_model,
             observed_effort=body.observed_effort,
             observed_provider=body.observed_provider,
             evidence_ref=body.evidence_ref,
-            source=source,
+            source="bridge_client",
         )
         return JSONResponse(res, status_code=200)
 
     async def task_handoffs_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
         tid = r.path_params["task_id"]
         if r.method == "GET":
+            resolve_auth(r)
             return JSONResponse({"handoffs": engine.list_handoffs(task_id=tid)})
+        _, sess = require_control_auth(r)
         body = await payload(r, V1HandoffRequestInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.request_handoff(
@@ -934,7 +966,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def handoff_reconcile_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         body = await payload(r, V1HandoffReconcileInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.reconcile_handoff_source(
@@ -949,7 +981,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def handoff_resume_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "handoff resume 必须提供有效的 Idempotency-Key")
@@ -974,7 +1006,7 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=status_code)
 
     async def handoff_cancel_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
+        _, sess = require_control_auth(r)
         body = await payload(r, V1ReasonInput)
         actor = sess.role if sess is not None else "owner"
         res = engine.cancel_handoff(
@@ -1081,14 +1113,65 @@ def build_v1_engine_routes(
         sync_res = engine.sync_pool_from_observations(DEEPSEEK_POOL_ID)
         return _summarize_deepseek_collect(collect_raw, api_key), sync_res
 
+    # Process-local Owner statement only. Never an identity or admission input.
+    def wallet_statement(state, key, wallet):
+        if wallet["code"] != "CURRENT":
+            state.pop("statement", None)
+            return False
+        evidence = (_wallet_tag(engine.collector_secret, key), wallet["expires_at"],
+                    wallet["balance_cny"], wallet["availability"])
+        if state.get("statement") != evidence:
+            state.pop("statement", None)
+        return evidence
+
+    async def wallet_confirmation(r: Request):
+        owner_only(*resolve_auth(r))
+        body = await payload(r, WalletConfirmation) if r.method == "POST" else None
+        state = _get_ds_cred_state(r)
+        headers = {"Cache-Control": "no-store"}
+        with state["lock"]:
+            if r.method == "DELETE":
+                state.pop("statement", None)
+                state.pop("challenge", None)
+                return JSONResponse({"owner_confirmed": False}, headers=headers)
+            key, _ = _resolve_deepseek_key(r)
+            now = engine._now()
+            wallet = wallet_query_status(engine.quota_observations_path, key=key,
+                                         secret=engine.collector_secret, now=now)
+            evidence = wallet_statement(state, key, wallet)
+            if not evidence:
+                state.pop("challenge", None)
+                raise Problem(409, "请先刷新当前钱包余额")
+            if r.method in ("GET", "HEAD"):
+                challenge = secrets.token_hex(16)
+                state["challenge"] = (challenge, evidence, now + 60)
+                return JSONResponse({"challenge": challenge, "masked_key": _mask_api_key(key),
+                                     "wallet": wallet}, headers=headers)
+            pending = state.pop("challenge", None)
+            if not pending or pending[:2] != (body.challenge, evidence) or now >= pending[2]:
+                raise Problem(409, "确认已失效，请重新核对钱包")
+            state["statement"] = evidence
+            return JSONResponse({"owner_confirmed": True, "execution_verified": False,
+                                 "expires_at": evidence[1]}, headers=headers)
+
     async def deepseek_quota_settings_get(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         cred_state = _get_ds_cred_state(r)
         with cred_state["lock"]:
             key, source = _resolve_deepseek_key(r)
             pool = engine.get_pool_state(DEEPSEEK_POOL_ID)
+            wallet = wallet_query_status(engine.quota_observations_path, key=key,
+                                         secret=engine.collector_secret, now=engine._now())
+            wallet_statement(cred_state, key, wallet)
+            confirmed = "statement" in cred_state
+        adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
+        gate = getattr(adapter, "budget_gate", None) or getattr(r.app.state, "gate", None)
         return JSONResponse(
             {
+                "owner_confirmed": confirmed,
+                "wallet_query": wallet,
+                "wake_blockers": list(adapter.wake_blockers()) if adapter else ["ADAPTER_MISSING"],
+                "wallet_budget": gate.budget_view()["pools"][DEEPSEEK_POOL_ID] if gate else None,
                 "configured": key is not None,
                 "masked_key": _mask_api_key(key) if key is not None else None,
                 "source": source,
@@ -1097,7 +1180,7 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_post(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         body = await payload(r, V1DeepSeekKeyInput)
         cleaned_key = _validate_deepseek_api_key(body.api_key)
         key_file = _get_deepseek_key_file(r)
@@ -1109,6 +1192,8 @@ def build_v1_engine_routes(
         cred_state = _get_ds_cred_state(r)
 
         with cred_state["lock"]:
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
             _, err_resp = _try_revoke_deepseek_observation(engine)
@@ -1147,7 +1232,7 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_refresh(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         if engine.quota_observations_path is None or engine.collector_secret is None:
             raise Problem(503, "额度观测路径或签名密钥未初始化")
         balance_url = getattr(r.app.state, "deepseek_balance_url", None) or DEEPSEEK_BALANCE_URL
@@ -1176,6 +1261,8 @@ def build_v1_engine_routes(
                     },
                     status_code=409,
                 )
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             collect_summary, sync_res = _persist_fetched_deepseek(
                 api_key=key,
                 balance_url=balance_url,
@@ -1195,12 +1282,14 @@ def build_v1_engine_routes(
         )
 
     async def deepseek_quota_settings_delete(r: Request):
-        require_settings_auth(r)
+        require_control_auth(r)
         key_file = _get_deepseek_key_file(r)
         balance_url = getattr(r.app.state, "deepseek_balance_url", None) or DEEPSEEK_BALANCE_URL
         cred_state = _get_ds_cred_state(r)
 
         with cred_state["lock"]:
+            cred_state.pop("statement", None)
+            cred_state.pop("challenge", None)
             cred_state["generation"] += 1
             my_gen = cred_state["generation"]
             sync_res, err_resp = _try_revoke_deepseek_observation(engine)
@@ -1234,7 +1323,10 @@ def build_v1_engine_routes(
         return JSONResponse(out, status_code=200)
 
     return [
+        *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/settings/deepseek-quota/confirmation", wallet_confirmation,
+              methods=["GET", "POST", "DELETE"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_get, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_post, methods=["POST"]),
         Route("/api/v1/engine/settings/deepseek-quota/refresh", deepseek_quota_settings_refresh, methods=["POST"]),

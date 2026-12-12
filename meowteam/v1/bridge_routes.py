@@ -32,9 +32,6 @@ class BridgeDispatchInput(StrictModel):
     model: str = Field(default="gemini-neon", min_length=1, max_length=64)
     effort: str = Field(default="high", min_length=1, max_length=32)
     session_id: str = Field(min_length=1, max_length=64)
-    session_token: str = Field(min_length=16, max_length=256)
-    report_url: str = Field(default="http://127.0.0.1:8766/api/v1/bridge/report", max_length=500)
-    session_token_file: str = Field(default="", max_length=500)
     dispatch_mode: str = Field(default="dev", max_length=32)
     target_commit_sha: str = Field(default="", max_length=64)
 
@@ -101,9 +98,6 @@ def build_bridge_v1_routes(
             model=body.model,
             effort=body.effort,
             session_id=body.session_id,
-            session_token=body.session_token,
-            report_url=body.report_url,
-            session_token_file=body.session_token_file,
             dispatch_mode=body.dispatch_mode,
             target_commit_sha=body.target_commit_sha,
         )
@@ -149,13 +143,17 @@ def build_bridge_v1_routes(
 
     async def report(request: Request):
         require_bridge_mode()
+        if request.headers.get("authorization") or request.cookies:
+            raise Problem(403, "控制端凭证不能用于回报")
         session_token = request.headers.get("x-session-token", "").strip()
         if not session_token:
             raise Problem(401, "客户端回报必须携带短期 X-Session-Token")
         body = await payload(request, BridgeReportInput)
         adapter = get_adapter(request)
+        orchestrator = get_orchestrator(request) if get_orchestrator is not None else None
         res = await asyncio.to_thread(
             adapter.receive_report,
+            worktree_manager=getattr(orchestrator, "worktree_manager", None),
             task_id=body.task_id,
             attempt_id=body.attempt_id,
             dispatch_id=body.dispatch_id,
@@ -167,7 +165,6 @@ def build_bridge_v1_routes(
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
         )
-        orchestrator = get_orchestrator(request) if get_orchestrator is not None else None
         if orchestrator is not None and res.get("status") == "RECORDED":
             ver = await asyncio.to_thread(
                 orchestrator.auto_verify_on_submitted,

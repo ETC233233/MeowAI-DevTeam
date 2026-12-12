@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
@@ -32,6 +33,8 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
         enable_deepseek_dispatch: bool = True,
         budget_config: dict | None = None,
         seed_incomplete_launch: bool = False,
+        runner_failure=None,
+        default_runner: bool = False,
     ):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -63,6 +66,8 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
 
         def fake_runner(cmd, **kwargs):
             runner_calls.append({"cmd": list(cmd), "cwd": kwargs.get("cwd")})
+            if runner_failure is not None:
+                raise runner_failure
             out = json.dumps({"event": "completed", "sessionId": "dsh-sess-001"}) + "\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
@@ -125,7 +130,7 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
             budget_gate=adapter_gate,
             dsh_bin="dsh.cmd",
             sessions_dir=sessions_dir,
-            runner=fake_runner,
+            runner=None if default_runner else fake_runner,
         )
 
         hub_app = build_hub(
@@ -181,6 +186,38 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
             },
         )
 
+    def test_default_harness_is_closed_even_with_funded_wallet(self) -> None:
+        _root, work, obs, app, hub, _calls = self._setup_hub(default_runner=True)
+        self._seed_deepseek_cny(obs, "50.00")
+        task = hub.post("/api/v1/engine/tasks", json={"objective": "Default transport exercise"},
+                        headers=self._owner_headers()).json()
+        response = hub.post("/api/v1/engine/dispatch",
+                            json={"task_id": task["task_id"], "model": "deepseek", "workspace_path": str(work)},
+                            headers=self._owner_headers("dsh-closed-01"))
+        self.assertEqual((response.status_code, response.json().get("code")), (403, "EXECUTION_ADMISSION_REQUIRED"))
+        self.assertEqual(app.state.gate.list_active_reservations(), [])
+
+    def test_uncertain_send_preserves_original_attempt_and_budget(self) -> None:
+        _root, work, obs, app, hub, calls = self._setup_hub(
+            runner_failure=subprocess.TimeoutExpired("fixture-runner", 1),
+        )
+        self._seed_deepseek_cny(obs, "50.00")
+        task = hub.post("/api/v1/engine/tasks", json={"objective": "Uncertain transport exercise"},
+                        headers=self._owner_headers()).json()
+        body = {"task_id": task["task_id"], "model": "deepseek", "workspace_path": str(work)}
+        def dispatch(key, **extra):
+            return hub.post("/api/v1/engine/dispatch", json={**body, **extra}, headers=self._owner_headers(key))
+
+        first = dispatch("dsh-uncertain-01")
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertEqual(first.json()["attempt"]["status"], "RECONCILING")
+        hold = app.state.gate.list_active_reservations()
+        self.assertEqual([row["execution_id"] for row in hold], ["dsh-uncertain-01"])
+        self.assertEqual(dispatch("dsh-uncertain-01").status_code, 200)
+        self.assertEqual(dispatch("dsh-uncertain-02", conversation_id="different-session").status_code, 409)
+        self.assertEqual(app.state.gate.list_active_reservations(), hold)
+        self.assertEqual(len(calls), 1)
+
     def test_default_toggle_disabled_blocks_stage1_route_zero_launches(self) -> None:
         _root, work_dir, obs_path, _hub_app, hub, runner_calls = self._setup_hub(enable_deepseek_dispatch=False)
         self._seed_deepseek_cny(obs_path, "50.00")
@@ -200,7 +237,24 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
         self.assertEqual(res.json()["code"], "ROUTE_NOT_ENABLED_IN_STAGE_1")
         self.assertEqual(len(runner_calls), 0)
 
-    def test_enabled_dispatch_launches_once_idempotent_retry_and_no_fake_commit_sha(self) -> None:
+    def test_repository_task_rejects_caller_selected_workspace_before_launch(self):
+        _root, work, obs, app, hub, calls = self._setup_hub()
+        self._seed_deepseek_cny(obs)
+        task = hub.post("/api/v1/engine/tasks", headers=self._owner_headers(),
+                        json={"objective": "Isolated", "repo_ref": "fixture-repo", "base_sha": "abc1234"}).json()
+        rejected = hub.post("/api/v1/engine/dispatch", headers=self._owner_headers("dsh-unbound-wt"),
+                            json={"task_id": task["task_id"], "model": "deepseek", "workspace_path": str(work)})
+        self.assertEqual(rejected.status_code, 403)
+        self.assertFalse(calls)
+        self.assertEqual(app.state.v1_engine.list_attempts(task_id=task["task_id"]), [])
+        self.assertEqual(app.state.gate.list_active_reservations(), [])
+
+    @patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value={
+        "evidence_found": True, "session_id": "dsh-sess-001", "observed_provider": "deepseek-account",
+        "observed_model": "deepseek-flash", "observed_effort": "low", "observed_cost_cny": 0.05,
+        "evidence_ref": "fixture",
+    })
+    def test_enabled_dispatch_launches_once_idempotent_retry_and_no_fake_commit_sha(self, _receipt) -> None:
         _root, work_dir, obs_path, hub_app, hub, runner_calls = self._setup_hub(enable_deepseek_dispatch=True)
         self._seed_deepseek_cny(obs_path, "50.00")
 

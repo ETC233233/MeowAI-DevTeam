@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from meowteam.v1.codex_adapter import (
     CodexCliAdapter,
@@ -13,6 +14,8 @@ from meowteam.v1.codex_adapter import (
     build_codex_handoff_prompt,
     extract_codex_param_evidence,
 )
+from meowteam.v1.client_capabilities import validate_client_entrypoint
+from meowteam.v1.handoff import evaluate_param_verification
 from meowteam.v1.engine import EngineError, V1ControlEngine
 
 
@@ -422,6 +425,78 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertEqual(len(called), 0)
 
     def test_codex_cli_trigger_param_audit_dedup_and_handoff_effort_switch(self) -> None:
+        self._run_handoff("gpt-6.2-sol")
+
+    def test_sol_to_astra_handoff(self):
+        self._run_handoff("gpt-6.3-astra")
+
+    def test_expired_lease_after_local_reservation_prevents_launch(self):
+        self._enable_codex_pool_in_fixture()
+        task, att = self._create_codex_attempt()
+        adapter = CodexCliAdapter(engine=self.engine, state_store=self.store, codex_exe=Path("codex.exe"),
+                                  sessions_dir=self.sessions_dir, runner=lambda *a, **kw: self.fail("unexpected launch"))
+        reserve = self.store.reserve
+        def expire(**kwargs):
+            result = reserve(**kwargs)
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET lease_expires_at=0 WHERE attempt_id=?", (att["attempt_id"],))
+            return result
+        with patch.object(self.store, "reserve", side_effect=expire):
+            result = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                                             dispatch_id=att["dispatch_id"], prompt="fixture")
+        self.assertEqual(result["gate"]["code"], "ATTEMPT_NOT_LAUNCHABLE")
+        self.assertFalse(result["dispatched"])
+
+    def test_invalid_fallback_graph_is_rejected(self):
+        from meowteam.v1.profiles import DEFAULT_PROFILES_PATH, load_model_profiles
+        path = self.root / "profiles.json"
+        for case in ("duplicate", "unknown", "cycle"):
+            raw = json.loads(DEFAULT_PROFILES_PATH.read_text(encoding="utf-8"))
+            models = raw["models"]
+            if case == "duplicate":
+                models.append(models[0])
+            else:
+                astra = next(m for m in models if m["model_id"] == "gpt-6.3-astra")
+                astra["escalation"] = {"fallback_model_id": "missing" if case == "unknown" else "gpt-6.2-sol"}
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                load_model_profiles(path)
+
+    def test_astra_identity_and_client_contract(self):
+        registry = self.engine.profiles
+        target = registry.get("astra")
+        self.assertEqual(target.model_id, "gpt-6.3-astra")
+        self.assertEqual(target.display_name, "GPT-6.3 Astra")
+        self.assertEqual(registry.get("sol").escalation["fallback_model_id"], target.model_id)
+        old = "gpt-6.2-astra"
+        self.assertIsNone(registry.get(old))
+        for ep in ("chatgpt_desktop_session", "codex_cli_exec"):
+            validate_client_entrypoint(ep, model_id=target.model_id)
+            with self.assertRaisesRegex(ValueError, "UNSUPPORTED_MODEL"):
+                validate_client_entrypoint(ep, model_id=old)
+        for effort in target.supported_efforts:
+            validate_client_entrypoint("codex_cli_exec", model_id=target.model_id, effort=effort)
+        for observed, status in [(old, "MISMATCH"), (target.model_id+"-high", "MATCHED"), (None, "UNKNOWN")]:
+            audit = evaluate_param_verification(requested_model=target.model_id, requested_effort="high",
+                                                observed_model=observed, observed_effort="high")
+            self.assertEqual(audit["status"], status)
+
+    def test_cannot_swap_model_or_effort_on_existing_attempt(self):
+        self._enable_codex_pool_in_fixture()
+        task, att = self._create_codex_attempt()
+        adapter = CodexCliAdapter(engine=self.engine, state_store=self.store, codex_exe=Path("codex.exe"),
+                                  sessions_dir=self.sessions_dir, runner=lambda *a, **kw: self.fail("unexpected launch"))
+        for model, effort in (("gpt-6.3-astra", "medium"), ("gpt-6.2-sol", "high")):
+            res = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                                          dispatch_id=att["dispatch_id"], prompt="test", model_id=model, effort=effort)
+            self.assertEqual(res["gate"]["code"], "ATTEMPT_PARAMETER_MISMATCH")
+        self._create_codex_attempt(dispatch_id="another-launch")
+        self.engine.set_pool_state(pool_id="work_codex", availability="LOW", max_slots=4)
+        gate = adapter.check_quota_gate(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                                        dispatch_id=att["dispatch_id"])
+        self.assertEqual(gate["code"], "SLOT_OCCUPIED")
+
+    def _run_handoff(self, target_model):
         self._enable_codex_pool_in_fixture()
         run_cmds: list[list[str]] = []
         creds_during_spawn: list[int] = []
@@ -519,7 +594,7 @@ class CodexAdapterFixtureTests(unittest.TestCase):
             evidence_refs=[r1["param_evidence"]["evidence_ref"]],
             todos=["以 high 档位确认并提交报告"],
             next_step="确认仓库 SHA base7777 后完成最终报告",
-            requested_model="gpt-6.2-sol",
+            requested_model=target_model,
             requested_effort="high",
             requested_client_entrypoint="codex_cli_exec",
         )
@@ -539,7 +614,7 @@ class CodexAdapterFixtureTests(unittest.TestCase):
             handoff_id=ho_req["handoff"]["handoff_id"],
             dispatch_id="codex-handoff-01",
             confirmed_repo_sha="base7777",
-            model="gpt-6.2-sol",
+            model=target_model,
             effort="high",
             client_entrypoint="codex_cli_exec",
             to_external_session_ref="01999999-aaaa-bbbb-cccc-000000000002",
@@ -553,7 +628,7 @@ class CodexAdapterFixtureTests(unittest.TestCase):
             prompt=build_codex_handoff_prompt(resumed["handoff"]),
             workspace_path=str(self.root),
             entrypoint="codex_cli_exec",
-            model_id="gpt-6.2-sol",
+            model_id=target_model,
             effort="high",
         )
         self.assertEqual(r2["outcome"], "COMPLETED")
@@ -561,6 +636,8 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertNotEqual(r2["thread_id"], r1["thread_id"])
         self.assertEqual(r2["param_verification"]["status"], "MATCHED")
         self.assertEqual(r2["param_evidence"]["observed_effort"], "high")
+        self.assertEqual(r2["param_evidence"]["observed_model"], target_model)
+        self.assertEqual(run_cmds[-1][run_cmds[-1].index("-m")+1], target_model)
 
 
 if __name__ == "__main__":

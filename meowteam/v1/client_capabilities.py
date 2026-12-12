@@ -15,6 +15,10 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from .profiles import ASTRA_ID
+
+OPENAI_CLIENT_MODELS = ("gpt-6.2-sol", ASTRA_ID, "gpt-6-luna")
+
 CAPABILITY_KEYS = (
     "active_wake",
     "resume_session",
@@ -47,7 +51,7 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "chatgpt_desktop_session",
         "client_app": "chatgpt",
         "label": "当前 ChatGPT/Codex 桌面主会话",
-        "supported_models": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"),
+        "supported_models": OPENAI_CLIENT_MODELS,
         "capabilities": {
             "active_wake": {
                 "supported": False,
@@ -67,10 +71,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "codex_cli_exec",
         "client_app": "chatgpt",
         "label": "本地 Codex CLI (codex.exe exec)",
-        "supported_models": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"),
+        "supported_models": OPENAI_CLIENT_MODELS,
         "model_efforts": {
             "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
-            "gpt-6.2-astra": ("low", "medium", "high", "xhigh", "max", "ultra"),
+            ASTRA_ID: ("low", "medium", "high", "xhigh", "max", "ultra"),
             "gpt-6-luna": ("low", "medium", "high", "xhigh", "max"),
         },
         "capabilities": {

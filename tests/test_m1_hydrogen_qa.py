@@ -39,6 +39,14 @@ class _FakeAntigravityApi:
         self.extra_meta_by_conv = dict(extra_meta_by_conv or {})
         self.sent: list[dict] = []
 
+        self.grants = {}  # Only this injected, offline host sees credentials.
+
+    def deliver_report_grant(self, *, token, attempt_id, **binding):
+        if attempt_id in self.grants:
+            raise AssertionError("duplicate private delivery")
+        self.grants[attempt_id] = token
+        return True
+
     def get_conversation_metadata(self, conversation_id: str) -> dict:
         if conversation_id == self.fail_conv:
             raise EngineError(503, "UNAVAILABLE", "Hydrogen conversation unreachable")
@@ -47,6 +55,9 @@ class _FakeAntigravityApi:
             "interactionMode": "INTERACTION_MODE_INTERACTIVE",
             "workspaceUris": ["file:///workspace"],
         }
+        dev = conversation_id.startswith("conv-neon")
+        base.update(verifiedModel="gemini-4-neon-high" if dev else "gemini-4-hydrogen-medium",
+                    verifiedEffort="high" if dev else "medium")
         if conversation_id in self.extra_meta_by_conv:
             base.update(self.extra_meta_by_conv[conversation_id])
         return base
@@ -211,7 +222,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertEqual(d_neon.status_code, 201, d_neon.text)
         neon_att = d_neon.json()["attempt"]
         neon_sess = d_neon.json()["bridge_dispatch"]["session"]
-        neon_tok = d_neon.json()["bridge_dispatch"]["session_token"]
+        neon_tok = self.fake_agy.grants[neon_att["attempt_id"]]
 
         # Neon CANNOT report QA_PASSED (role boundary)
         bad_qa = self.bridge.post(
@@ -277,15 +288,22 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertEqual(r_self_conv.status_code, 403)
         self.assertEqual(r_self_conv.json()["code"], "SELF_REVIEW_FORBIDDEN")
 
-        # 3. Dispatch independent Hydrogen QA review on candidate_sha using Owner audit override
-        ov_qa = self._grant_override(tid)
+        # 3. Re-plan against the verified SHA with a fresh synthetic pool.
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
+        request = dict(task_id=tid, kind="regression_test")
+        preview = self.hub.post("/api/v1/engine/team/preview", json=request, headers=self._owner_headers()).json()
+        self.assertEqual(preview["stage"], "qa")
+        self.assertEqual(preview["sha"], self.candidate_sha)
+        self.assertEqual(preview["blockers"] + preview["runtime"], [])
+        selection = dict(request, revision=preview["revision"], selected_model=preview["model"],
+                         selected_reviewer=preview["reviewer"])
         d_qa = self.hub.post(
             "/api/v1/engine/qa/dispatch",
             json={
                 "task_id": tid,
                 "model": "gemini-hydrogen",
                 "effort": "medium",
-                "override_id": ov_qa,
+                "selection": selection, "target_commit_sha": preview["sha"],
                 "conversation_id": "conv-hydrogen-qa-01",
             },
             headers=self._owner_headers("m1-qa-disp-0001"),
@@ -297,26 +315,24 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         qa_att = qa_body["attempt"]
         qa_sess = qa_body["bridge_dispatch"]["session"]
         self.assertEqual(qa_att["model_id"], "gemini-hydrogen")
-        self.assertEqual(qa_sess["trust_level"], "L2")
-        self.assertIsNone(qa_sess["verified_model"])
-        self.assertIsNone(qa_sess["verified_effort"])
-
-        # Confirm Hydrogen received a strictly read-only prompt with target_commit_sha & session_token_file
+        self.assertEqual(qa_sess["trust_level"], "L3")
+        self.assertEqual(qa_sess["verified_model"], "gemini-hydrogen")
+        self.assertEqual(qa_sess["verified_effort"], "medium")
+        self.assertNotIn("session_token", qa_body["bridge_dispatch"])
         qa_msg = self.fake_agy.sent[-1]
         self.assertEqual(qa_msg["conversation_id"], "conv-hydrogen-qa-01")
         self.assertIn("mode=qa_readonly", qa_msg["content"])
         self.assertIn("STRICTLY READ-ONLY", qa_msg["content"])
         self.assertIn(f"target_commit_sha={self.candidate_sha}", qa_msg["content"])
-        self.assertIn("session_token_file=", qa_msg["content"])
+        self.assertNotIn("session_token_file=", qa_msg["content"])
 
         # Worktree was checked out cleanly at candidate_sha
         qa_wt = Path(qa_body["worktree"]["worktree_path"])
         head_sha = subprocess.run(["git", "-C", str(qa_wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         self.assertEqual(head_sha, self.candidate_sha)
 
-        # Hydrogen reads X-Session-Token from its private session_token_file and cannot forge VERIFIED
-        tok_file = self.wt_root / "session-tokens" / f"{qa_att['attempt_id']}.token"
-        qa_tok = tok_file.read_text(encoding="utf-8").strip()
+        qa_tok = self.fake_agy.grants[qa_att["attempt_id"]]
+        self.assertFalse((self.wt_root / "session-tokens").exists())
         forbid_ver = self.bridge.post(
             "/api/v1/bridge/report",
             json={
@@ -441,7 +457,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att1 = d1["attempt"]
         sess1 = d1["bridge_dispatch"]["session"]
-        tok1 = (self.wt_root / "session-tokens" / f"{att1['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok1 = self.fake_agy.grants[att1["attempt_id"]]
 
         # Transcript has an OLD Hydrogen turn, then THIS dispatch_id ran on Neon -> MUST reject as QA_MODEL_FAMILY_MISMATCH!
         self._write_transcript_records(
@@ -498,8 +514,8 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att2 = d2["attempt"]
         sess2 = d2["bridge_dispatch"]["session"]
-        self.assertEqual(sess2["trust_level"], "L2")
-        tok2 = (self.wt_root / "session-tokens" / f"{att2['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        self.assertEqual(sess2["trust_level"], "L3")
+        tok2 = self.fake_agy.grants[att2["attempt_id"]]
 
         # Transcript has OLD Neon turn (ignored!), then THIS dispatch_id ran on gemini-4-hydrogen-tiered-high
         self._write_transcript_records(
@@ -532,7 +548,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertEqual(mv["requested_effort"], "medium")
         self.assertEqual(mv["observed_effort"], "tiered-high")
         self.assertEqual(mv["observed_model"], "gemini-4-hydrogen-tiered-high")
-        self.assertEqual(mv["session_trust_level"], "L2")  # L2 remains strictly session binding
+        self.assertEqual(mv["session_trust_level"], "L3")  # execution evidence still checked separately
 
         # 4. Exact match (gemini-4-hydrogen-medium for effort=medium) -> family_matched=True, effort_deviation=False!
         t3 = self.hub.post(
@@ -555,7 +571,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att3 = d3["attempt"]
         sess3 = d3["bridge_dispatch"]["session"]
-        tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok3 = self.fake_agy.grants[att3["attempt_id"]]
         # agentapi send-message logs dispatch prompts as SYSTEM_MESSAGE
         self._write_transcript_records(
             "conv-qa-exact-03",
@@ -609,7 +625,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok = self.fake_agy.grants[att["attempt_id"]]
 
         report_payload = {
             "task_id": t["task_id"],
@@ -686,7 +702,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok = self.fake_agy.grants[att["attempt_id"]]
 
         # Transcript has a Hydrogen step with a FUTURE timestamp (> attempt.created_at),
         # BUT only under an OLD dispatch_id (missing current dispatch_id marker!) -> MUST NOT pass!
@@ -737,7 +753,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        direct_headers = self._owner_headers()
+        direct_headers = {"Origin": "http://127.0.0.1:8770", "X-Session-Token": self.fake_agy.grants[att["attempt_id"]]}
 
         # 1. Direct 8770 report with wrong commit_sha -> 409 QA_SHA_MISMATCH
         r_sha = self.hub.post(
@@ -886,7 +902,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att1 = d1["attempt"]
         sess1 = d1["bridge_dispatch"]["session"]
-        tok1 = (self.wt_root / "session-tokens" / f"{att1['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok1 = self.fake_agy.grants[att1["attempt_id"]]
 
         # Transcript has an OLD Hydrogen turn, then THIS dispatch_id ran on Neon -> MUST reject as QA_MODEL_FAMILY_MISMATCH!
         self._write_transcript_records(
@@ -943,8 +959,8 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att2 = d2["attempt"]
         sess2 = d2["bridge_dispatch"]["session"]
-        self.assertEqual(sess2["trust_level"], "L2")
-        tok2 = (self.wt_root / "session-tokens" / f"{att2['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        self.assertEqual(sess2["trust_level"], "L3")
+        tok2 = self.fake_agy.grants[att2["attempt_id"]]
 
         # Transcript has OLD Neon turn (ignored!), then THIS dispatch_id ran on gemini-4-hydrogen-tiered-high
         self._write_transcript_records(
@@ -977,7 +993,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertEqual(mv["requested_effort"], "medium")
         self.assertEqual(mv["observed_effort"], "tiered-high")
         self.assertEqual(mv["observed_model"], "gemini-4-hydrogen-tiered-high")
-        self.assertEqual(mv["session_trust_level"], "L2")  # L2 remains strictly session binding
+        self.assertEqual(mv["session_trust_level"], "L3")  # execution evidence still checked separately
 
         # 4. Exact match (gemini-4-hydrogen-medium for effort=medium) -> family_matched=True, effort_deviation=False!
         t3 = self.hub.post(
@@ -1000,7 +1016,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att3 = d3["attempt"]
         sess3 = d3["bridge_dispatch"]["session"]
-        tok3 = (self.wt_root / "session-tokens" / f"{att3['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok3 = self.fake_agy.grants[att3["attempt_id"]]
         # agentapi send-message logs dispatch prompts as SYSTEM_MESSAGE
         self._write_transcript_records(
             "conv-qa-exact-03",
@@ -1054,7 +1070,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok = self.fake_agy.grants[att["attempt_id"]]
 
         report_payload = {
             "task_id": t["task_id"],
@@ -1131,7 +1147,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok = self.fake_agy.grants[att["attempt_id"]]
 
         # Transcript has a Hydrogen step with a FUTURE timestamp (> attempt.created_at),
         # BUT only under an OLD dispatch_id (missing current dispatch_id marker!) -> MUST NOT pass!
@@ -1182,7 +1198,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        direct_headers = self._owner_headers()
+        direct_headers = {"Origin": "http://127.0.0.1:8770", "X-Session-Token": self.fake_agy.grants[att["attempt_id"]]}
 
         # 1. Direct 8770 report with wrong commit_sha -> 409 QA_SHA_MISMATCH
         r_sha = self.hub.post(
@@ -1312,7 +1328,7 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         ).json()
         att = d["attempt"]
         sess = d["bridge_dispatch"]["session"]
-        tok = (self.wt_root / "session-tokens" / f"{att['attempt_id']}.token").read_text(encoding="utf-8").strip()
+        tok = self.fake_agy.grants[att["attempt_id"]]
 
         self._write_transcript_records(
             "conv-qa-prefix-http",

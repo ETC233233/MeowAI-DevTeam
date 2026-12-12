@@ -99,6 +99,50 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
     def _clean_env(self) -> dict[str, str]:
         return {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
 
+    def test_owner_statement_is_ephemeral_and_never_grants_admission(self):
+        srv, thr, _ = _start_fake_deepseek_server(lambda: {
+            "is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "20"}]})
+        self.addCleanup(thr.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.hub_app.state.deepseek_balance_url = f"http://127.0.0.1:{srv.server_address[1]}/user/balance"
+        base = "/api/v1/engine/settings/deepseek-quota"
+        url = base + "/confirmation"
+        owner = {"Origin": ORIGIN, "Authorization": f"Bearer {OWNER_TOKEN}"}
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            self.assertEqual(self.hub.get(url, headers=owner).status_code, 409)
+            key = "sk-test-secret-1234567890"
+            self.assertEqual(self.hub.post(base, headers=owner, json={"api_key": key}).status_code, 200)
+            before = self.hub.get(base, headers=owner).json()
+            def prepare():
+                res = self.hub.get(url, headers=owner)
+                self.assertNotIn(key, res.text)
+                return {"challenge": res.json()["challenge"]}
+            def confirm(data):
+                return self.hub.post(url, headers=owner, json=data).status_code
+            data = prepare()
+            self.assertEqual(confirm(data), 200)
+            self.assertEqual(confirm(data), 409)
+            after = self.hub.get(base, headers=owner).json()
+            self.assertTrue(after["owner_confirmed"])
+            self.assertEqual(before["wake_blockers"], after["wake_blockers"])
+            data = prepare()
+            self.assertEqual(self.hub.delete(url, headers=owner).status_code, 200)
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            self.assertEqual(confirm(prepare()), 200)
+            data = prepare()
+            self.assertEqual(self.hub.post(base + "/refresh", headers=owner, json={}).status_code, 200)
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            self.assertEqual(confirm(prepare()), 200)
+            data = prepare()
+            self.hub.post(base, headers=owner, json={"api_key": key + "2"})
+            self.assertEqual(confirm(data), 409)
+            self.assertFalse(self.hub.get(base, headers=owner).json()["owner_confirmed"])
+            sess = self._login_session()
+            self.assertEqual(self.hub.post(url, headers=sess, json=data).status_code, 403)
+
     def test_settings_deepseek_key_lifecycle_and_dual_sync(self) -> None:
         current_balance = ["88.50"]
         srv, thr, seen = _start_fake_deepseek_server(
@@ -120,9 +164,13 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             g0 = self.hub.get("/api/v1/engine/settings/deepseek-quota", headers=sess)
             self.assertEqual(g0.status_code, 200, g0.text)
             self.assertFalse(g0.json()["configured"])
+            self.assertEqual(g0.json()["wallet_query"]["code"], "KEY_MISSING")
+            self.assertIn("ACCOUNT_UNVERIFIED", g0.json()["wake_blockers"])
             self.assertIsNone(g0.json()["masked_key"])
             self.assertIsNone(g0.json()["source"])
             self.assertEqual(g0.json()["pool"]["effective_availability"], "UNKNOWN")
+            self.assertIsNone(g0.json()["wallet_budget"]["task_cap"])
+            self.assertEqual(g0.json()["wallet_budget"]["daily_cap"], 10)
 
             # Refresh without key -> 409 DEEPSEEK_KEY_MISSING
             r0 = self.hub.post("/api/v1/engine/settings/deepseek-quota/refresh", json={}, headers=sess)
@@ -155,6 +203,12 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertEqual(pdata["source"], "settings_file")
             self.assertTrue(pdata["collect"]["ok"])
             self.assertEqual(pdata["collect"]["target_total"], "88.50")
+            status = self.hub.get("/api/v1/engine/settings/deepseek-quota", headers=sess)
+            self.assertEqual(status.json()["wallet_query"]["code"], "CURRENT")
+            self.assertEqual(status.json()["wallet_query"]["balance_cny"], 88.5)
+            self.assertIn("ACCOUNT_UNVERIFIED", status.json()["wake_blockers"])
+            self.assertNotIn("wallet_query_tag", status.text)
+            self.assertNotIn(raw_key, status.text)
             self.assertTrue(self.hub_app.state.deepseek_key_file.is_file())
             self.assertEqual(seen[-1]["auth"], f"Bearer {raw_key}")
 

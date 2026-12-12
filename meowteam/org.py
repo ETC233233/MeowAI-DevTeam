@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS members (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_members_group ON members(group_id);
+CREATE TABLE IF NOT EXISTS member_mcp_bindings (
+    member_id TEXT PRIMARY KEY REFERENCES members(member_id),
+    binding_id TEXT NOT NULL UNIQUE,
+    bound_at REAL NOT NULL,
+    status TEXT,
+    observed_at REAL
+);
 """
 
 _MEMBER_COLUMNS = (
@@ -88,6 +95,10 @@ def _text_list(value, field):
                 raise ValueError(f"{field} must be a list of strings")
         return [item.strip() for item in items]
     raise ValueError(f"{field} must be a list of strings")
+
+
+class OrgBindingConflict(ValueError):
+    """An existing member already owns the requested MCP identity."""
 
 
 class OrgStore:
@@ -149,7 +160,8 @@ class OrgStore:
                       group_id: str, role: str, duties: str = "", capabilities=None,
                       permissions=None, client_kind: str = "", client_endpoint: str = "",
                       session_id: str = "", pool_id: str = "",
-                      status: str = "OFFLINE") -> dict:
+                      status: str = "OFFLINE", *, mcp_binding_id: str | None = None,
+                      keep_mcp_binding: bool = True) -> dict:
         """Create or update a member; default status is OFFLINE until observed."""
         member_id = _text(member_id, "member_id")
         name = _text(name, "name")
@@ -165,8 +177,26 @@ class OrgStore:
         capabilities = _text_list(capabilities, "capabilities")
         permissions = _text_list(permissions, "permissions")
         status = self._valid_status(status)
-        now = time.time()
         with self._transaction():
+            now = time.time()
+            previous = self._conn.execute(
+                "SELECT b.binding_id, m.client_kind, m.model, m.session_id "
+                "FROM member_mcp_bindings b JOIN members m USING(member_id) WHERE b.member_id=?",
+                (member_id,),
+            ).fetchone()
+            scope = (client_kind, model, session_id)
+            if previous and keep_mcp_binding and mcp_binding_id is None:
+                if scope != (previous["client_kind"], previous["model"], previous["session_id"]):
+                    raise OrgBindingConflict("Changing a bound identity requires an explicit MCP binding or unbind.")
+                mcp_binding_id = previous["binding_id"]
+            if mcp_binding_id is not None:
+                conflict = self._conn.execute(
+                    "SELECT 1 FROM member_mcp_bindings b JOIN members m USING(member_id) "
+                    "WHERE b.member_id<>? AND (b.binding_id=? OR (m.client_kind=? AND m.model=? AND m.session_id=?))",
+                    (member_id, mcp_binding_id, *scope),
+                ).fetchone()
+                if conflict:
+                    raise OrgBindingConflict("The MCP binding or its client/model/session already belongs to another member.")
             if self._group_row(group_id) is None:
                 # A member cannot float outside the tree: materialise its group.
                 self._conn.execute(
@@ -197,7 +227,26 @@ class OrgStore:
                     client_kind, client_endpoint, session_id, pool_id, status, now,
                 ),
             )
+            if previous and previous["binding_id"] != mcp_binding_id:
+                self._conn.execute("DELETE FROM member_mcp_bindings WHERE member_id=?", (member_id,))
+            if mcp_binding_id and (not previous or previous["binding_id"] != mcp_binding_id):
+                self._conn.execute(
+                    "INSERT INTO member_mcp_bindings(member_id,binding_id,bound_at) VALUES(?,?,?)",
+                    (member_id, mcp_binding_id, now),
+                )
             return self._member_row(member_id)
+
+    def record_mcp_heartbeat(self, *, binding_id, client_app, model_id, session_id, status, observed_at):
+        """Update an Owner-mapped member using server-authenticated scope and server time."""
+        with self._transaction():
+            self._conn.execute(
+                "UPDATE member_mcp_bindings SET status=?, observed_at=? "
+                "WHERE binding_id=? AND bound_at<=? AND (observed_at IS NULL OR observed_at<?) "
+                "AND EXISTS (SELECT 1 FROM members m WHERE m.member_id=member_mcp_bindings.member_id "
+                "AND m.client_kind=? AND m.model=? AND m.session_id=?)",
+                (self._valid_status(status), observed_at, binding_id, observed_at, observed_at,
+                 client_app, model_id, session_id),
+            )
 
     def get_member(self, member_id: str) -> dict | None:
         """One member, or None when it was never registered."""
@@ -243,14 +292,32 @@ class OrgStore:
             )
             return self._member_row(member_id)
 
-    def tree(self) -> dict:
-        """Nested group tree: roots carry their members and child groups."""
+    def tree(self, *, active_mcp_ids: set[str] | None = None,
+             now: float = 0, heartbeat_ttl: float = 0) -> dict:
+        """Nested tree. Hub reads supply the current binding set and heartbeat TTL."""
         with self._lock:
             groups = [dict(row) for row in self._conn.execute(
                 "SELECT group_id, name, parent_id, budget_cny, created_at, updated_at"
                 " FROM groups ORDER BY group_id"
             ).fetchall()]
             members = self.list_members()
+            if active_mcp_ids is not None:
+                observations = {
+                    row["member_id"]: row
+                    for row in self._conn.execute("SELECT * FROM member_mcp_bindings")
+                }
+                for member in members:
+                    obs = observations.get(member["member_id"])
+                    active = obs is not None and obs["binding_id"] in active_mcp_ids
+                    observed_at = obs["observed_at"] if obs is not None else None
+                    fresh = active and observed_at is not None and 0 <= now - observed_at <= heartbeat_ttl
+                    member.update(
+                        mcp_binding_id=obs["binding_id"] if obs is not None else None,
+                        mcp_binding_active=active,
+                        status=obs["status"] if fresh else "OFFLINE",
+                        status_source="mcp_heartbeat" if observed_at is not None else None,
+                        status_at=observed_at,
+                    )
         by_group: dict[str, list[dict]] = {}
         for member in members:
             by_group.setdefault(member.group_id if hasattr(member, "group_id") else member["group_id"], []).append(member)

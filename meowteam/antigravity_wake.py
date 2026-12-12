@@ -5,12 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 from tempfile import mkstemp
 from urllib.parse import quote
@@ -117,22 +114,7 @@ def send_wake_via_agentapi(
     as_user: bool = False,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
-    binary = agentapi_bin or shutil.which("agentapi")
-    if not binary:
-        raise FileNotFoundError("agentapi executable not found in PATH")
-    cmd = [binary, "send-message", f"--title={title}"]
-    if as_user:
-        cmd.append("--as-user")
-    cmd.extend([conversation_id, build_wake_message(task_id, role)])
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+    raise PermissionError("Antigravity 旧唤醒缺少逐任务执行授权和额度预留")
 
 
 class NeonWakeWatcher:
@@ -268,55 +250,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    watcher = NeonWakeWatcher(
-        db_path=args.db,
-        role=args.role,
-        conversation_id=args.conversation_id,
-        state_path=args.state_file,
-        agentapi_bin=args.agentapi_bin,
-        title=args.title,
-        as_user=args.as_user,
-    )
-
-    stop = False
-
-    def handle_signal(_signum, _frame):
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGINT, handle_signal)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, handle_signal)
-
-    while not stop:
-        try:
-            watcher.initialize()
-            break
-        except sqlite3.Error as exc:
-            print(f"[meowai-wake] waiting for db ({exc})", file=sys.stderr, flush=True)
-            if args.once:
-                return 1
-            time.sleep(max(args.poll_interval, 0.5))
-
-    print(
-        f"[meowai-wake] ready role={watcher.role} conversation={watcher.conversation_id} "
-        f"db={watcher.db_path} baseline_seq={watcher.last_seq} baseline_tasks={len(watcher.seen_task_ids)}",
-        flush=True,
-    )
-
-    if args.once:
-        watcher.poll_once()
-        return 0
-
-    interval = max(args.poll_interval, 0.2)
-    while not stop:
-        try:
-            watcher.poll_once()
-        except Exception as exc:  # noqa: BLE001
-            print(f"[meowai-wake] poll error: {exc}", file=sys.stderr, flush=True)
-        time.sleep(interval)
-    return 0
+    parse_args(argv)
+    print("Antigravity 旧唤醒已关闭。当前入口缺少逐任务执行授权和额度预留。", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

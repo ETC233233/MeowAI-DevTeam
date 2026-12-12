@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from contextlib import closing
+import asyncio
 import hashlib
 import json
 import logging
@@ -7,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -27,10 +29,13 @@ from .quota_center import read_quota_center
 from .server import STATIC, Problem, integer, payload
 
 logger = logging.getLogger(__name__)
+CODEX_QUOTA_REFRESH_SECONDS = 60
 
 TID = re.compile(r"^[0-9a-f]{32}$")
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 COOKIE_NAME = "meow_hub_session"
+OWNER_TOKEN_FILE_ENV = "MEOW_HUB_OWNER_TOKEN_FILE"
+OWNER_TOKEN_FORMAT = re.compile(r"[A-Za-z0-9_-]{32,128}")
 SESSION_TTL = 900
 IDEMPOTENCY_TTL = 86400
 IN_FLIGHT_STALE_SECONDS = 30
@@ -118,6 +123,7 @@ class OrgMemberInput(StrictModel):
     session_id: str = ""
     pool_id: str = ""
     status: str = "OFFLINE"
+    mcp_binding_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ApprovalInput(StrictModel):
@@ -170,7 +176,7 @@ class DispatchDedupStore:
             ).fetchone()
             if row is not None:
                 stored_hash, state, status_code, response_json, updated_at, expires_at = row
-                if expires_at <= now:
+                if state == "completed" and expires_at <= now:
                     conn.execute("DELETE FROM dispatch_dedup WHERE idem_key = ?", (idem_key,))
                 else:
                     if stored_hash != req_hash:
@@ -193,6 +199,13 @@ class DispatchDedupStore:
                             return ("ambiguous", 409, None)
                         conn.execute("ROLLBACK")
                         return ("in_flight", 409, None)
+            unresolved = conn.execute(
+                "SELECT 1 FROM dispatch_dedup WHERE req_hash = ? AND state IN ('in_flight', 'ambiguous')",
+                (req_hash,),
+            ).fetchone()
+            if unresolved is not None:
+                conn.execute("ROLLBACK")
+                return ("ambiguous", 409, None)
             conn.execute(
                 "INSERT INTO dispatch_dedup (idem_key, req_hash, state, status_code, response_json, updated_at, expires_at) "
                 "VALUES (?, ?, 'in_flight', NULL, NULL, ?, ?)",
@@ -229,14 +242,39 @@ class DispatchDedupStore:
             conn.execute("COMMIT")
 
 
+def _load_owner_token(explicit: Path | None = None) -> str | None:
+    """Load only an independently provisioned credential from a private local file."""
+    configured = str(explicit) if explicit is not None else os.environ.get(OWNER_TOKEN_FILE_ENV)
+    try:
+        path = Path(configured) if configured is not None else default_state_dir() / "owner_token.local.txt"
+    except RuntimeError:
+        logger.warning("用户目录不可用，Owner 写操作已禁用。")
+        return None
+    try:
+        verify_role_file(path, require_safe_unix_parents=configured is not None)
+        with path.open("rb") as stream:
+            raw = stream.read(1025)
+        if len(raw) <= 1024:
+            token = raw.decode("utf-8-sig").strip()
+            if OWNER_TOKEN_FORMAT.fullmatch(token) and not token.lower().startswith("mcp-"):
+                return token
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        pass
+    logger.warning("Owner 凭据文件缺失、无效或权限不安全，Owner 写操作已禁用。")
+    return None
+
+
 def _load_leader_tokens(
     mounts,
     explicit_tokens: dict[str, str] | None,
     *,
     require_default_leader: bool = True,
-) -> dict[str, str]:
+    owner_token: str | None = None,
+) -> tuple[dict[str, str], bool]:
+    owner_conflict = False
     if explicit_tokens is not None:
         loaded = dict(explicit_tokens)
+        owner_conflict = bool(owner_token and owner_token in loaded.values())
     else:
         loaded = {}
         for m in mounts:
@@ -247,7 +285,10 @@ def _load_leader_tokens(
                 continue
             verify_role_file(roles_file)
             data = json.loads(roles_file.read_text(encoding="utf-8"))
-            tok = data.get("leader") if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                continue
+            owner_conflict = owner_conflict or bool(owner_token and owner_token in data.values())
+            tok = data.get("leader")
             if isinstance(tok, str) and tok.isascii() and len(tok) >= 32:
                 loaded[m.id] = tok
     if require_default_leader:
@@ -255,7 +296,7 @@ def _load_leader_tokens(
         tok = loaded.get(default_bridge)
         if not isinstance(tok, str) or not tok.isascii() or len(tok) < 32:
             raise RuntimeError(f"默认队列 {default_bridge} 缺少有效的 leader 角色配置，拒绝静默启动")
-    return loaded
+    return loaded, owner_conflict
 
 
 def build_hub(
@@ -271,6 +312,9 @@ def build_hub(
     v1_db_path: Path | None = None,
     v1_quota_observations_path: Path | None = None,
     v1_expected_pool_accounts: dict[str, str] | None = None,
+    require_attested_quota: bool = False,
+    enable_codex_quota_refresh: bool = False,
+    widget_home: Path | None = None,
     v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
@@ -284,7 +328,14 @@ def build_hub(
     enable_deepseek_dispatch: bool | None = None,
 ):
     by_id = {m.id: m for m in mounts}
-    leader_tokens = _load_leader_tokens(mounts, bridge_tokens, require_default_leader=require_default_leader)
+    leader_tokens, owner_conflict = _load_leader_tokens(
+        mounts, bridge_tokens, require_default_leader=require_default_leader, owner_token=owner_token,
+    )
+    if owner_token and (
+        not OWNER_TOKEN_FORMAT.fullmatch(owner_token) or owner_token.lower().startswith("mcp-") or owner_conflict
+    ):
+        logger.warning("Owner 凭据无效或与现有客户端凭据重复，Owner 写操作已禁用。")
+        owner_token = None
     hub_state_dir = state_dir or default_state_dir()
     otp_dir = bootstrap_dir or (hub_state_dir / "bootstrap")
     protect_directory(hub_state_dir)
@@ -321,6 +372,7 @@ def build_hub(
                     raise
             effective_collector_secret = loaded_hex.encode("utf-8")
     resolved_obs_path = v1_quota_observations_path or (hub_state_dir / "quota-observations.json")
+    quota_bindings = (v1_expected_pool_accounts or {}) if require_attested_quota else None
     gate_enabled = os.environ.get("MEOW_HUB_BUDGET_GATE", "1") != "0"
     gate = None
     org = None
@@ -332,9 +384,12 @@ def build_hub(
             hub_state_dir / "budget.sqlite3",
             resolved_obs_path,
             collector_secret=effective_collector_secret,
+            expected_pool_accounts=quota_bindings,
         )
         org = OrgStore(hub_state_dir / "org.sqlite3")
+    from .org import OrgBindingConflict
     from .v1.cockpit import (
+        COCKPIT_HEARTBEAT_TTL_SECONDS,
         AntigravityTranscriptReader,
         CockpitService,
         CodexTranscriptReader,
@@ -359,6 +414,7 @@ def build_hub(
         quota_observations_path=resolved_obs_path,
         collector_secret=effective_collector_secret,
         expected_pool_accounts=v1_expected_pool_accounts,
+        require_attested_quota=require_attested_quota,
         pool_low_policies=v1_pool_low_policies,
         enable_deepseek_dispatch=resolved_enable_dsh,
     )
@@ -546,10 +602,14 @@ def build_hub(
         data = read_quota_center(
             resolved_obs_path,
             collector_secret=effective_collector_secret,
+            expected_pool_accounts=quota_bindings,
         )
         if gate is not None:
             data["budget"] = gate.budget_view()
-        return JSONResponse(data)
+        if widget_home is not None and sess.role in ("owner", "leader"):
+            from .widget_quota import read_widgets
+            data["widget_readings"] = await asyncio.to_thread(read_widgets, widget_home)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     async def logout(r: Request):
         _, sess = resolve_auth(r)
@@ -624,6 +684,8 @@ def build_hub(
         )
         if spec.assignee == "claude" and not spec.complex_engineering:
             raise Problem(403, "派发 Claude 必须开启 complex_engineering 并经 Owner 审批")
+        if gate is None:
+            raise Problem(503, "派单需要启用 BudgetGate")
         req_hash = hashlib.sha256(spec.model_dump_json().encode("utf-8")).hexdigest()
         outcome, cached_status, cached_body = dedup.acquire(idem_key, req_hash)
         if outcome == "conflict":
@@ -631,33 +693,31 @@ def build_hub(
         if outcome == "in_flight":
             raise Problem(409, "同一任务正在派发，请勿重复提交")
         if outcome == "ambiguous":
-            raise Problem(409, "上次派发结果未明，禁止重复提交；请先刷新任务列表确认后再用新 Idempotency-Key")
+            raise Problem(409, "上次派发结果未明，禁止重复提交；需先对账原任务和预算")
         if outcome == "completed":
             return JSONResponse(cached_body, status_code=cached_status)
-        reservation_id = None
-        if gate is not None:
-            decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
-            if not decision.get("allow"):
-                dedup.release(idem_key)
-                return JSONResponse(
-                    {"detail": decision.get("reason") or "额度门禁拒绝", "code": decision.get("code"), "gate": decision},
-                    status_code=403,
-                )
-            reservation_id = decision.get("reservation_id")
+        decision = gate.reserve(assignee=target.assignee, model=key, execution_id=idem_key)
+        if not decision.get("allow"):
+            dedup.release(idem_key)
+            return JSONResponse(
+                {"detail": decision.get("reason") or "额度门禁拒绝", "code": decision.get("code"), "gate": decision},
+                status_code=403,
+            )
+        if decision.get("replayed"):
+            dedup.mark_ambiguous(idem_key)
+            raise Problem(409, "预算账本已有该派单记录，需先对账")
+        reservation_id = decision["reservation_id"]
         try:
             auth = bridge_auth_for(m, bearer, sess)
             status_code, data = await fwd_raw(m, "POST", "/api/v1/tasks", auth, body=spec.model_dump(mode="json"), check=True)
         except Problem as exc:
-            if reservation_id:
-                gate.release(reservation_id, reason=exc.detail)
             if exc.status >= 500:
                 dedup.mark_ambiguous(idem_key)
             else:
+                gate.release(reservation_id, reason=exc.detail)
                 dedup.release(idem_key)
             raise
         if status_code >= 500:
-            if reservation_id:
-                gate.release(reservation_id, reason="upstream_5xx")
             dedup.mark_ambiguous(idem_key)
             raise Problem(502, f"桥 {m.id} 返回上游错误({status_code})；结果未明，请先查任务列表")
         if status_code >= 400:
@@ -665,8 +725,10 @@ def build_hub(
                 gate.release(reservation_id, reason="upstream_4xx")
             dedup.release(idem_key)
             return JSONResponse(data, status_code=status_code)
-        if reservation_id:
-            gate.commit(reservation_id)
+        if status_code != 201 or not isinstance(data, dict) or not data.get("task_id"):
+            dedup.mark_ambiguous(idem_key)
+            raise Problem(502, "桥未返回可核对的任务回执，需对账原任务和预算")
+        gate.commit(reservation_id)
         dedup.complete(idem_key, status_code, data)
         return JSONResponse(data, status_code=status_code)
 
@@ -675,6 +737,9 @@ def build_hub(
             raise Problem(403, "该操作仅限 Owner 令牌，禁止使用本机会话")
         if not bearer:
             raise Problem(401, "需要 Owner 令牌")
+        supplied = bearer.partition(" ")[2]
+        if not owner_token or not secrets.compare_digest(supplied, owner_token):
+            raise Problem(403, "需要已配置的有效 Owner 令牌")
 
     async def budget_preflight(r: Request):
         _, sess = resolve_auth(r)
@@ -720,7 +785,9 @@ def build_hub(
             raise Problem(401, "需要本机授权会话")
         if org is None:
             raise Problem(503, "组织模型未启用")
-        return JSONResponse(org.tree())
+        now = time.time()
+        active_ids = {b["binding_id"] for b in cockpit.active_mcp_bindings(now=now)}
+        return JSONResponse(org.tree(active_mcp_ids=active_ids, now=now, heartbeat_ttl=COCKPIT_HEARTBEAT_TTL_SECONDS))
 
     async def org_member_create(r: Request):
         bearer, sess = resolve_auth(r)
@@ -728,9 +795,18 @@ def build_hub(
         if org is None:
             raise Problem(503, "组织模型未启用")
         body = await payload(r, OrgMemberInput)
+        if body.status != "OFFLINE":
+            raise Problem(422, "成员状态由 MCP 心跳决定，登记时只允许 OFFLINE")
+        if body.mcp_binding_id is not None:
+            bindings = cockpit.active_mcp_bindings(now=time.time(), binding_id=body.mcp_binding_id)
+            if not bindings:
+                raise Problem(422, "MCP 绑定不存在、已过期或已停用")
+            binding = bindings[0]
+            if (body.client_kind, body.model, body.session_id) != (
+                binding["client_app"], binding["model_id"], binding["session_id"]
+            ):
+                raise Problem(422, "成员的客户端、模型与会话必须与 MCP 绑定一致")
         try:
-            if body.group_id:
-                org.upsert_group(body.group_id, body.group_id)
             member = org.upsert_member(
                 body.member_id,
                 body.name,
@@ -746,10 +822,32 @@ def build_hub(
                 session_id=body.session_id,
                 pool_id=body.pool_id,
                 status=body.status,
+                mcp_binding_id=body.mcp_binding_id,
+                keep_mcp_binding="mcp_binding_id" not in body.model_fields_set,
             )
+        except OrgBindingConflict as exc:
+            raise Problem(409, str(exc)) from exc
         except (ValueError, KeyError) as exc:
             raise Problem(422, str(exc)) from exc
-        return JSONResponse(member or {"member_id": body.member_id}, status_code=201)
+        # Registration is not presence evidence. Read the tree for effective status.
+        return JSONResponse({**member, "status": "OFFLINE", "status_source": None, "status_at": None}, status_code=201)
+
+    def sync_org_heartbeat(binding: dict, live_status: str, observed_at: float) -> None:
+        if org is None:
+            return
+        status = {
+            "ACTIVE": "ONLINE", "ONLINE": "ONLINE", "IDLE": "IDLE",
+            "RUNNING_TOOL": "BUSY", "THINKING": "BUSY", "BUSY": "BUSY",
+            "WAITING_USER": "IDLE", "WAITING_APPROVAL": "NEEDS_APPROVAL",
+            "NEEDS_APPROVAL": "NEEDS_APPROVAL", "SLEEPING": "SLEEPING",
+            "OFFLINE": "OFFLINE", "ERROR": "ERROR",
+        }.get(live_status.strip().upper())
+        if status is not None:
+            org.record_mcp_heartbeat(
+                binding_id=binding["binding_id"], client_app=binding["client_app"],
+                model_id=binding["model_id"], session_id=binding["session_id"],
+                status=status, observed_at=observed_at,
+            )
 
     async def approvals_create(r: Request):
         bearer, sess = resolve_auth(r)
@@ -837,6 +935,22 @@ def build_hub(
 
     from contextlib import asynccontextmanager
 
+    async def refresh_codex_quota(stop: asyncio.Event, account_ref: str) -> None:
+        from .v1.codex_quota import collect_codex_observation
+
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(
+                    collect_codex_observation, resolved_obs_path,
+                    secret=effective_collector_secret, expected_account_ref=account_ref,
+                )
+            except (OSError, ValueError, TimeoutError):
+                logger.warning("Codex quota refresh could not write a snapshot")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=CODEX_QUOTA_REFRESH_SECONDS)
+            except TimeoutError:
+                pass
+
     @asynccontextmanager
     async def lifespan(_app):
         if v1_engine is not None:
@@ -853,9 +967,17 @@ def build_hub(
                     logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
             except Exception:
                 logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
+        stop = asyncio.Event()
+        codex_account = (quota_bindings or {}).get("work_codex")
+        worker = None
+        if enable_codex_quota_refresh and codex_account and effective_collector_secret:
+            worker = asyncio.create_task(refresh_codex_quota(stop, codex_account))
         try:
             yield
         finally:
+            if worker is not None:
+                stop.set()
+                await worker
             if gate is not None:
                 gate.close()
             if org is not None:
@@ -867,7 +989,6 @@ def build_hub(
         resolve_auth=resolve_auth,
         owner_only=owner_only,
         idem_regex=IDEMPOTENCY_KEY,
-        owner_token=owner_token,
         orchestrator=v1_orchestrator,
         deepseek_adapter=resolved_dsh_adapter,
     )
@@ -876,7 +997,7 @@ def build_hub(
         resolve_auth=resolve_auth,
         owner_only=owner_only,
         port=port,
-        mcp_token=owner_token,
+        on_mcp_heartbeat=sync_org_heartbeat,
     )
     app = Starlette(
         exception_handlers={
@@ -947,11 +1068,27 @@ def build_hub(
     return app
 
 
-def main():
-    import uvicorn
-
+def main(argv=()):
+    import argparse
     from dataclasses import replace
 
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Run the local MeowAI 8770 workbench.")
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--bootstrap-dir", type=Path)
+    parser.add_argument("--v1-db", type=Path)
+    parser.add_argument("--owner-token-file", type=Path)
+    parser.add_argument("--port", type=int, default=8770)
+    args = parser.parse_args(argv)
+    if not 1024 <= args.port <= 65535:
+        parser.error("--port must be between 1024 and 65535")
+    if args.v1_db is not None and (not args.v1_db.is_absolute() or not args.v1_db.is_file()):
+        parser.error("--v1-db must be an existing absolute file path")
+
+    owner_token = _load_owner_token(args.owner_token_file)
+    if args.owner_token_file is not None and not owner_token:
+        parser.error("Invalid Owner credential file")
     mounts = []
     for mount in MOUNTS:
         configured = os.environ.get(f"MEOW_HUB_{mount.id.upper()}_DATA_DIR")
@@ -961,8 +1098,23 @@ def main():
                 raise ValueError("An explicit absolute bridge data directory is required")
             mount = replace(mount, data_dir=directory)
         mounts.append(mount)
-    uvicorn.run(build_hub(tuple(mounts)), host="127.0.0.1", port=8770, access_log=False)
+    from .quota_center import IDENTITY_BASES
+
+    accounts = {
+        pool: ref for pool in IDENTITY_BASES
+        if (ref := os.getenv(f"MEOW_QUOTA_{pool.upper()}_ACCOUNT_REF", "").strip())
+    }
+    app = build_hub(
+        tuple(mounts), port=args.port, v1_expected_pool_accounts=accounts, require_attested_quota=True,
+        widget_home=Path.home() if os.name == "nt" and os.getenv("USERPROFILE") else None,
+        enable_codex_quota_refresh=os.getenv("MEOW_QUOTA_CODEX_REFRESH") == "1",
+        state_dir=args.state_dir,
+        bootstrap_dir=args.bootstrap_dir,
+        v1_db_path=args.v1_db,
+        owner_token=owner_token,
+    )
+    uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 
 
 if __name__ == "__main__":
-    main()
+    main(None)
