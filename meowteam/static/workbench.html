@@ -18,7 +18,7 @@
       </div>
       <span id="unlock-badge" class="pill st-warn">尚未建立会话</span>
       <h2 id="unlock-title">先解锁你的本机工作台</h2>
-      <p id="unlock-reason" class="muted">当前浏览器尚未建立本机授权会话。直接访问本机端口不会自动登录，请通过当前运行实例生成的一次性登录链接进入。</p>
+      <p id="unlock-reason" class="muted">当前浏览器尚未建立本机会话。请使用当前实例的一次性登录链接。</p>
       <div id="unlock-guide" class="unlock-guide">
         <strong>如何重新打开当前实例的链接：</strong>
         <ul>
@@ -53,11 +53,11 @@
         </div>
         <div class="v2-brand-copy">
           <span id="brand-name-display" class="v2-brand-name">MeowAI DevTeam</span>
-          <span class="v2-brand-sub">AI 团队统一运营平台</span>
         </div>
+        <button id="sidebar-close" class="icon-only-btn v2-mobile-menu-btn" type="button" aria-label="收起侧栏">×</button>
       </div>
 
-      <nav class="v2-nav" role="tablist" aria-label="主界面导航">
+      <nav class="v2-nav" role="tablist" aria-orientation="vertical" aria-label="主界面导航">
         <button id="nav-overview" type="button" class="v2-nav-item" role="tab" aria-selected="true" data-view="overview">
           <span class="v2-nav-main">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -154,7 +154,7 @@
     <div class="v2-content-col">
       <header class="v2-topbar">
         <div class="v2-topbar-left">
-          <button id="sidebar-mobile-toggle" type="button" class="icon-only-btn v2-mobile-menu-btn" aria-label="展开侧栏导航">
+          <button id="sidebar-mobile-toggle" type="button" class="icon-only-btn v2-mobile-menu-btn" aria-controls="left-rail" aria-expanded="false" aria-label="展开侧栏导航">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
             </svg>
@@ -166,16 +166,16 @@
           </div>
         </div>
 
-        <button id="open-cmd-btn" type="button" class="cmd-trigger" title="打开快捷指令面板（Ctrl+K）">
+        <button id="open-cmd-btn" aria-label="查找页面或指令" type="button" class="cmd-trigger" title="打开快捷指令面板（Ctrl+K）">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
           </svg>
-          <span>快速跳转页面、切换主题…</span>
+          <span>查找页面或指令</span>
           <kbd>Ctrl K</kbd>
         </button>
 
         <div class="v2-topbar-right">
-          <button id="theme-quick-btn" type="button" class="ghost-btn" title="切换瓷白 / 暗夜主题">
+          <button id="theme-quick-btn" aria-label="切换明暗主题" type="button" class="ghost-btn" title="切换瓷白 / 暗夜主题">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
             </svg>
@@ -191,8 +191,11 @@
         </div>
       </header>
 
-      <main class="v2-main">
+      <main id="main-content" class="v2-main" tabindex="-1">
         <div class="v2-container">
+          <p id="sync-status" class="sync-status" role="status" hidden></p>
+          <p id="result-notice" class="live-notice" role="status"></p>
+          <p id="scope-note" class="muted" hidden>当前仅展示接口返回的记录，任务最多 50 条、事件最多 60 条；统计不代表全量。</p>
           <section id="partial-banner" class="alert-strip" role="alert" hidden></section>
 
           <!-- ============================================================
@@ -201,16 +204,12 @@
           <section id="view-overview" class="view-section" aria-label="工作台 · 团队运营总览">
             <div class="v2-hero-banner">
               <div class="v2-hero-copy">
-                <div class="v2-hero-eyebrow">
-                  <span id="ov-env-chip" class="pill st-rev">本地控制面</span>
-                  <span id="ov-updated-at" class="v2-meta-stamp">数据更新时间：待同步</span>
-                </div>
                 <h1 id="workspace-greeting" class="v2-hero-title">团队运营总览</h1>
-                <p id="workspace-subtitle" class="v2-hero-sub">一屏查看 AI 团队实时运行态、待办审批与额度门禁；所有普通点击仅作只读浏览，真实派单与发送需预览确认。</p>
+                <span id="ov-updated-at" class="v2-meta-stamp">正在读取任务…</span>
               </div>
               <div class="v2-hero-actions">
                 <button type="button" class="btn-subtle btn-sm" data-goto-view="approvals">查看待审批</button>
-                <button type="button" class="btn-primary btn-sm" data-goto-view="v1">前往任务中心</button>
+                <button type="button" class="btn-primary btn-sm" data-goto-view="v1">进入任务中心 <span aria-hidden="true">→</span></button>
               </div>
             </div>
 
@@ -229,7 +228,7 @@
 
               <article class="v2-kpi-card" data-goto-view="approvals" role="button" tabindex="0">
                 <div class="v2-kpi-head">
-                  <span class="v2-kpi-label">待我审批</span>
+                  <span class="v2-kpi-label">待审批</span>
                   <span class="v2-kpi-icon kpi-amber" aria-hidden="true">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v4l2.5 2.5"/></svg>
                   </span>
@@ -240,7 +239,7 @@
 
               <article class="v2-kpi-card" data-goto-view="team" role="button" tabindex="0">
                 <div class="v2-kpi-head">
-                  <span class="v2-kpi-label">真实在线成员</span>
+                  <span class="v2-kpi-label">在线成员</span>
                   <span class="v2-kpi-icon kpi-teal" aria-hidden="true">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
                   </span>
@@ -251,7 +250,7 @@
 
               <article class="v2-kpi-card" data-goto-view="quota" role="button" tabindex="0">
                 <div class="v2-kpi-head">
-                  <span class="v2-kpi-label">额度与预算状态</span>
+                  <span class="v2-kpi-label">额度门禁</span>
                   <span class="v2-kpi-icon kpi-emerald" aria-hidden="true">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
                   </span>
@@ -261,58 +260,38 @@
               </article>
             </div>
 
-            <!-- 第二排：项目概览 -->
-            <section class="v2-section-card" aria-label="项目概览">
-              <div class="v2-card-head">
-                <div>
-                  <h2 class="v2-card-title">项目概览</h2>
-                  <p class="v2-card-desc">基于真实任务仓库标识聚合；尚无独立里程碑接口时如实标「未知/暂无数据」。</p>
-                </div>
-                <button type="button" class="text-link" data-goto-view="projects">进入项目中心 →</button>
-              </div>
-              <div id="ov-projects-grid" class="v2-proj-grid"></div>
-            </section>
-
-            <!-- 第三排：团队成员（5 位真实 AI 成员 + 独立执行能力条） -->
-            <section class="v2-section-card" aria-label="团队成员状态">
-              <div class="v2-card-head">
-                <div>
-                  <h2 class="v2-card-title">团队成员</h2>
-                  <p class="v2-card-desc">模型、真实客户端、会话绑定与额度池分层展示；无真实心跳证据一律标「未连接/未知」。</p>
-                </div>
-                <button type="button" class="text-link" data-goto-view="team">查看成员详情 →</button>
-              </div>
-              <div id="ov-members-grid" class="v2-member-grid"></div>
-              <div class="v2-cap-strip">
-                <span class="v2-cap-strip-title">执行能力与工具层（非独立 AI 成员）：</span>
-                <div id="ov-capabilities-strip" class="v2-cap-chips"></div>
-              </div>
-            </section>
-
-            <!-- 第四排：Owner 待办 + 近期关键活动 -->
-            <div class="v2-two-col">
-              <section class="v2-section-card" aria-label="Owner 待办">
-                <div class="v2-card-head">
-                  <div>
-                    <h2 class="v2-card-title">Owner 待办</h2>
-                    <p class="v2-card-desc">待批准合并、待决桥任务与门禁提醒；点击仅跳转查阅，不直接执行。</p>
+            <div class="overview-grid">
+              <div class="overview-priority">
+                <section class="v2-section-card" aria-labelledby="todo-title">
+                  <div class="v2-card-head">
+                    <h2 class="v2-card-title" id="todo-title">待处理事项</h2>
+                    <button type="button" class="text-link" data-goto-view="approvals">审批中心 →</button>
                   </div>
-                  <button type="button" class="text-link" data-goto-view="approvals">审批中心 →</button>
-                </div>
-                <ul id="ov-todo-list" class="v2-list"></ul>
-              </section>
-
-              <section class="v2-section-card" aria-label="近期关键活动">
-                <div class="v2-card-head">
-                  <div>
-                    <h2 class="v2-card-title">近期关键活动</h2>
-                    <p class="v2-card-desc">仅展示关键任务、门禁与审批事件，不以原始聊天流刷屏。</p>
+                  <ul id="ov-todo-list" class="v2-list"></ul>
+                </section>
+                <section class="v2-section-card" aria-labelledby="projects-title">
+                  <div class="v2-card-head">
+                    <h2 class="v2-card-title" id="projects-title">项目进展</h2>
+                    <button type="button" class="text-link" data-goto-view="projects">全部项目 →</button>
                   </div>
-                  <button type="button" class="text-link" data-goto-view="ops">运行与审计 →</button>
+                  <div id="ov-projects-grid" class="v2-proj-grid"></div>
+                </section>
+              </div>
+              <section class="v2-section-card" aria-labelledby="members-title">
+                <div class="v2-card-head">
+                  <h2 class="v2-card-title" id="members-title">团队成员</h2>
+                  <button type="button" class="text-link" data-goto-view="team">成员详情 →</button>
                 </div>
-                <ul id="ov-recent-events" class="timeline-list"></ul>
+                <div id="ov-members-grid" class="v2-member-grid"></div>
               </section>
             </div>
+            <section class="v2-section-card" aria-labelledby="recent-title">
+              <div class="v2-card-head">
+                <h2 class="v2-card-title" id="recent-title">活动记录</h2>
+                <button type="button" class="text-link" data-goto-view="ops">运行与审计 →</button>
+              </div>
+              <ul id="ov-recent-events" class="timeline-list"></ul>
+            </section>
           </section>
 
           <!-- ============================================================
@@ -322,9 +301,9 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">项目中心</h1>
-                <p class="muted">按现有真实任务仓库标识聚合项目进展；未接入的里程碑与文档字段如实标「暂无数据」。</p>
+                <p class="muted">按仓库查看任务与验证进度。</p>
               </div>
-              <button type="button" class="btn-subtle btn-sm" data-goto-view="v1">前往任务中心新建任务</button>
+              <button type="button" class="btn-subtle btn-sm" data-goto-view="v1">进入任务中心</button>
             </div>
             <div id="proj-cards-grid" class="v2-proj-grid"></div>
             <section id="proj-detail-panel" class="v2-section-card" aria-label="项目任务与交付明细" hidden>
@@ -346,11 +325,11 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">任务中心</h1>
-                <p class="muted">创建、筛选、追踪并预览确认后派发任务；模型回报完成不等同于平台验证通过。</p>
+                <p class="muted">创建后不会自动派发。执行回报须经平台验证。</p>
               </div>
               <div id="v1-kpi-wrap" class="metric-strip" aria-label="任务统计">
                 <div class="metric-item">
-                  <span class="metric-label">全部任务</span>
+                  <span class="metric-label">当前任务</span>
                   <strong id="kpi-total" class="metric-num">—</strong>
                 </div>
                 <div class="metric-sep" aria-hidden="true"></div>
@@ -373,7 +352,7 @@
 
             <form id="v1-create-form" class="hero-composer">
               <div class="composer-input-wrap">
-                <textarea id="v1-objective" name="objective" rows="2" required maxlength="600" placeholder="描述任务目标（提交后会先展示确认预览，不会误触直接派单）…"></textarea>
+                <textarea id="v1-objective" aria-label="任务目标" name="objective" rows="2" required maxlength="600" placeholder="描述任务目标和验收标准…"></textarea>
               </div>
 
               <div class="composer-toolbar">
@@ -400,7 +379,7 @@
               </div>
 
               <details id="v1-advanced-fields" class="composer-advanced">
-                <summary>展开项目技术参数（已按所选项目自动填好）</summary>
+                <summary>仓库、基准版本与测试命令</summary>
                 <div class="meta-inputs">
                   <label>项目仓库标识
                     <input id="v1-repo-ref" name="repo_ref" type="text" maxlength="500" placeholder="如 meowlauncher">
@@ -435,7 +414,7 @@
                 <input id="v1-task-search" type="search" class="inline-search" placeholder="筛选任务关键词…" aria-label="筛选任务关键词">
               </div>
 
-              <div id="v1-task-list" class="task-stream" role="list"></div>
+              <div id="v1-task-list" class="task-stream" role="group" aria-label="任务列表"></div>
             </div>
 
             <section id="v1-selected-detail" class="inspector-card" aria-label="任务详情与进度" hidden>
@@ -444,12 +423,15 @@
                   <span id="v1-sel-status" class="pill">待开始</span>
                   <h3 id="v1-sel-title" class="inspector-title">任务详情</h3>
                 </div>
-                <button id="v1-sel-dispatch-btn" type="button" class="btn-primary btn-sm">预览并派发执行</button>
+                <button id="v1-sel-dispatch-btn" type="button" disabled class="btn-primary btn-sm">预览并派发执行</button>
               </div>
 
               <section id="team-plan" aria-label="任务编制">
                 <div class="plan-head"><strong>任务编制</strong>
-                  <button id="team-save" type="button" class="btn-subtle btn-sm">保存本任务编制</button>
+                  <div class="v2-inline-actions">
+                    <button id="team-preview" type="button" class="btn-subtle btn-sm">预览编制</button>
+                    <button id="team-save" type="button" class="btn-subtle btn-sm" disabled>保存本任务编制</button>
+                  </div>
                 </div>
                 <div class="plan-fields">
                   <label>选人方式<select id="team-mode">
@@ -490,7 +472,7 @@
                 </div>
                 <div class="step-node" data-step="SUBMITTED">
                   <span class="step-num">2</span>
-                  <span class="step-text">AI 已提交</span>
+                  <span class="step-text">执行回报</span>
                 </div>
                 <div class="step-node" data-step="VERIFIED">
                   <span class="step-num">3</span>
@@ -514,7 +496,7 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">团队成员</h1>
-                <p class="muted">一个平台、一个团队：严格区分「AI 模型」「真实客户端」「执行能力」与「额度池」。</p>
+                <p class="muted">查看客户端心跳、会话绑定与额度状态。</p>
               </div>
               <button type="button" class="btn-subtle btn-sm" id="team-open-mcp-btn">MCP 接入配置</button>
             </div>
@@ -524,7 +506,7 @@
             <section class="v2-section-card" aria-label="执行能力与工具层">
               <div class="v2-card-head">
                 <div>
-                  <h2 class="v2-card-title">执行能力与工具层（非独立 AI 成员）</h2>
+                  <h2 class="v2-card-title">执行能力与工具</h2>
                   <p class="v2-card-desc">Codex（codex_cli_exec）属于工程执行能力，不作为独立 AI 成员或独立模型额度池展示。</p>
                 </div>
               </div>
@@ -539,7 +521,7 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">额度中心</h1>
-                <p class="muted">按真实订阅池与现金钱包分别展示；未知、过期或未通过门禁时禁止自动放行。</p>
+                <p class="muted">额度未知、过期或耗尽时不允许自动派发。</p>
               </div>
               <button class="btn-subtle btn-sm" id="quota-refresh" type="button">刷新额度观测</button>
             </div>
@@ -547,8 +529,8 @@
             <div class="v2-section-card" id="quota-center">
               <div class="v2-card-head">
                 <div>
-                  <h2 class="v2-card-title">订阅套餐与现金钱包观测</h2>
-                  <p class="muted" id="quota-status" role="status">等待读取额度观测…</p>
+                  <h2 class="v2-card-title">订阅与钱包</h2>
+                  <p class="muted" id="quota-status" role="status">正在读取本机记录…</p>
                 </div>
               </div>
               <div class="quota-grid" id="quota-groups"></div>
@@ -560,7 +542,7 @@
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
                   </svg>
-                  <h3 class="card-heading">V1 资源池门禁与工位</h3>
+                  <h3 class="card-heading">资源池与工位</h3>
                 </div>
                 <span class="pill st-warn">默认阻断未知额度</span>
               </div>
@@ -597,31 +579,31 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">审批中心</h1>
-                <p class="muted">集中呈现所有需要 Owner 拍板的合并、短期放行与待决事项，展示审批对象、风险与证据。</p>
+                <p class="muted">先核对任务、版本与测试证据，再审批。</p>
               </div>
             </div>
 
             <section class="v2-section-card" aria-label="待处理审批列表">
               <div class="v2-card-head">
                 <div>
-                  <h2 class="v2-card-title">待 Owner 处理队列</h2>
-                  <p class="v2-card-desc">来自 V1 已过测任务与历史桥待审批/待决策任务；无待办时如实显示为空。</p>
+                  <h2 class="v2-card-title">待审批队列</h2>
+                  <p class="v2-card-desc">包含已通过验证的任务和历史通道的待决事项。</p>
                 </div>
               </div>
               <div id="approvals-pending-list" class="v2-approval-list"></div>
             </section>
 
-            <details class="v2-section-card approval-details" id="v1-owner-approval-box" aria-label="负责人最终批准合并" open>
+            <details class="v2-section-card approval-details" id="v1-owner-approval-box" aria-label="负责人最终批准合并">
               <summary>
                 <span class="card-title-icon">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>
                   </svg>
-                  <span class="card-heading">Owner 批准合并（已通过自动验证的任务）</span>
+                  <span class="card-heading">负责人批准合并</span>
                 </span>
                 <span class="pill st-rev">仅 VERIFIED 任务可用</span>
               </summary>
-              <p class="muted compact-desc">仅通过确定性 Verifier 自动测试的任务可批准合并。Owner Token 仅用于本次提交，绝不保存在浏览器。</p>
+              <p class="muted compact-desc">仅审批验证通过的任务。请核对当前版本与证据，提交后会清空本次密钥。</p>
               <form id="v1-merge-form" class="stack-form">
                 <label>负责人密钥（Owner Token）
                   <input id="v1-owner-token" type="password" autocomplete="off" placeholder="粘贴你的负责人密钥">
@@ -660,7 +642,7 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">运行与审计</h1>
-                <p class="muted">统一查看任务事件审计、超时核对、实时客户端会话舱与历史双桥队列。</p>
+                <p class="muted">查阅操作记录、会话与历史任务。</p>
               </div>
               <div class="filter-pills" role="tablist" aria-label="运行与审计子模块">
                 <button type="button" class="filter-pill" data-ops-tab="events" aria-pressed="true">事件与审计</button>
@@ -676,7 +658,7 @@
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/>
                   </svg>
-                  <h3 class="card-heading">平台审计事件流</h3>
+                  <h3 class="card-heading">平台审计记录</h3>
                 </div>
                 <div class="v2-inline-actions">
                   <button id="ops-open-mcp-btn" type="button" class="btn-subtle btn-sm">MCP 接入配置</button>
@@ -745,7 +727,7 @@
                       </div>
                       <div id="cockpit-recipient-actions" class="cockpit-recipient-actions"></div>
                     </div>
-                    <textarea id="cockpit-input" rows="2" maxlength="8000" required placeholder="输入消息内容（点击发送后会先弹出目标会话与内容预览确认）…"></textarea>
+                    <textarea id="cockpit-input" aria-label="消息内容" rows="2" maxlength="8000" required placeholder="输入消息，发送前请核对收件人和内容…"></textarea>
                     <div class="cockpit-composer-bar">
                       <span id="cockpit-notice" class="live-notice" role="status" aria-live="polite"></span>
                       <div class="composer-tools-right">
@@ -785,7 +767,7 @@
                           <option value="gemini-neon">Gemini Neon</option>
                           <option value="gemini-hydrogen">Gemini Hydrogen</option>
                           <option value="deepseek">DeepSeek（受现金池门禁控制）</option>
-                          <option value="claude">Claude（本周暂停）</option>
+                          <option value="claude">Claude（需单独审批）</option>
                         </select>
                       </label>
                       <div class="check-row">
@@ -828,14 +810,14 @@
             <div class="v2-page-head">
               <div>
                 <h1 class="v2-page-title">设置</h1>
-                <p class="muted">管理双主题外观、本机会话安全与平台策略（自动化规则与通知写接口待后续接入）。</p>
+                <p class="muted">管理本地偏好、会话安全与额度采集。</p>
               </div>
             </div>
 
             <div class="v2-two-col">
               <section class="v2-section-card">
                 <h2 class="v2-card-title">主题与显示</h2>
-                <p class="v2-card-desc">完整瓷白 / 暗夜双主题即时生效，偏好仅存于本机浏览器，不保存任何密钥。</p>
+                <p class="v2-card-desc">偏好仅保存在当前浏览器。</p>
                 <div class="v2-theme-pair">
                   <button type="button" class="v2-theme-choice" data-set-theme="porcelain" aria-pressed="true">
                     <span class="theme-preview tp-porcelain"></span>
@@ -866,7 +848,7 @@
               <div class="v2-card-head">
                 <div>
                   <h2 class="v2-card-title">DeepSeek 额度采集配置</h2>
-                  <p class="v2-card-desc">填写 DEEPSEEK_API_KEY 后即可查询真实 CNY 钱包余额（仅调用官方只读 /user/balance，不触发推理；密钥仅存于本机受保护目录，浏览器不回显明文）。</p>
+                  <p class="v2-card-desc">密钥保存在本机。只查询官方余额，不启动推理；查询结果不等同于执行授权。</p>
                 </div>
                 <span id="v2-ds-key-status" class="pill st-wait">未配置</span>
               </div>
@@ -893,9 +875,9 @@
               <div class="v2-card-head">
                 <div>
                   <h2 class="v2-card-title">平台运行策略（只读）</h2>
-                  <p class="v2-card-desc">自动调度规则、通知推送等写接口暂未开放（待接入）；以下为当前后端真实生效策略。</p>
+                  <p class="v2-card-desc">此处不能更改调度规则或通知设置。</p>
                 </div>
-                <span class="pill">只读 · 待接入配置写入</span>
+                <span class="pill">只读</span>
               </div>
               <div id="settings-policy-list" class="v2-kv-grid"></div>
             </section>
@@ -965,7 +947,7 @@
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
       </svg>
-      <input id="cmd-input" type="text" placeholder="输入关键词：跳转页面、切换瓷白/暗夜主题、套用模板…" autocomplete="off">
+      <input id="cmd-input" aria-label="查找页面或指令" type="text" placeholder="输入关键词：跳转页面、切换瓷白/暗夜主题、套用模板…" autocomplete="off">
       <kbd>ESC</kbd>
     </div>
     <div id="cmd-results" class="cmd-results" role="listbox"></div>
@@ -973,7 +955,7 @@
 
   <!-- 外观与偏好抽屉（保留兼容预设管理） -->
   <div id="customizer-backdrop" class="modal-backdrop" hidden></div>
-  <aside id="customize-drawer" class="studio-drawer" aria-label="外观与偏好设置" hidden>
+  <aside role="dialog" aria-modal="true" id="customize-drawer" class="studio-drawer" aria-label="外观与偏好设置" hidden>
     <div class="drawer-head">
       <div>
         <h3>外观与偏好</h3>
