@@ -236,6 +236,11 @@ function quotaResetHint(metric, resetAt, historical) {
     : " · 重置时间暂未提供";
 }
 
+function appendQuotaMetric(list, label, value, reset) {
+  list.append(el("dt", label), el("dd", value));
+  if (reset) list.append(el("dd", reset.replace(/^ · /, ""), "quota-reset"));
+}
+
 async function loadQuotaCenter() {
   const list = byId("quota-groups"), status = byId("quota-status");
   if (!authed || !list || !status) return;
@@ -246,6 +251,7 @@ async function loadQuotaCenter() {
     if (!Array.isArray(data.groups)) throw new Error("quota data");
     quotaState = { loaded: true, error: "", data };
     list.replaceChildren(...data.groups.map(g => {
+      const ref = data.widget_readings?.[g.id];
       const isCodex = g.id === "work_codex";
       const title = isCodex ? "Codex" : g.id === "gemini" ? "Gemini" : g.title;
       const card = el("article", undefined, "quota-card");
@@ -257,32 +263,30 @@ async function loadQuotaCenter() {
           ? m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(2)
           : m.state === "not_applicable" ? "不适用" : "未知";
         const reset = known ? quotaResetHint(m, m.reset_at, g.status === "historical") : "";
-        dl.append(el("dt", m.label), el("dd", value + reset));
+        appendQuotaMetric(dl, m.label, value, reset);
       }
       const when = g.checked_at ? " · " + new Date(g.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
       card.append(
         el("h3", title),
         el("p", g.provider + " · " + g.plan, "muted"),
         ...(isCodex || !g.models ? [] : [el("p", g.models, "muted")]),
-        el("p", state, "quota-state"),
-        dl,
-        el("p", (g.source || "未采集") + when, "muted")
+        el("p", !known && ref ? "派单额度未核验" : state, "quota-state"),
+        ...(!known && ref ? [] : [dl, el("p", (g.source || "未采集") + when, "muted")])
       );
-      const ref = data.widget_readings?.[g.id];
       if (ref) {
         const localTime = iso => new Date(iso).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
         const values = el("dl");
         for (const m of ref.metrics) {
           const amount = m.unit === "%" ? m.value + "%" : "¥" + m.value.toFixed(4);
           const reset = quotaResetHint(m, m.reset, m.historical);
-          values.append(el("dt", m.label), el("dd", (m.historical ? "历史 " : "") + amount + reset));
+          appendQuotaMetric(values, m.label, (m.historical ? "历史 " : "") + amount, reset);
         }
-        card.append(el("hr"), el("strong", ref.source + " · 仅供参考"),
-          el("p", localTime(ref.at) + " · 未验证执行账户，不用于派单", "muted"), values);
+        card.append(el("strong", ref.source + " · 仅供参考", "quota-reference"), values,
+          el("p", localTime(ref.at) + " 采集", "muted"));
       }
       return card;
     }));
-    status.textContent = "已读取本机记录。刷新按钮不会登录厂商或消耗模型额度。";
+    status.textContent = "挂件读数仅供参考，不用于派单。刷新只读取本机记录。";
     renderV2Pages();
   } catch (err) {
     if (!authed || request !== quotaRequest) return;
