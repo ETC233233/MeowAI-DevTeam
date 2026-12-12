@@ -20,6 +20,8 @@ REQUIRED_MODEL_FIELDS = (
 )
 
 # Shared by the desktop, CLI, handoff audit and cockpit.
+# Harness account auth is independent of the wallet query and deepseek-official.
+DSH_EXECUTION_PROVIDER = "deepseek-account"
 ASTRA_ID = "gpt-6.3-astra"
 ASTRA_LABEL = ASTRA_ID.replace("gpt-", "GPT-").replace("-astra", " Astra")
 

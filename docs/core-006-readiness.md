@@ -12,4 +12,8 @@
 
 设置页列出派单开关、客户端、预算门禁、执行账户和受控执行器的阻塞项。任务编制预览和确认按选中的执行或复核通道检查，DeepSeek 不依赖 Antigravity 桥。余额核验结果不授予执行权限。
 
-本机当前集成使用 deepseek-account。若继续使用该入口，需取得可与查询钱包独立比对的身份凭据。若改用 API Key 计费入口，需另行授权付费执行凭据及用途，验证实际运行的客户端使用指定凭据且不会回退到其他账户，并通过预算预留、取消、结算、重启不重发验收。现有余额查询密钥未授权用于推理。
+## 两条登录通道可以共存
+
+[账号通道](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-deepseek-account/README.zh.md) 使用 deepseek-account。用户在开发平台完成登录，MeowAI 不收集手机号和验证码。账号退出不能转用查询 Key 执行。
+
+[API Key 通道](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-deepseek-api-key/README.zh.md) 为 deepseek-official，有独立的凭据解析与模型目录。MeowAI 的余额查询直接调用官方只读 API，不启用此推理通道。两条通道可在 Harness 中共存，当前项目只派发账号通道。观察到其他通道时，保留预算等待对账，不自动重试。通道相符只说明鉴权类型相符，无法证明钱包归属。

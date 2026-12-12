@@ -130,6 +130,20 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
                     prompt="fixture", workspace_path=str(self.root))
         return adapter, budget, args, calls
 
+    def test_same_model_on_api_key_route_does_not_settle_account_wallet(self):
+        adapter, budget, args, calls = self._settlement_fixture()
+        evidence = dict(evidence_found=True, observed_model="deepseek-flash", observed_effort="low",
+                        observed_provider="deepseek-official", observed_cost_cny=0.1, evidence_ref="fixture")
+        with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=evidence):
+            result = adapter.trigger_attempt(**args)
+        self.assertEqual(result["outcome"], "UNCERTAIN")
+        self.assertEqual(result["param_verification"]["status"], "MISMATCH")
+        self.assertFalse(result["param_verification"]["provider_matched"])
+        self.assertTrue(result["param_verification"]["model_matched"])
+        self.assertEqual(len(budget.list_active_reservations()), 1)
+        self.assertEqual(adapter.trigger_attempt(**args)["outcome"], "SUPPRESSED_DUPLICATE")
+        self.assertEqual(len(calls), 1)
+
     def test_wallet_drop_after_reserve_denies_before_runner(self):
         adapter, budget, args, calls = self._settlement_fixture()
         reserve = budget.reserve

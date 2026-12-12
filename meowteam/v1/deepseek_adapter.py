@@ -34,6 +34,7 @@ from ..budget import BudgetGate
 from .client_capabilities import validate_client_entrypoint
 from .cockpit import _decompress_complete_zstd_frames, default_deepseek_sessions_dir
 from .engine import EngineError, V1ControlEngine
+from .profiles import DSH_EXECUTION_PROVIDER
 from .handoff import evaluate_param_verification
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
@@ -41,7 +42,7 @@ _LAUNCHABLE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING")
 
 DSH_MODEL_MAP: dict[str, tuple[str, str]] = {
     # Canonical V1 model_id -> (dsh provider, dsh model slug)
-    "deepseek-v4.1-flash-1017": ("deepseek-account", "deepseek-flash"),
+    "deepseek-v4.1-flash-1017": (DSH_EXECUTION_PROVIDER, "deepseek-flash"),
 }
 
 
@@ -749,7 +750,7 @@ class DeepSeekHarnessAdapter:
                     "gate": {"allowed": False, "code": claim["code"], "gate": "launch_claim",
                              "reason": "budget claim unavailable"}}
 
-        provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), ("deepseek-account", model_id.strip().lower()))
+        provider, dsh_model = DSH_MODEL_MAP.get(model_id.strip().lower(), (DSH_EXECUTION_PROVIDER, model_id.strip().lower()))
 
         # 5A. Webhook path (reuses wake-readiness-probe.mjs trigger file; no effort/resume allowed here)
         if entrypoint == "deepseek_harness_webhook":
@@ -931,6 +932,17 @@ class DeepSeekHarnessAdapter:
             evidence_ref=ev["evidence_ref"],
             source="deepseek_harness_adapter",
         )
+
+        # A different credential route can charge a different wallet. Keep the hold.
+        provider_match = param_res["param_verification"].get("provider_matched")
+        if provider_match is False or (provider_match is None and self.engine.require_attested_quota):
+            rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain",
+                                    detail="Harness execution provider not verified; reconciliation required")
+            return {"outcome": "UNCERTAIN", "dispatched": True, "entrypoint": entrypoint,
+                    "external_session_id": observed_session_id, "exit_code": proc.returncode,
+                    "reservation_id": reservation_id, "budget_state": "reserved", "budget_commit": None,
+                    "launch": rec, "param_evidence": ev, "param_verification": param_res["param_verification"],
+                    "stop_confirmation": None}
 
         # 7. Budget settlement & platform-controlled stop confirmation:
         #    - Clean success (rc=0): settle using trusted observed cost if present (else conservative estimate)

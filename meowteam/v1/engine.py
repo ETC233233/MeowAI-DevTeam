@@ -27,7 +27,7 @@ from .handoff import (
     evaluate_param_verification,
 )
 from .migrations import apply_migrations
-from .profiles import ModelProfilesRegistry, load_model_profiles
+from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, load_model_profiles
 from .qa_evidence import (
     default_agy_brain_dir,
     inspect_dispatch_execution_model,
@@ -2279,6 +2279,16 @@ class V1ControlEngine:
                 observed_model=observed_model,
                 observed_effort=observed_effort,
             )
+            if att["pool_id"] == "deepseek":
+                provider = (clean_prov or "").lower()
+                verdict["expected_provider"] = DSH_EXECUTION_PROVIDER
+                verdict["provider_matched"] = (
+                    None if provider in ("", "unknown") else provider == DSH_EXECUTION_PROVIDER
+                )
+                if verdict["provider_matched"] is False:
+                    verdict["status"] = "MISMATCH"
+                elif verdict["provider_matched"] is None and verdict["status"] == "MATCHED":
+                    verdict["status"] = "UNKNOWN"
             conn.execute(
                 """
                 UPDATE attempts
