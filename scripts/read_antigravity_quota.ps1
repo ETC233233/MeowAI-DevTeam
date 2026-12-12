@@ -38,11 +38,17 @@ function Assert-HubAcl([Security.AccessControl.FileSystemSecurity]$Acl, [string]
     # An ACE can carry unmapped Win32 generic bits, which FileSystemRights does not name.
     $genericWrite = 0x40000000
     $genericAll = 0x10000000
+    $blocked = [int]$mutating -bor $genericWrite -bor $genericAll
+    if ($Acl -is [Security.AccessControl.FileSecurity]) {
+        # ReadData on a Hub file discloses its contents. On a directory the same bit is ListDirectory.
+        $genericRead = [int]::MinValue # Win32 GENERIC_READ, 0x80000000
+        $blocked = $blocked -bor [Security.AccessControl.FileSystemRights]::ReadData -bor $genericRead
+    }
     foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -eq 'Allow' -and
             !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
             $trusted -notcontains $rule.IdentityReference.Value -and
-            ([int]$rule.FileSystemRights -band ([int]$mutating -bor $genericWrite -bor $genericAll))) {
+            ([int]$rule.FileSystemRights -band $blocked)) {
             throw 'untrusted_hub_access'
         }
     }

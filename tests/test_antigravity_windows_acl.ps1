@@ -5,12 +5,14 @@ $owner = 'S-1-5-21-1-2-3-1001'
 $other = 'S-1-5-21-1-2-3-1002'
 $cases = 0
 
-function Test-HubAcl([string]$Name, [string]$Ace, [string]$Expected, [string]$AclOwner = $owner) {
+function Test-HubAcl([string]$Name, [string]$Ace, [string]$Expected, [string]$AclOwner = $owner,
+                     [string]$ExpectedFile = $Expected) {
     foreach ($security in @([Security.AccessControl.DirectorySecurity]::new(), [Security.AccessControl.FileSecurity]::new())) {
         $security.SetSecurityDescriptorSddlForm("O:${AclOwner}D:$Ace")
         $actual = 'allowed'
         try { Assert-HubAcl $security $owner } catch { $actual = $_.Exception.Message }
-        if ($actual -ne $Expected) { throw "$Name ($($security.GetType().Name)): expected $Expected, got $actual" }
+        $expectedResult = if ($security -is [Security.AccessControl.FileSecurity]) { $ExpectedFile } else { $Expected }
+        if ($actual -ne $expectedResult) { throw "$Name ($($security.GetType().Name)): expected $expectedResult, got $actual" }
         Write-Output "PASS $Name ($($security.GetType().Name))"
         $script:cases++
     }
@@ -32,7 +34,15 @@ foreach ($entry in $rights.GetEnumerator()) {
     Test-HubAcl "$($entry.Key) explicit" "(A;;$mask;;;$other)" $rejected
     Test-HubAcl "$($entry.Key) inherited" "(A;ID;$mask;;;$other)" $rejected
 }
-Test-HubAcl 'read only' "(A;;FR;;;$other)" 'allowed'
+$readData = '0x{0:X}' -f [int][Security.AccessControl.FileSystemRights]::ReadData
+foreach ($mask in @($readData, 'FR', 'GR')) {
+    Test-HubAcl "$mask explicit read" "(A;;$mask;;;$other)" 'allowed' -ExpectedFile $rejected
+    Test-HubAcl "$mask inherited read" "(A;ID;$mask;;;$other)" 'allowed' -ExpectedFile $rejected
+}
+$traverse = '0x{0:X}' -f [int][Security.AccessControl.FileSystemRights]::Traverse
+Test-HubAcl 'traverse without read data' "(A;;$traverse;;;$other)" 'allowed'
+Test-HubAcl 'inherit-only generic read' "(A;OICIIO;GR;;;$other)" 'allowed'
+Test-HubAcl 'trusted inherited generic read' "(A;ID;GR;;;$owner)" 'allowed'
 Test-HubAcl 'inherit-only ACE on current object' "(A;OICIIO;FA;;;$other)" 'allowed'
 Test-HubAcl 'effective inherited descendant ACE' "(A;OICIID;FA;;;$other)" $rejected
 Test-HubAcl 'deny ACE' "(D;;FA;;;$other)" 'allowed'
