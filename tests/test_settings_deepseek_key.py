@@ -123,6 +123,8 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertIsNone(g0.json()["masked_key"])
             self.assertIsNone(g0.json()["source"])
             self.assertEqual(g0.json()["pool"]["effective_availability"], "UNKNOWN")
+            self.assertIsNone(g0.json()["wallet_budget"]["task_cap"])
+            self.assertEqual(g0.json()["wallet_budget"]["daily_cap"], 10)
 
             # Refresh without key -> 409 DEEPSEEK_KEY_MISSING
             r0 = self.hub.post("/api/v1/engine/settings/deepseek-quota/refresh", json={}, headers=sess)

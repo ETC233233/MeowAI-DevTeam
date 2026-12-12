@@ -377,6 +377,12 @@ class BudgetGate:
                 return {"allow": False, "code": "QUOTA_EXHAUSTED"}
             if not self._target_allowed("deepseek") or not self._assignee_allowed("deepseek"):
                 return {"allow": False, "code": "TARGET_DISABLED"}
+            # The current reservation is already counted. Other work can settle
+            # above estimate between reservation and launch.
+            if self._member_used("deepseek", now) > float(self.config["member_daily_cap"]) + _TOLERANCE:
+                return {"allow": False, "code": "BUDGET_MEMBER"}
+            if self._pool_used("deepseek", now) > float(self.config["daily_cap"]["deepseek"]) + _TOLERANCE:
+                return {"allow": False, "code": "BUDGET_GLOBAL"}
             consumed = float(self._clock())
             if not row["created_at"] <= consumed < row["expires_at"]:
                 return {"allow": False, "code": "QUOTA_EXPIRED"}
@@ -569,6 +575,7 @@ class BudgetGate:
                 committed = self._committed_units(now=now, pool=pool)
                 pools[pool] = {
                     "unit": POOL_UNITS[pool],
+                    "task_cap": None if pool == "deepseek" else self.config["task_cap"],
                     "daily_cap": cap,
                     "reserved": reserved,
                     "committed": committed,
@@ -585,6 +592,7 @@ class BudgetGate:
                 members[assignee] = {
                     "pool": pool,
                     "unit": POOL_UNITS[pool],
+                    "task_cap": None if pool == "deepseek" else self.config["task_cap"],
                     "daily_cap": cap,
                     "reserved": reserved,
                     "committed": committed,
@@ -732,7 +740,8 @@ class BudgetGate:
             )
             return result, None
 
-        if cost > float(self.config["task_cap"]) + _TOLERANCE:
+        # Wallet reservations are estimates. DeepSeek has daily controls only.
+        if pool != "deepseek" and cost > float(self.config["task_cap"]) + _TOLERANCE:
             result = self._result(
                 False, "BUDGET_TASK",
                 f"estimated cost {cost} exceeds task cap {self.config['task_cap']}",

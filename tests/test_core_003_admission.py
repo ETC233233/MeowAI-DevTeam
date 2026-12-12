@@ -43,6 +43,30 @@ class BudgetAdmissionTests(unittest.TestCase):
         self.assertTrue(result["allow"])
         return result["reservation_id"], args
 
+    def test_deepseek_has_no_per_task_limit_but_daily_and_wallet_limits_hold(self):
+        gate = self.gate()
+        self.observation(50)
+        args = dict(assignee="deepseek", execution_id="above-old-limit", estimated_cost=7)
+        self.assertTrue(gate.preflight(**args)["allow"])
+        self.assertTrue(gate.reserve(**args)["allow"])
+        self.assertEqual(gate.reserve(**dict(args, execution_id="over-day"))["code"], "BUDGET_GLOBAL")
+        pools = gate.budget_view()["pools"]
+        self.assertIsNone(pools["deepseek"]["task_cap"])
+        self.assertEqual(pools["gemini"]["task_cap"], 5)
+        gate.config["member_daily_cap"] = 7
+        self.assertEqual(self.reserve(gate, "member")["code"], "BUDGET_MEMBER")
+        self.observation(7)
+        self.assertEqual(self.reserve(gate, "wallet")["code"], "QUOTA_EXHAUSTED")
+
+    def test_actual_cost_above_estimate_stops_pending_launch(self):
+        gate = self.gate()
+        self.observation(50)
+        first = self.reserve(gate, "first")
+        rid, args = self.claim_fixture(gate)
+        self.assertTrue(gate.commit(first["reservation_id"], actual_cost=11)["committed"])
+        self.assertEqual(gate.consume_launch(rid, **args)["code"], "BUDGET_GLOBAL")
+        self.assertEqual(gate.budget_view()["pools"]["deepseek"]["actual_committed"], 11)
+
     def test_claim_is_single_use_across_process_connections_and_restart(self):
         self.observation(1)
         one, two = self.gate(), self.gate()

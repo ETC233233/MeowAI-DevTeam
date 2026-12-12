@@ -3149,8 +3149,16 @@ function renderDeepSeekSettingsStatus(data) {
 
 async function loadDeepSeekSettings() {
   if (!authed) return;
+  const budget = byId("v2-ds-budget");
+  if (budget) budget.textContent = "钱包预算待核验";
   try {
     const data = await api("/api/v1/engine/settings/deepseek-quota");
+    if (!authed) return;
+    const wallet = data.wallet_budget;
+    if (budget && wallet && wallet.task_cap === null && Number.isFinite(wallet.daily_cap)) {
+      budget.textContent = "不设单次上限 · 每日派单预算 ¥" + wallet.daily_cap.toFixed(2) +
+        "（UTC） · 按预估费用准入，实际扣费可能超过预算";
+    }
     renderDeepSeekSettingsStatus(data);
   } catch (err) {
     if (authed) setDeepSeekFeedback(err?.message || "读取 DeepSeek 配置失败", "err");

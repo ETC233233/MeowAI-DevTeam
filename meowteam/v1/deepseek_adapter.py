@@ -632,7 +632,7 @@ class DeepSeekHarnessAdapter:
                     "allowed": False,
                     "gate": "execution_admission",
                     "code": "EXECUTION_ADMISSION_REQUIRED",
-                    "reason": "DeepSeek Harness account and enforceable cost limit are unverified",
+                    "reason": "DeepSeek Harness 执行账户尚未与余额账户核验，受控执行器未接入",
                 },
             }
 
