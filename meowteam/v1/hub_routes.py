@@ -118,6 +118,15 @@ class V1ReopenInput(V1ReasonInput):
     commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class V1ResolveReconcileInput(StrictModel):
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    observed_status: str = Field(min_length=1, max_length=32)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    evidence_ref: str | None = Field(default=None, max_length=500)
+    reason: str = Field(default="", max_length=300)
+    extend_lease_seconds: float = Field(default=300.0, gt=0, le=86400)
+
+
 class V1ParamEvidenceInput(StrictModel):
     task_id: str = Field(min_length=1, max_length=64)
     session_id: str = Field(min_length=1, max_length=64)
@@ -734,31 +743,25 @@ def build_v1_engine_routes(
                 entrypoint = (body.client_entrypoint or "").strip() or "codex_cli_exec"
                 resolved_effort = str(attempt.get("effort") or body.effort or "medium").strip().lower()
 
-                launch_started = True
-                codex_res = await asyncio.to_thread(
-                    active_codex_adapter.trigger_attempt,
+                pre_gate = await asyncio.to_thread(
+                    active_codex_adapter.check_quota_gate,
                     task_id=task["task_id"],
                     attempt_id=attempt["attempt_id"],
                     dispatch_id=attempt["dispatch_id"],
-                    prompt=prompt,
-                    workspace_path=resolved_workspace,
-                    entrypoint=entrypoint,
-                    model_id=attempt["model_id"],
-                    effort=resolved_effort,
-                    override_id=body.override_id,
+                    allow_v1_override_id=body.override_id,
+                    require_attempt=True,
+                    requested_model=attempt["model_id"],
+                    requested_effort=resolved_effort,
                 )
-
-                outcome = str(codex_res.get("outcome") or "")
-                if outcome == "GATE_BLOCKED":
+                if not pre_gate.get("allowed"):
                     if prepared_wt_path and orchestrator is not None:
                         await asyncio.to_thread(
                             orchestrator.cleanup_attempt_worktree,
                             repo_ref=str(task.get("repo_ref") or ""),
                             worktree_path=prepared_wt_path,
                         )
-                    gate_info = codex_res.get("gate") or {}
-                    gate_code = str(gate_info.get("code") or "QUOTA_UNKNOWN")
-                    gate_reason = str(gate_info.get("reason") or "Codex gate blocked launch")
+                    gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
+                    gate_reason = str(pre_gate.get("reason") or "Codex gate blocked launch")
                     engine.fail_attempt(
                         attempt_id=attempt["attempt_id"],
                         dispatch_id=attempt["dispatch_id"],
@@ -775,64 +778,122 @@ def build_v1_engine_routes(
                             "code": gate_code,
                             "detail": gate_reason,
                             "attempt": engine.get_attempt(attempt["attempt_id"]),
-                            "codex_dispatch": codex_res,
+                            "codex_dispatch": {"outcome": "GATE_BLOCKED", "gate": pre_gate},
                         },
                         status_code=status_code,
                     )
 
-                report_id = f"codex-{attempt['attempt_id']}-{attempt['dispatch_id']}"
-                if outcome == "COMPLETED":
-                    stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{attempt['attempt_id']}"
-                    result["report"] = engine.receive_client_report(
-                        task_id=task["task_id"],
-                        attempt_id=attempt["attempt_id"],
-                        dispatch_id=attempt["dispatch_id"],
-                        report_id=report_id,
-                        event_type="PROGRESS",
-                        payload={
-                            "entrypoint": entrypoint,
-                            "thread_id": codex_res.get("thread_id") or "",
-                            "exit_code": codex_res.get("exit_code", 0),
-                            "execution_status": "completed_readonly",
-                            "final_message": codex_res.get("final_message") or "",
-                            "param_verification": codex_res.get("param_verification") or "",
-                            "param_evidence": codex_res.get("param_evidence") or {},
-                        },
-                        evidence_ref=str(stop_ev),
-                        source="codex_cli_adapter",
-                    )
-                elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
-                    engine.hold_uncertain_dispatch(
-                        attempt_id=attempt["attempt_id"],
-                        dispatch_id=attempt["dispatch_id"],
-                        source="codex_cli_adapter",
-                    )
-                else:
-                    fail_detail = str(
-                        (codex_res.get("launch") or {}).get("detail")
-                        or f"codex launch outcome={outcome} exit_code={codex_res.get('exit_code')}"
-                    )
-                    result["report"] = engine.receive_client_report(
-                        task_id=task["task_id"],
-                        attempt_id=attempt["attempt_id"],
-                        dispatch_id=attempt["dispatch_id"],
-                        report_id=report_id,
-                        event_type="FAILED",
-                        payload={
-                            "entrypoint": entrypoint,
-                            "outcome": outcome,
-                            "exit_code": codex_res.get("exit_code"),
-                            "reason": fail_detail,
-                        },
-                        source="codex_cli_adapter",
-                    )
+                tid_bg = task["task_id"]
+                aid_bg = attempt["attempt_id"]
+                did_bg = attempt["dispatch_id"]
+                model_bg = attempt["model_id"]
+                override_bg = body.override_id
+                wt_bg = prepared_wt_path
+                repo_bg = str(task.get("repo_ref") or "")
 
-                result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                async def _run_codex_background() -> None:
+                    try:
+                        codex_res = await asyncio.to_thread(
+                            active_codex_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint=entrypoint,
+                            model_id=model_bg,
+                            effort=resolved_effort,
+                            override_id=override_bg,
+                            timeout_seconds=300.0,
+                        )
+                        outcome = str(codex_res.get("outcome") or "")
+                        report_id = f"codex-{aid_bg}-{did_bg}"
+                        if outcome == "GATE_BLOCKED":
+                            if wt_bg and orchestrator is not None:
+                                await asyncio.to_thread(
+                                    orchestrator.cleanup_attempt_worktree,
+                                    repo_ref=repo_bg,
+                                    worktree_path=wt_bg,
+                                )
+                            gate_info = codex_res.get("gate") or {}
+                            engine.fail_attempt(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                reason=f"codex gate blocked: {gate_info.get('code')}: {gate_info.get('reason')}",
+                                source="codex_cli_adapter",
+                            )
+                        elif outcome == "COMPLETED":
+                            stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                            engine.receive_client_report(
+                                task_id=tid_bg,
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                report_id=report_id,
+                                event_type="PROGRESS",
+                                payload={
+                                    "entrypoint": entrypoint,
+                                    "thread_id": codex_res.get("thread_id") or "",
+                                    "exit_code": codex_res.get("exit_code", 0),
+                                    "execution_status": "completed_readonly",
+                                    "final_message": codex_res.get("final_message") or "",
+                                    "param_verification": codex_res.get("param_verification") or "",
+                                    "param_evidence": codex_res.get("param_evidence") or {},
+                                },
+                                evidence_ref=str(stop_ev),
+                                source="codex_cli_adapter",
+                            )
+                        elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                source="codex_cli_adapter",
+                            )
+                        else:
+                            fail_detail = str(
+                                (codex_res.get("launch") or {}).get("detail")
+                                or f"codex launch outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                            )
+                            engine.receive_client_report(
+                                task_id=tid_bg,
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                report_id=report_id,
+                                event_type="FAILED",
+                                payload={
+                                    "entrypoint": entrypoint,
+                                    "outcome": outcome,
+                                    "exit_code": codex_res.get("exit_code"),
+                                    "reason": fail_detail,
+                                },
+                                source="codex_cli_adapter",
+                            )
+                    except (Exception, asyncio.CancelledError):
+                        try:
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                source="codex_cli_adapter",
+                            )
+                        except Exception:
+                            pass
+
+                bg_tasks = getattr(r.app.state, "codex_bg_tasks", None)
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    r.app.state.codex_bg_tasks = bg_tasks
+                launch_started = True
+                bg_task = asyncio.create_task(_run_codex_background())
+                bg_tasks.add(bg_task)
+                bg_task.add_done_callback(bg_tasks.discard)
+
+                result["attempt"] = engine.get_attempt(aid_bg)
                 result["codex_dispatch"] = {
-                    "task_id": task["task_id"],
-                    "attempt_id": attempt["attempt_id"],
-                    "dispatch_id": attempt["dispatch_id"],
-                    **codex_res,
+                    "outcome": "ACCEPTED_ASYNC",
+                    "dispatched": True,
+                    "entrypoint": entrypoint,
+                    "task_id": tid_bg,
+                    "attempt_id": aid_bg,
+                    "dispatch_id": did_bg,
                 }
                 return JSONResponse(result, status_code=201)
             except (Exception, asyncio.CancelledError) as exc:
@@ -1191,6 +1252,22 @@ def build_v1_engine_routes(
         require_control_auth(r)
         moved = engine.reconcile_timeouts()
         return JSONResponse({"reconciling": moved})
+
+    async def resolve_reconciliation_endpoint(r: Request):
+        bearer, sess = resolve_auth(r)
+        owner_only(bearer, sess)
+        body = await payload(r, V1ResolveReconcileInput)
+        att = engine.resolve_reconciliation(
+            attempt_id=r.path_params["attempt_id"],
+            dispatch_id=body.dispatch_id,
+            observed_status=body.observed_status,
+            commit_sha=body.commit_sha,
+            evidence_ref=body.evidence_ref,
+            reason=body.reason,
+            extend_lease_seconds=body.extend_lease_seconds,
+            source="owner",
+        )
+        return JSONResponse({"attempt": att}, status_code=200)
 
     async def profiles_endpoint(r: Request):
         require_verified_read_auth(r)
@@ -1655,6 +1732,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/tasks/{task_id}/unfreeze", unfreeze_task_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/reopen", reopen_task_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reconcile-timeouts", reconcile_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/attempts/{attempt_id}/resolve-reconciliation", resolve_reconciliation_endpoint, methods=["POST"]),
         Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
         Route("/api/v1/engine/client-capabilities", client_capabilities_endpoint, methods=["GET"]),
         Route("/api/v1/engine/attempts/{attempt_id}/param-evidence", param_evidence_endpoint, methods=["POST"]),
