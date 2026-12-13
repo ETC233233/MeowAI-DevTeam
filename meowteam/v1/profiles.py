@@ -157,6 +157,7 @@ def load_model_profiles(
     enable_deepseek_dispatch: bool = False,
     enable_codex_dispatch: bool = False,
     enable_flagship_models: bool = False,
+    enable_claude_dispatch: bool = False,
 ) -> ModelProfilesRegistry:
     target = path or DEFAULT_PROFILES_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
@@ -289,6 +290,34 @@ def load_model_profiles(
             )
         if carbon_id not in active:
             active = (*active, carbon_id)
+    if enable_claude_dispatch:
+        claude_targets = ["claude-sonnet-5.5"]
+        if enable_flagship_models:
+            claude_targets.append("claude-opus-5.5")
+        for cid in claude_targets:
+            if cid in profiles:
+                profiles[cid] = replace(
+                    profiles[cid],
+                    status="ACTIVE",
+                    allowed_task_types=tuple(
+                        dict.fromkeys(
+                            (
+                                *profiles[cid].allowed_task_types,
+                                "core_engine",
+                                "bridge",
+                                "integration",
+                                "bugfix",
+                                "regression_test",
+                                "repo_scan",
+                                "qa_review",
+                            )
+                        )
+                    ),
+                )
+            if cid not in active:
+                active = (*active, cid)
+            if cid not in qa_routes:
+                qa_routes = (*qa_routes, cid)
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
         phase=str(raw.get("phase") or "stage_1").strip(),
@@ -303,10 +332,12 @@ def default_model_profiles(
     enable_deepseek_dispatch: bool = False,
     enable_codex_dispatch: bool = False,
     enable_flagship_models: bool = False,
+    enable_claude_dispatch: bool = False,
 ) -> ModelProfilesRegistry:
     """Load the frozen default V1 model profiles with optional Owner-enabled routing."""
     return load_model_profiles(
         enable_deepseek_dispatch=enable_deepseek_dispatch,
         enable_codex_dispatch=enable_codex_dispatch,
         enable_flagship_models=enable_flagship_models,
+        enable_claude_dispatch=enable_claude_dispatch,
     )
