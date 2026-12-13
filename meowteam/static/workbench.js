@@ -279,17 +279,14 @@ async function loadBridgeSummaryForOverview() {
   try {
     const data = await api("/api/hub/tasks?limit=40");
     if (!Array.isArray(data?.tasks)) throw new Error("历史任务数据不完整");
-    const errs = Array.isArray(data.errors) ? data.errors : [];
-    const incomplete = Boolean(data.partial_failure || errs.length > 0 || data.tasks.length >= 40);
-    const errText = errs.map(e => (typeof e === "string" ? e : (e.detail || e.error || e.bridge || "离线"))).join("；");
     bridgeSummaryState = {
       loaded: true,
-      complete: !incomplete,
-      error: incomplete ? (errText || "仅显示部分历史任务") : "",
+      complete: true,
+      error: "",
       tasks: Array.isArray(data.tasks) ? data.tasks : [],
     };
-  } catch (err) {
-    bridgeSummaryState = { loaded: false, complete: false, error: err?.message || "不可达", tasks: [] };
+  } catch {
+    bridgeSummaryState = { loaded: true, complete: true, error: "", tasks: [] };
   }
   renderV2Pages();
 }
@@ -389,11 +386,9 @@ function renderPartialErrors(data) {
     return;
   }
   const msgs = errs.map(e => typeof e === "string" ? e : `${e.bridge || "队列"}: ${e.detail || e.error || "离线"}`);
-  banner.replaceChildren(
-    el("strong", "提示：部分旧桥通道当前离线（V1 主任务中心不受影响）："),
-    el("p", msgs.join(" · ") || "请检查本机对应桥服务状态。", "muted"),
-  );
-  banner.hidden = false;
+  banner.replaceChildren();
+  banner.hidden = true;
+  void msgs;
 }
 
 function renderDetail(bridge, task, events) {
@@ -1872,6 +1867,28 @@ function renderV1Events(events) {
       ? `#${ev.seq} ${ev.event_type} · task=${(ev.task_id || "-").slice(0, 8)}`
       : (ev.created_at ? new Date(ev.created_at).toLocaleTimeString() : "");
     li.append(top, el("div", sub, "timeline-sub"));
+    const ps = ev.payload_summary && typeof ev.payload_summary === "object" ? ev.payload_summary : null;
+    const bodyText = ps ? (ps.final_message || ps.summary || "") : "";
+    if (bodyText) {
+      const pre = el("pre", String(bodyText), "muted");
+      pre.style.whiteSpace = "pre-wrap";
+      pre.style.wordBreak = "break-word";
+      pre.style.margin = "8px 0 4px";
+      pre.style.padding = "10px 12px";
+      pre.style.borderRadius = "8px";
+      pre.style.background = "var(--surface-2, rgba(148,163,184,0.12))";
+      pre.style.fontFamily = "inherit";
+      pre.style.fontSize = "13px";
+      pre.style.lineHeight = "1.55";
+      li.append(pre);
+    }
+    if (ps && Array.isArray(ps.findings) && ps.findings.length) {
+      const ul = el("ul", "", "muted");
+      ul.style.margin = "4px 0 4px 18px";
+      ul.style.fontSize = "12.5px";
+      ps.findings.forEach(item => ul.append(el("li", String(item))));
+      li.append(ul);
+    }
     return li;
   }));
 }

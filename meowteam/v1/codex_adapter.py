@@ -725,7 +725,7 @@ class CodexCliAdapter:
             "entrypoint": entrypoint,
             "thread_id": observed_thread_id,
             "exit_code": proc.returncode,
-            "final_message": final_agent_message[:500],
+            "final_message": final_agent_message[:12000],
             "launch": rec,
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],

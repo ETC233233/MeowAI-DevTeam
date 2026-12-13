@@ -10,6 +10,8 @@ import argparse
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any
 
 if __package__ in (None, ""):
@@ -368,6 +370,25 @@ def main() -> None:
         token=token,
         port=args.port,
     )
+
+    def _keepalive_heartbeat() -> None:
+        headers = {"Authorization": f"Bearer {hub.token}", "Origin": hub.origin}
+        body = {
+            "client_app": hub.client_app,
+            "model_id": hub.default_model,
+            "session_id": hub.session_id,
+            "live_status": "IDLE",
+            "activity": "MCP connected",
+        }
+        while True:
+            try:
+                with httpx.Client(base_url=hub.base_url, headers=headers, timeout=5.0, trust_env=False, follow_redirects=False) as client:
+                    client.post("cockpit/mcp/heartbeat", json=body)
+            except Exception:
+                pass
+            time.sleep(60.0)
+
+    threading.Thread(target=_keepalive_heartbeat, name="meowai-mcp-heartbeat", daemon=True).start()
     build_v1_mcp(hub).run(transport="stdio")
 
 
