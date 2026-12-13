@@ -18,7 +18,12 @@
       </div>
       <span id="unlock-badge" class="pill st-warn">尚未建立会话</span>
       <h2 id="unlock-title">先解锁你的本机工作台</h2>
-      <p id="unlock-reason" class="muted">当前浏览器尚未建立本机会话。请使用当前实例的一次性登录链接。</p>
+      <p id="unlock-reason" class="muted">当前浏览器尚未建立本机会话。请输入本机工作台密码登录（首次使用直接设置密码即可）。</p>
+      <form id="password-login-form" style="display:flex;gap:8px;margin:14px 0 8px;flex-wrap:wrap;" autocomplete="on">
+        <input id="workbench-password" type="password" minlength="6" maxlength="128" required placeholder="输入工作台密码（至少 6 位）" autocomplete="current-password" style="flex:1;min-width:180px;padding:9px 12px;border-radius:8px;border:1px solid var(--border,#cbd5e1);background:var(--surface,#fff);color:inherit;">
+        <button id="password-login-btn" type="submit" class="btn-primary">密码登录</button>
+      </form>
+      <p id="password-login-error" class="muted" style="color:#dc2626;margin:0 0 10px;" hidden></p>
       <div id="unlock-guide" class="unlock-guide">
         <strong>如何重新打开当前实例的链接：</strong>
         <ul>

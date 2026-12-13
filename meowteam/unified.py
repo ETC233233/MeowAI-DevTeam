@@ -95,6 +95,10 @@ class BootstrapExchange(StrictModel):
     code: str = Field(min_length=16, max_length=256)
 
 
+class PasswordLoginInput(StrictModel):
+    password: str = Field(min_length=6, max_length=128)
+
+
 class DispatchInput(StrictModel):
     objective: ShortText
     context: LongText | None = None
@@ -571,6 +575,26 @@ def build_hub(
             raise Problem(403, "本机引导仅允许签发 leader 会话")
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
+        def _issue_leader_cookie() -> JSONResponse:
+            sid = secrets.token_urlsafe(32)
+            csrf = secrets.token_urlsafe(32)
+            sess_ttl = SESSION_TTL
+            raw_ttl = os.environ.get("MEOW_HUB_SESSION_TTL", "").strip()
+            if raw_ttl.isdigit():
+                sess_ttl = max(SESSION_TTL, min(43200, int(raw_ttl)))
+            sessions[sid] = HubSession(session_id=sid, role="leader", csrf_token=csrf, expires_at=time.time() + sess_ttl)
+            res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": sess_ttl})
+            res.set_cookie(COOKIE_NAME, sid, max_age=sess_ttl, httponly=True, samesite="strict", path="/")
+            return res
+
+        return _issue_leader_cookie()
+
+    pw_file = hub_state_dir / "workbench_password.local.json"
+    pw_rate: dict[str, Any] = {"fails": 0, "locked_until": 0.0}
+
+    def _issue_browser_leader_session() -> JSONResponse:
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
         sess_ttl = SESSION_TTL
         raw_ttl = os.environ.get("MEOW_HUB_SESSION_TTL", "").strip()
         if raw_ttl.isdigit():
@@ -579,6 +603,54 @@ def build_hub(
         res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": sess_ttl})
         res.set_cookie(COOKIE_NAME, sid, max_age=sess_ttl, httponly=True, samesite="strict", path="/")
         return res
+
+    def _scrypt_hash(pw: str, salt: bytes) -> str:
+        return hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
+
+    async def password_status(r: Request):
+        return JSONResponse({"configured": pw_file.is_file()}, headers={"Cache-Control": "no-store"})
+
+    async def password_setup(r: Request):
+        if pw_file.is_file():
+            raise Problem(409, "本机工作台密码已设置，请直接输入密码登录")
+        body = await payload(r, PasswordLoginInput)
+        salt = secrets.token_bytes(16)
+        record = {"salt_hex": salt.hex(), "hash_hex": _scrypt_hash(body.password, salt), "created_at": int(time.time())}
+        pw_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pw_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, pw_file)
+        pw_rate["fails"] = 0
+        pw_rate["locked_until"] = 0.0
+        return _issue_browser_leader_session()
+
+    async def password_login(r: Request):
+        now = time.time()
+        if pw_rate["locked_until"] > now:
+            wait_s = int(pw_rate["locked_until"] - now) + 1
+            raise Problem(429, f"密码错误次数过多，请 {wait_s} 秒后再试")
+        if not pw_file.is_file():
+            raise Problem(404, "尚未设置本机工作台密码，请先设置密码")
+        body = await payload(r, PasswordLoginInput)
+        try:
+            rec = json.loads(pw_file.read_text(encoding="utf-8"))
+            salt = bytes.fromhex(str(rec["salt_hex"]))
+            expected = str(rec["hash_hex"])
+        except (OSError, ValueError, KeyError):
+            raise Problem(500, "本机密码文件损坏，请重新设置") from None
+        supplied = _scrypt_hash(body.password, salt)
+        if not secrets.compare_digest(supplied, expected):
+            pw_rate["fails"] += 1
+            if pw_rate["fails"] >= 5:
+                pw_rate["locked_until"] = now + 60.0
+                pw_rate["fails"] = 0
+                raise Problem(429, "密码连续错误 5 次，已锁定 60 秒")
+            raise Problem(401, "密码错误")
+        pw_rate["fails"] = 0
+        pw_rate["locked_until"] = 0.0
+        return _issue_browser_leader_session()
 
     async def session_info(r: Request):
         sid = r.cookies.get(COOKIE_NAME)
@@ -1041,6 +1113,9 @@ def build_hub(
             Route("/app.js", lambda _: FileResponse(STATIC / "app.js", media_type="text/javascript")),
             Route("/style.css", lambda _: FileResponse(STATIC / "style.css", media_type="text/css")),
             Route("/api/hub/session/exchange", exchange_session, methods=["POST"]),
+            Route("/api/hub/session/password-status", password_status, methods=["GET"]),
+            Route("/api/hub/session/password-setup", password_setup, methods=["POST"]),
+            Route("/api/hub/session/password-login", password_login, methods=["POST"]),
             Route("/api/hub/session", session_info, methods=["GET"]),
             Route("/api/hub/quotas", quota_center, methods=["GET"]),
             Route("/api/hub/session/logout", logout, methods=["POST"]),

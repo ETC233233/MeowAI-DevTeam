@@ -220,6 +220,21 @@ function showLocked(reason, mode = "no_session") {
   if (byId("unlock-reason")) byId("unlock-reason").textContent = reason || cfg.fallback;
   if (byId("unlock-card")) byId("unlock-card").hidden = false;
   if (byId("workbench")) byId("workbench").hidden = true;
+  void refreshPasswordLoginMode();
+}
+
+let passwordConfigured = true;
+async function refreshPasswordLoginMode() {
+  try {
+    const res = await fetch("/api/hub/session/password-status", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    passwordConfigured = Boolean(data.configured);
+    const btn = byId("password-login-btn");
+    const inp = byId("workbench-password");
+    if (btn) btn.textContent = passwordConfigured ? "密码登录" : "设置密码并登录";
+    if (inp) inp.placeholder = passwordConfigured ? "输入本机工作台密码" : "首次使用：设置本机密码（至少 6 位）";
+  } catch {}
 }
 
 let sessionState = { authenticated: false, role: "" };
@@ -620,6 +635,35 @@ function setFilter(mode) {
 byId("tab-all")?.addEventListener("click", () => setFilter("all"));
 byId("tab-attention")?.addEventListener("click", () => setFilter("attention"));
 byId("retry-auth")?.addEventListener("click", boot);
+byId("password-login-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = byId("workbench-password");
+  const errEl = byId("password-login-error");
+  const pw = inp ? inp.value : "";
+  if (!pw || pw.length < 6) {
+    if (errEl) { errEl.textContent = "密码至少需要 6 位字符"; errEl.hidden = false; }
+    return;
+  }
+  if (errEl) errEl.hidden = true;
+  const endpoint = passwordConfigured ? "/api/hub/session/password-login" : "/api/hub/session/password-setup";
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: pw }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (errEl) { errEl.textContent = data.detail || `登录失败 (HTTP ${res.status})`; errEl.hidden = false; }
+      return;
+    }
+    if (inp) inp.value = "";
+    await boot();
+  } catch (err) {
+    if (errEl) { errEl.textContent = "无法连接本地 8770 服务"; errEl.hidden = false; }
+  }
+});
 byId("refresh")?.addEventListener("click", refresh);
 setInterval(() => {
   if (authed && !document.hidden && v1ActiveView === "quota") void loadQuotaCenter();

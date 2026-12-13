@@ -380,6 +380,37 @@ class V1McpCoordinationTests(unittest.TestCase):
         self.assertEqual(rc2, 2)
         self.assertNotIn("private-owner-dir", buf2.getvalue())
 
+    def test_workbench_password_setup_login_and_rate_limit(self) -> None:
+        h = {"Origin": ORIGIN}
+        st0 = self.hub.get("/api/hub/session/password-status", headers=h)
+        self.assertEqual(st0.status_code, 200)
+        self.assertFalse(st0.json()["configured"])
+
+        # First-time setup sets salted scrypt hash and issues session cookie
+        r_set = self.hub.post("/api/hub/session/password-setup", headers=h, json={"password": "meow-local-pass-123"})
+        self.assertEqual(r_set.status_code, 200, r_set.text)
+        self.assertTrue(r_set.json()["authenticated"])
+        pw_file = self.root / "hub" / "workbench_password.local.json"
+        self.assertTrue(pw_file.is_file())
+        self.assertNotIn("meow-local-pass-123", pw_file.read_text(encoding="utf-8"))
+
+        # Second setup is rejected with 409
+        self.assertEqual(
+            self.hub.post("/api/hub/session/password-setup", headers=h, json={"password": "another-pass-456"}).status_code,
+            409,
+        )
+
+        # Wrong password -> 401 x4 then 5th triggers 429 rate limit
+        for _ in range(4):
+            self.assertEqual(
+                self.hub.post("/api/hub/session/password-login", headers=h, json={"password": "wrong-password"}).status_code,
+                401,
+            )
+        self.assertEqual(
+            self.hub.post("/api/hub/session/password-login", headers=h, json={"password": "wrong-password"}).status_code,
+            429,
+        )
+
     def test_setup_mcp_bindings_generators_produce_valid_toml_and_absolute_paths(self) -> None:
         member = {
             "member_id": "codex-dev",
