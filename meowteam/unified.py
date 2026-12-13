@@ -326,6 +326,7 @@ def build_hub(
     cockpit_agy_driver=None,
     deepseek_adapter: Any | None = None,
     enable_deepseek_dispatch: bool | None = None,
+    enable_codex_dispatch: bool | None = None,
 ):
     by_id = {m.id: m for m in mounts}
     leader_tokens, owner_conflict = _load_leader_tokens(
@@ -405,6 +406,10 @@ def build_hub(
         resolved_enable_dsh = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_DISPATCH", "0").strip().lower() in ("1", "true", "yes")
     else:
         resolved_enable_dsh = bool(enable_deepseek_dispatch)
+    if enable_codex_dispatch is None:
+        resolved_enable_codex = os.environ.get("MEOW_V1_ENABLE_CODEX_DISPATCH", "0").strip().lower() in ("1", "true", "yes")
+    else:
+        resolved_enable_codex = bool(enable_codex_dispatch)
 
     env_v1_db = os.environ.get("MEOW_V1_DB_PATH", "").strip()
     resolved_v1_db = v1_db_path or (Path(env_v1_db) if env_v1_db else (hub_state_dir / "meowai_v1.sqlite3"))
@@ -417,6 +422,7 @@ def build_hub(
         require_attested_quota=require_attested_quota,
         pool_low_policies=v1_pool_low_policies,
         enable_deepseek_dispatch=resolved_enable_dsh,
+        enable_codex_dispatch=resolved_enable_codex,
     )
     resolved_dsh_adapter = deepseek_adapter
     if v1_engine is not None and resolved_dsh_adapter is None:

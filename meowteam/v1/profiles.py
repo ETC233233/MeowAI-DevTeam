@@ -154,6 +154,7 @@ def load_model_profiles(
     path: Path | None = None,
     *,
     enable_deepseek_dispatch: bool = False,
+    enable_codex_dispatch: bool = False,
 ) -> ModelProfilesRegistry:
     target = path or DEFAULT_PROFILES_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
@@ -218,6 +219,30 @@ def load_model_profiles(
             profiles[ds_id] = replace(profiles[ds_id], status="ACTIVE")
         if ds_id not in active:
             active = (*active, ds_id)
+    if enable_codex_dispatch:
+        codex_id = "gpt-6.2-sol"
+        if codex_id in profiles:
+            profiles[codex_id] = replace(
+                profiles[codex_id],
+                status="ACTIVE",
+                pool=profiles[codex_id].pool or "work_codex",
+                allowed_task_types=tuple(
+                    dict.fromkeys(
+                        (
+                            *profiles[codex_id].allowed_task_types,
+                            "core_engine",
+                            "bridge",
+                            "integration",
+                            "bugfix",
+                            "regression_test",
+                            "unit_test",
+                            "repo_scan",
+                        )
+                    )
+                ),
+            )
+        if codex_id not in active:
+            active = (*active, codex_id)
     qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
@@ -228,6 +253,13 @@ def load_model_profiles(
     )
 
 
-def default_model_profiles(*, enable_deepseek_dispatch: bool = False) -> ModelProfilesRegistry:
-    """Load the frozen default V1 model profiles with optional Owner-enabled DeepSeek routing."""
-    return load_model_profiles(enable_deepseek_dispatch=enable_deepseek_dispatch)
+def default_model_profiles(
+    *,
+    enable_deepseek_dispatch: bool = False,
+    enable_codex_dispatch: bool = False,
+) -> ModelProfilesRegistry:
+    """Load the frozen default V1 model profiles with optional Owner-enabled routing."""
+    return load_model_profiles(
+        enable_deepseek_dispatch=enable_deepseek_dispatch,
+        enable_codex_dispatch=enable_codex_dispatch,
+    )
