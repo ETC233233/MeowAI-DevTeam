@@ -150,6 +150,71 @@ class ModelProfilesRegistry:
             )
         return out
 
+    def with_model_enabled(self, raw_model: str, enabled: bool) -> "ModelProfilesRegistry":
+        """Return a new immutable registry with one model enabled (ACTIVE) or paused (PAUSED)."""
+        profile = self.get(raw_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{raw_model}")
+        mid = profile.model_id
+        profiles = dict(self._profiles)
+        active = list(self.active_route_models)
+        qa = list(self.qa_route_models)
+        if enabled:
+            pool = profile.pool
+            if not pool and mid.startswith("gpt-"):
+                pool = "work_codex"
+            allowed = tuple(
+                dict.fromkeys(
+                    (
+                        *profile.allowed_task_types,
+                        "core_engine",
+                        "bridge",
+                        "integration",
+                        "bugfix",
+                        "regression_test",
+                        "unit_test",
+                        "repo_scan",
+                        "qa_review",
+                    )
+                )
+            )
+            profiles[mid] = replace(
+                profile,
+                status="ACTIVE",
+                pool=pool,
+                allowed_task_types=allowed,
+            )
+            if mid not in active:
+                active.append(mid)
+            if mid not in qa:
+                qa.append(mid)
+        else:
+            profiles[mid] = replace(profile, status="PAUSED")
+            active = [m for m in active if m != mid]
+            qa = [m for m in qa if m != mid]
+        return ModelProfilesRegistry(
+            schema_version=self.schema_version,
+            phase=self.phase,
+            active_route_models=tuple(active),
+            qa_route_models=tuple(qa),
+            profiles=profiles,
+        )
+
+
+def apply_model_toggles(
+    registry: ModelProfilesRegistry,
+    toggles: dict[str, Any],
+) -> ModelProfilesRegistry:
+    """Apply persisted Owner model enable/disable overrides to a registry."""
+    current = registry
+    for raw_id, enabled in (toggles or {}).items():
+        if not isinstance(raw_id, str) or not isinstance(enabled, bool):
+            continue
+        if current.get(raw_id) is None:
+            continue
+        current = current.with_model_enabled(raw_id, enabled)
+    return current
+
 
 def load_model_profiles(
     path: Path | None = None,

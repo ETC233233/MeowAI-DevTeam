@@ -119,6 +119,10 @@ class V1ReopenInput(V1ReasonInput):
     commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class V1ModelToggleInput(StrictModel):
+    enabled: bool
+
+
 class V1ResolveReconcileInput(StrictModel):
     dispatch_id: str = Field(min_length=1, max_length=128)
     observed_status: str = Field(min_length=1, max_length=32)
@@ -1579,6 +1583,13 @@ def build_v1_engine_routes(
             }
         )
 
+    async def toggle_model_endpoint(r: Request):
+        _, _, actor = require_control_auth(r)
+        model_id = str(r.path_params.get("model_id") or "").strip()
+        body = await payload(r, V1ModelToggleInput)
+        result = engine.toggle_model_enabled(actor=actor, model_id=model_id, enabled=body.enabled)
+        return JSONResponse(result, status_code=200)
+
     async def client_capabilities_endpoint(r: Request):
         require_verified_read_auth(r)
         return JSONResponse(engine.get_client_capabilities())
@@ -2033,6 +2044,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/reconcile-timeouts", reconcile_endpoint, methods=["POST"]),
         Route("/api/v1/engine/attempts/{attempt_id}/resolve-reconciliation", resolve_reconciliation_endpoint, methods=["POST"]),
         Route("/api/v1/engine/profiles", profiles_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/profiles/{model_id}/toggle", toggle_model_endpoint, methods=["POST"]),
         Route("/api/v1/engine/client-capabilities", client_capabilities_endpoint, methods=["GET"]),
         Route("/api/v1/engine/attempts/{attempt_id}/param-evidence", param_evidence_endpoint, methods=["POST"]),
         Route("/api/v1/engine/attempts/{attempt_id}/stop-confirmation", attempt_stop_confirmation_endpoint, methods=["POST"]),

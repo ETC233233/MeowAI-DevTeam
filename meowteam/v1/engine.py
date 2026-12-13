@@ -28,7 +28,7 @@ from .handoff import (
     evaluate_param_verification,
 )
 from .migrations import apply_migrations
-from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, load_model_profiles
+from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, apply_model_toggles, load_model_profiles
 from .qa_evidence import (
     default_agy_brain_dir,
     inspect_dispatch_execution_model,
@@ -120,6 +120,18 @@ class V1ControlEngine:
             enable_flagship_models=bool(enable_flagship_models),
             enable_claude_dispatch=bool(enable_claude_dispatch),
         )
+        self._toggles_path: Path | None = (
+            Path(self.db_path).parent / "model_toggles.json"
+            if self.db_path != ":memory:"
+            else None
+        )
+        if profiles is None and self._toggles_path is not None and self._toggles_path.is_file():
+            try:
+                saved_toggles = json.loads(self._toggles_path.read_text(encoding="utf-8"))
+                if isinstance(saved_toggles, dict):
+                    self.profiles = apply_model_toggles(self.profiles, saved_toggles)
+            except Exception:
+                pass
         self._clock = clock or time.time
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
         self.quota_observations_path = Path(quota_observations_path) if quota_observations_path is not None else None
@@ -1492,6 +1504,60 @@ class V1ControlEngine:
             )
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         return self._attempt_dict(updated)
+
+    def toggle_model_enabled(
+        self,
+        *,
+        actor: str,
+        model_id: str,
+        enabled: bool,
+    ) -> dict[str, Any]:
+        """Enable or pause a model at runtime, persisting the toggle and auditing the change."""
+        clean_actor = _clean_text(actor, "actor", max_len=64)
+        with self._lock:
+            prof = self.profiles.get(model_id)
+            if prof is None:
+                raise EngineError(404, "MODEL_UNKNOWN", f"未知模型：{model_id}")
+            canonical_id = prof.model_id
+            prev_status = prof.status
+            self.profiles = self.profiles.with_model_enabled(canonical_id, bool(enabled))
+            if self._toggles_path is not None:
+                existing: dict[str, bool] = {}
+                if self._toggles_path.is_file():
+                    try:
+                        loaded = json.loads(self._toggles_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            existing = {str(k): bool(v) for k, v in loaded.items() if isinstance(v, bool)}
+                    except Exception:
+                        existing = {}
+                existing[canonical_id] = bool(enabled)
+                tmp_path = self._toggles_path.with_suffix(".tmp")
+                tmp_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp_path.replace(self._toggles_path)
+            with self._tx() as conn:
+                self._append_event(
+                    conn,
+                    event_type="model.toggled",
+                    source=clean_actor,
+                    payload_summary={
+                        "model_id": canonical_id,
+                        "previous_status": prev_status,
+                        "new_status": "ACTIVE" if enabled else "PAUSED",
+                        "enabled": bool(enabled),
+                    },
+                )
+            return {
+                "model_id": canonical_id,
+                "enabled": bool(enabled),
+                "status": "ACTIVE" if enabled else "PAUSED",
+                "profiles": {
+                    "schema_version": self.profiles.schema_version,
+                    "phase": self.profiles.phase,
+                    "active_route_models": list(self.profiles.active_route_models),
+                    "qa_route_models": list(self.profiles.qa_route_models),
+                    "models": self.profiles.list_profiles(),
+                },
+            }
 
     def release_readonly_attempt(
         self,
