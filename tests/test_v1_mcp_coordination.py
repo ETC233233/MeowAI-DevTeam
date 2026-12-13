@@ -9,6 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 import httpx
 from starlette.testclient import TestClient
@@ -17,7 +18,8 @@ from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
 from meowteam.v1.mcp_v1 import CockpitHubClient, build_v1_mcp
-from scripts.setup_mcp_bindings import _build_codex_toml, _build_deepseek_yaml
+from scripts import setup_mcp_bindings
+from scripts.setup_mcp_bindings import _build_codex_toml, _build_deepseek_yaml, _write_atomic
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = secrets.token_urlsafe(36)
@@ -304,6 +306,45 @@ class V1McpCoordinationTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Token file is empty", proc.stderr)
+
+    def test_explicit_empty_or_whitespace_token_file_arg_fails_closed(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "meowteam" / "v1" / "mcp_v1.py"
+        env = {**os.environ, "MEOW_COCKPIT_TOKEN": "should-never-be-used"}
+        for bad_arg in ("", "   "):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script),
+                    "--client",
+                    "antigravity",
+                    "--model",
+                    "gemini-neon",
+                    "--session-id",
+                    "sess-empty-arg",
+                    "--token-file",
+                    bad_arg,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--token-file must be a non-empty file path", proc.stderr)
+
+    def test_secret_write_fails_closed_before_replace_when_windows_acl_fails(self) -> None:
+        secret_dir = self.root / "acl-fail"
+        secret_dir.mkdir()
+        dest = secret_dir / "member.token"
+        with patch.object(setup_mcp_bindings.os, "name", "nt"), patch.object(
+            setup_mcp_bindings, "_protect_windows_acl", side_effect=PermissionError("acl failed")
+        ):
+            with self.assertRaises(PermissionError):
+                _write_atomic(dest, "secret-token-value\n", secret=True)
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(secret_dir.iterdir()), [])
 
     def test_setup_mcp_bindings_generators_produce_valid_toml_and_absolute_paths(self) -> None:
         member = {

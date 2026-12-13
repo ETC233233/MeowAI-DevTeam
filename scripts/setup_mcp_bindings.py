@@ -102,8 +102,8 @@ def _http_json(
         except json.JSONDecodeError:
             parsed = {}
         return int(exc.code), {"code": str(parsed.get("code") or f"HTTP_{exc.code}")}
-    except URLError as exc:
-        raise RuntimeError(f"无法连接本地 8770 服务 {origin}: {exc.reason}") from exc
+    except URLError:
+        raise RuntimeError(f"无法连接本地 8770 服务（端口不可达或连接被拒绝）") from None
 
 
 def _protect_windows_acl(path: Path, *, is_dir: bool) -> None:
@@ -112,13 +112,16 @@ def _protect_windows_acl(path: Path, *, is_dir: bool) -> None:
     user = os.environ.get("USERDOMAIN")
     acct = f"{user}\\{getpass.getuser()}" if user else getpass.getuser()
     perm = f"{acct}:(OI)(CI)F" if is_dir else f"{acct}:F"
-    subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        shell=False,
-    )
+    try:
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PermissionError("Windows ACL 加固失败，已中止写入敏感文件") from exc
 
 
 def _write_atomic(path: Path, text: str, *, secret: bool = False) -> None:
@@ -133,9 +136,10 @@ def _write_atomic(path: Path, text: str, *, secret: bool = False) -> None:
             os.fsync(fh.fileno())
         if os.name != "nt":
             os.chmod(tmp_path, 0o600 if secret else 0o644)
+        elif secret:
+            # Harden ACL on the staging file BEFORE replacing destination so no unprotected secret ever lands.
+            _protect_windows_acl(tmp_path, is_dir=False)
         os.replace(tmp_path, resolved)
-        if secret:
-            _protect_windows_acl(resolved, is_dir=False)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -238,63 +242,77 @@ def main() -> int:
     py_exe = str(Path(args.python).resolve())
     owner_file = (args.owner_token_file or (state_dir / "owner_token.local.txt")).resolve()
     if not owner_file.is_file():
-        print(f"ERROR: Owner token file not found: {owner_file}", file=sys.stderr)
+        print("ERROR: Owner token file not found.", file=sys.stderr)
         return 2
     owner_token = owner_file.read_text(encoding="utf-8").strip()
     if not owner_token:
-        print(f"ERROR: Owner token file is empty: {owner_file}", file=sys.stderr)
+        print("ERROR: Owner token file is empty.", file=sys.stderr)
         return 2
 
     origin = f"http://127.0.0.1:{args.port}"
     tokens_dir = (state_dir / "tokens").resolve()
     configs_dir = (state_dir / "mcp-configs").resolve()
     tokens_dir.mkdir(parents=True, exist_ok=True)
-    _protect_windows_acl(tokens_dir, is_dir=True)
+    try:
+        _protect_windows_acl(tokens_dir, is_dir=True)
+    except PermissionError:
+        print("ERROR: Failed to protect tokens directory ACL (fail-closed).", file=sys.stderr)
+        return 1
     configs_dir.mkdir(parents=True, exist_ok=True)
 
     summary: list[dict[str, Any]] = []
     for member in DEFAULT_ROSTER:
-        st, issued = _http_json(
-            f"{origin}/api/v1/cockpit/mcp/bindings",
-            method="POST",
-            owner_token=owner_token,
-            origin=origin,
-            body={
-                "client_app": member["client_app"],
-                "model_id": member["model_id"],
-                "session_id": member["session_id"],
-                "ttl_seconds": args.ttl_seconds,
-            },
-        )
+        try:
+            st, issued = _http_json(
+                f"{origin}/api/v1/cockpit/mcp/bindings",
+                method="POST",
+                owner_token=owner_token,
+                origin=origin,
+                body={
+                    "client_app": member["client_app"],
+                    "model_id": member["model_id"],
+                    "session_id": member["session_id"],
+                    "ttl_seconds": args.ttl_seconds,
+                },
+            )
+        except RuntimeError:
+            print(f"ERROR issuing binding for {member['member_id']}: hub_unreachable", file=sys.stderr)
+            return 1
         raw_tok = issued.get("mcp_token") or issued.get("token")
         if st not in (200, 201) or not raw_tok or not issued.get("binding_id"):
-            code = issued.get("code") or f"HTTP_{st}"
-            print(f"ERROR issuing binding for {member['member_id']}: status={st} code={code}", file=sys.stderr)
+            print(f"ERROR issuing binding for {member['member_id']}: status={st}", file=sys.stderr)
             return 1
 
         token_file = (tokens_dir / f"{member['member_id']}.token").resolve()
-        _write_atomic(token_file, str(raw_tok).strip() + "\n", secret=True)
+        try:
+            _write_atomic(token_file, str(raw_tok).strip() + "\n", secret=True)
+        except PermissionError:
+            print(f"ERROR writing protected token file for {member['member_id']}: acl_failed", file=sys.stderr)
+            return 1
 
-        reg_st, reg_data = _http_json(
-            f"{origin}/api/hub/org/members",
-            method="POST",
-            owner_token=owner_token,
-            origin=origin,
-            body={
-                "member_id": member["member_id"],
-                "name": member["name"],
-                "provider": member["provider"],
-                "role": member["role"],
-                "group_id": member["group_id"],
-                "mcp_binding_id": issued["binding_id"],
-                "client_kind": member["client_app"],
-                "model": member["model_id"],
-                "session_id": member["session_id"],
-            },
-        )
+        try:
+            reg_st, _ = _http_json(
+                f"{origin}/api/hub/org/members",
+                method="POST",
+                owner_token=owner_token,
+                origin=origin,
+                body={
+                    "member_id": member["member_id"],
+                    "name": member["name"],
+                    "provider": member["provider"],
+                    "role": member["role"],
+                    "group_id": member["group_id"],
+                    "mcp_binding_id": issued["binding_id"],
+                    "client_kind": member["client_app"],
+                    "model": member["model_id"],
+                    "session_id": member["session_id"],
+                },
+            )
+        except RuntimeError:
+            print(f"ERROR registering org member {member['member_id']}: hub_unreachable", file=sys.stderr)
+            return 1
         if reg_st not in (200, 201):
-            code = reg_data.get("code") or f"HTTP_{reg_st}"
-            print(f"ERROR registering org member {member['member_id']}: status={reg_st} code={code}", file=sys.stderr)
+            print(f"ERROR registering org member {member['member_id']}: status={reg_st}", file=sys.stderr)
             return 1
 
         if member["client_app"] == "antigravity":

@@ -344,11 +344,14 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--port", type=int, default=8770)
-    parser.add_argument("--token-file", default="", help="Optional local private file containing the bound MCP token")
+    parser.add_argument("--token-file", default=None, help="Optional local private file containing the bound MCP token")
     args = parser.parse_args()
     token = ""
-    if args.token_file:
-        p = Path(args.token_file)
+    if args.token_file is not None:
+        raw_path = args.token_file.strip()
+        if not raw_path:
+            parser.error("--token-file must be a non-empty file path")
+        p = Path(raw_path)
         if not p.is_file():
             parser.error(f"Token file not found: {p}")
         token = p.read_text(encoding="utf-8").strip()
