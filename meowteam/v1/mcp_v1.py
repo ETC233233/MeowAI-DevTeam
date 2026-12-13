@@ -47,10 +47,18 @@ class CockpitHubClient:
         self.origin = f"http://127.0.0.1:{port}"
         self.base_url = f"{self.origin}/api/v1"
 
-    async def request(self, path: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Origin": self.origin,
+            **(extra_headers or {}),
         }
         try:
             async with httpx.AsyncClient(
@@ -207,6 +215,122 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         return await hub.request("engine/team/propose", method="POST", body={
             "task_id": task_id, "kind": kind, "model": model, "reviewer": reviewer, "reason": reason,
         })
+
+    @mcp.tool(annotations=WRITE)
+    async def v1_create_task(
+        objective: str,
+        context: str = "",
+        acceptance_criteria: list[str] | None = None,
+        repo_ref: str = "",
+        base_sha: str = "",
+        verify_cmd_id: str = "",
+    ) -> dict[str, Any]:
+        """Create a V1 engineering task on 8770 (requires Owner-registered Leader MCP binding)."""
+        body: dict[str, Any] = {
+            "objective": objective,
+            "context": context,
+            "repo_ref": repo_ref,
+            "base_sha": base_sha,
+            "verify_cmd_id": verify_cmd_id,
+        }
+        if acceptance_criteria is not None:
+            body["acceptance_criteria"] = acceptance_criteria
+        return await hub.request("engine/tasks", method="POST", body=body)
+
+    @mcp.tool(annotations=WRITE)
+    async def v1_dispatch_task(
+        task_id: str,
+        model: str,
+        idempotency_key: str,
+        effort: str | None = None,
+        workspace_path: str | None = None,
+        lease_seconds: float = 300.0,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        client_entrypoint: str = "",
+    ) -> dict[str, Any]:
+        """Dispatch a V1 task attempt with an explicit Idempotency-Key (requires Owner-registered Leader MCP binding)."""
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "model": model,
+            "lease_seconds": lease_seconds,
+            "client_entrypoint": client_entrypoint,
+        }
+        if effort is not None:
+            body["effort"] = effort
+        if workspace_path is not None:
+            body["workspace_path"] = workspace_path
+        if session_id is not None:
+            body["session_id"] = session_id
+        if conversation_id is not None:
+            body["conversation_id"] = conversation_id
+        return await hub.request(
+            "engine/dispatch",
+            method="POST",
+            body=body,
+            extra_headers={"Idempotency-Key": idempotency_key},
+        )
+
+    @mcp.tool(annotations=WRITE)
+    async def v1_qa_dispatch(
+        task_id: str,
+        idempotency_key: str,
+        target_commit_sha: str | None = None,
+        model: str = "gemini-hydrogen",
+        effort: str | None = None,
+        workspace_path: str | None = None,
+        lease_seconds: float = 300.0,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch an independent QA review attempt with an explicit Idempotency-Key (requires Owner-registered Leader MCP binding)."""
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "model": model,
+            "lease_seconds": lease_seconds,
+        }
+        if target_commit_sha is not None:
+            body["target_commit_sha"] = target_commit_sha
+        if effort is not None:
+            body["effort"] = effort
+        if workspace_path is not None:
+            body["workspace_path"] = workspace_path
+        if session_id is not None:
+            body["session_id"] = session_id
+        if conversation_id is not None:
+            body["conversation_id"] = conversation_id
+        return await hub.request(
+            "engine/qa/dispatch",
+            method="POST",
+            body=body,
+            extra_headers={"Idempotency-Key": idempotency_key},
+        )
+
+    @mcp.tool(annotations=WRITE)
+    async def v1_submit_report(
+        task_id: str,
+        attempt_id: str,
+        dispatch_id: str,
+        report_id: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        commit_sha: str | None = None,
+        evidence_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a bound member execution or QA report (PROGRESS / SUBMITTED / FAILED / CANCELLED / QA_PASSED / QA_FAILED) to 8770."""
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "dispatch_id": dispatch_id,
+            "report_id": report_id,
+            "event_type": event_type,
+            "payload": payload or {},
+        }
+        if commit_sha is not None:
+            body["commit_sha"] = commit_sha
+        if evidence_ref is not None:
+            body["evidence_ref"] = evidence_ref
+        return await hub.request("engine/mcp/reports", method="POST", body=body)
 
     return mcp
 

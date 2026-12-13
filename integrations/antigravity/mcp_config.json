@@ -1,10 +1,24 @@
 {
   "mcpServers": {
-    "platform": {
+    "meowai-antigravity": {
       "command": "${MEOWAI_PYTHON}",
-      "args": ["-B", "${MEOWAI_ENTRY}", "--role", "${MEOWAI_MEMBER_ROLE}", "--port", "8766"],
+      "args": [
+        "-B",
+        "-m",
+        "meowteam.v1.mcp_v1",
+        "--client",
+        "antigravity",
+        "--model",
+        "${MEOWAI_MODEL_ID}",
+        "--session-id",
+        "${MEOWAI_SESSION_ID}",
+        "--port",
+        "8770",
+        "--token-file",
+        "${MEOWAI_TOKEN_FILE}"
+      ],
       "env": {
-        "MEOWTEAM_MCP_TOKEN": "${MEOWAI_MEMBER_TOKEN}"
+        "PYTHONPATH": "${MEOWAI_REPO_ROOT}"
       },
       "variables": [
         {
@@ -13,19 +27,24 @@
           "description": "Absolute path to the Python executable with requirements-mcp.txt installed."
         },
         {
-          "name": "MEOWAI_ENTRY",
-          "title": "MeowAI MCP entry point",
-          "description": "Absolute path to Mcp-MeowAI.py."
+          "name": "MEOWAI_REPO_ROOT",
+          "title": "MeowAI repo root",
+          "description": "Absolute path to the MeowAI-DevTeam repository checkout."
         },
         {
-          "name": "MEOWAI_MEMBER_ROLE",
-          "title": "MeowAI member role",
-          "description": "Use gemini-neon, gemini-hydrogen, or claude for the selected model session."
+          "name": "MEOWAI_MODEL_ID",
+          "title": "Canonical model ID",
+          "description": "Use gemini-neon or gemini-hydrogen matching the Owner-registered MCP binding."
         },
         {
-          "name": "MEOWAI_MEMBER_TOKEN",
-          "title": "MeowAI role token",
-          "description": "Supply only the matching MeowAI platform token, never a Google credential."
+          "name": "MEOWAI_SESSION_ID",
+          "title": "Bound session ID",
+          "description": "Session identifier issued via POST /api/v1/cockpit/mcp/bindings."
+        },
+        {
+          "name": "MEOWAI_TOKEN_FILE",
+          "title": "Local private token file",
+          "description": "Absolute path to the ACL-protected .token file containing the bound MEOW_COCKPIT_TOKEN."
         }
       ]
     }

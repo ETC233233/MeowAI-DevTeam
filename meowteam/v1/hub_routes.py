@@ -278,6 +278,25 @@ def build_v1_engine_routes(
     deepseek_key_file: Path | None = None,
     deepseek_adapter=None,
 ) -> list[Route]:
+    def require_verified_read_auth(r: Request) -> tuple[str, Any]:
+        bearer, sess = resolve_auth(r)
+        if sess is not None:
+            return bearer, sess
+        try:
+            owner_only(bearer, None)
+            return bearer, None
+        except Problem:
+            pass
+        cockpit = getattr(r.app.state, "cockpit", None)
+        if cockpit is not None and bearer:
+            supplied = bearer.partition(" ")[2]
+            try:
+                cockpit.verify_mcp_binding(supplied)
+                return bearer, None
+            except (Problem, EngineError):
+                pass
+        raise Problem(403, "无效的 Bearer 凭据，仅接受已配置的 Owner 凭据或有效 MCP 绑定凭据")
+
     def require_control_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None:
@@ -287,10 +306,43 @@ def build_v1_engine_routes(
         owner_only(bearer, sess)
         return bearer, None
 
+    def require_leader_or_control_auth(r: Request) -> tuple[str, Any, str]:
+        bearer, sess = resolve_auth(r)
+        if sess is not None:
+            if getattr(sess, "role", None) not in ("owner", "leader"):
+                raise Problem(403, "This operation requires an Owner or Leader session")
+            return bearer, sess, sess.role
+        try:
+            owner_only(bearer, None)
+            return bearer, None, "owner"
+        except Problem:
+            pass
+        cockpit = getattr(r.app.state, "cockpit", None)
+        if cockpit is not None and bearer:
+            supplied = bearer.partition(" ")[2]
+            try:
+                binding = cockpit.verify_mcp_binding(supplied)
+            except (Problem, EngineError):
+                binding = None
+            if binding is not None:
+                if team_plan.leader_member(r.app, binding):
+                    return bearer, None, "leader"
+                raise Problem(403, "仅 Owner 登记的 Leader MCP 绑定可执行协调操作")
+        raise Problem(403, "需要 Owner 凭据、Leader 本机会话或 Owner 登记的 Leader MCP 绑定")
+
+    def resolve_scoped_mcp_binding(r: Request) -> dict[str, Any]:
+        bearer, sess = resolve_auth(r)
+        if sess is not None or not bearer:
+            raise Problem(403, "MCP 回报仅接受客户端+会话绑定的独立 Bearer 凭据")
+        cockpit = getattr(r.app.state, "cockpit", None)
+        if cockpit is None:
+            raise Problem(503, "会话舱 MCP 绑定服务未初始化")
+        return cockpit.verify_mcp_binding(bearer.partition(" ")[2])
+
     default_ds_cred_state = {"lock": threading.Lock(), "generation": 0}
 
     async def overview_endpoint(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         tasks = engine.list_tasks(limit=50)
         pools = engine.list_pool_states()
         overrides = engine.list_overrides(limit=25)
@@ -314,13 +366,12 @@ def build_v1_engine_routes(
 
     async def tasks_endpoint(r: Request):
         if r.method == "GET":
-            resolve_auth(r)
+            require_verified_read_auth(r)
             status_filter = r.query_params.get("status")
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"tasks": engine.list_tasks(status=status_filter, limit=limit)})
-        _, sess = require_control_auth(r)
+        _, _, actor = require_leader_or_control_auth(r)
         body = await payload(r, V1TaskCreateInput)
-        actor = sess.role if sess is not None else "owner"
         task = engine.create_task(
             actor=actor,
             objective=body.objective,
@@ -333,7 +384,7 @@ def build_v1_engine_routes(
         return JSONResponse(task, status_code=201)
 
     async def task_detail(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         tid = r.path_params["task_id"]
         task = engine.get_task(tid)
         attempts = engine.list_attempts(task_id=tid)
@@ -358,7 +409,7 @@ def build_v1_engine_routes(
         )
 
     async def dispatch_endpoint(r: Request):
-        _, sess = require_control_auth(r)
+        _, _, actor = require_leader_or_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
@@ -368,7 +419,6 @@ def build_v1_engine_routes(
         if target and target.pool == "deepseek" and body.workspace_path:
             if engine.get_task(body.task_id).get("repo_ref"):
                 raise Problem(403, "仓库任务只能使用服务端为本次执行准备的工作区")
-        actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_attempt(
             actor=actor,
             task_id=body.task_id,
@@ -667,13 +717,12 @@ def build_v1_engine_routes(
         return JSONResponse(result, status_code=201)
 
     async def qa_dispatch_endpoint(r: Request):
-        _, sess = require_control_auth(r)
+        _, _, actor = require_leader_or_control_auth(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1QaDispatchInput)
         team_plan.check_selection(r, engine, orchestrator, body, "qa")
-        actor = sess.role if sess is not None else "owner"
         result = engine.dispatch_qa_review(
             actor=actor,
             task_id=body.task_id,
@@ -792,8 +841,54 @@ def build_v1_engine_routes(
         status_code = 202 if res.get("outcome") == "PENDING_VERIFICATION" else 200
         return JSONResponse(res, status_code=status_code)
 
+    async def mcp_report_endpoint(r: Request):
+        binding = resolve_scoped_mcp_binding(r)
+        body = await payload(r, V1ClientReportInput)
+        att = engine.get_attempt(body.attempt_id)
+        if att["task_id"] != body.task_id or att["dispatch_id"] != body.dispatch_id:
+            raise Problem(404, "attempt/task/dispatch 三元组不匹配")
+        if str(att.get("model_id") or "").strip().lower() != str(binding.get("model_id") or "").strip().lower():
+            raise Problem(403, "当前 MCP 绑定模型与被派发尝试的模型不一致，拒绝回报")
+        if att.get("session_id"):
+            sess_rec = engine.get_session(att["session_id"])
+            ext_ref = str(sess_rec.get("external_session_ref") or "").strip()
+            if ext_ref and ext_ref != str(binding.get("session_id") or "").strip():
+                raise Problem(403, "当前 MCP 绑定会话与被派发尝试的会话不一致，拒绝回报")
+        clean_payload = dict(body.payload or {})
+        clean_payload.setdefault("mcp_binding_id", binding["binding_id"])
+        clean_payload.setdefault("mcp_client_app", binding["client_app"])
+        clean_payload.setdefault("mcp_session_id", binding["session_id"])
+        res = await asyncio.to_thread(
+            engine.receive_client_report,
+            worktree_manager=getattr(orchestrator, "worktree_manager", None),
+            task_id=body.task_id,
+            attempt_id=body.attempt_id,
+            dispatch_id=body.dispatch_id,
+            report_id=body.report_id,
+            event_type=body.event_type,
+            payload=clean_payload,
+            commit_sha=body.commit_sha,
+            evidence_ref=body.evidence_ref,
+            session_id=att.get("session_id"),
+            source=f"mcp:{binding['client_app']}:{binding['session_id']}",
+        )
+        if orchestrator is not None and res.get("outcome") == "RECORDED":
+            if res.get("returned"):
+                res["rework"] = await orchestrator.rework_once(body.task_id, body.attempt_id)
+            ver = await asyncio.to_thread(
+                orchestrator.auto_verify_on_submitted,
+                task_id=body.task_id,
+                attempt_id=body.attempt_id,
+                report_result={"status": res.get("outcome"), "attempt": res.get("attempt")},
+                event_type=body.event_type,
+            )
+            if ver is not None:
+                res["verification"] = ver
+        status_code = 202 if res.get("outcome") == "PENDING_VERIFICATION" else 200
+        return JSONResponse(res, status_code=status_code)
+
     async def pool_state_endpoint(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         return JSONResponse(engine.get_pool_state(r.path_params["pool_id"]))
 
     async def pool_sync_endpoint(r: Request):
@@ -822,7 +917,7 @@ def build_v1_engine_routes(
         return JSONResponse(rec, status_code=201)
 
     async def events_endpoint(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         task_id = r.query_params.get("task_id") or None
         after_seq = integer(r, "after_seq", 0, 0, 2**63 - 1)
         limit = integer(r, "limit", 100, 1, 500)
@@ -1336,6 +1431,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/qa/dispatch", qa_dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/mcp/reports", mcp_report_endpoint, methods=["POST"]),
         Route("/api/v1/engine/pools/{pool_id}", pool_state_endpoint, methods=["GET"]),
         Route("/api/v1/engine/pools/{pool_id}/sync", pool_sync_endpoint, methods=["POST"]),
         Route("/api/v1/engine/overrides", overrides_endpoint, methods=["GET", "POST"]),
