@@ -119,27 +119,31 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _mcp_args(repo_root: str, member: dict[str, str], token_file: Path, port: int) -> list[str]:
+    script_path = str(Path(repo_root) / "meowteam" / "v1" / "mcp_v1.py")
+    return [
+        "-B",
+        script_path,
+        "--client",
+        member["client_app"],
+        "--model",
+        member["model_id"],
+        "--session-id",
+        member["session_id"],
+        "--port",
+        str(port),
+        "--token-file",
+        str(token_file),
+    ]
+
+
 def _build_antigravity_json(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
     server_name = f"meowai-{member['member_id']}"
     cfg = {
         "mcpServers": {
             server_name: {
                 "command": py_exe,
-                "args": [
-                    "-B",
-                    "-m",
-                    "meowteam.v1.mcp_v1",
-                    "--client",
-                    member["client_app"],
-                    "--model",
-                    member["model_id"],
-                    "--session-id",
-                    member["session_id"],
-                    "--port",
-                    str(port),
-                    "--token-file",
-                    str(token_file),
-                ],
+                "args": _mcp_args(repo_root, member, token_file, port),
                 "env": {
                     "PYTHONPATH": repo_root,
                 },
@@ -150,26 +154,13 @@ def _build_antigravity_json(py_exe: str, repo_root: str, member: dict[str, str],
 
 
 def _build_codex_toml(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
-    args = [
-        "-B",
-        "-m",
-        "meowteam.v1.mcp_v1",
-        "--client",
-        member["client_app"],
-        "--model",
-        member["model_id"],
-        "--session-id",
-        member["session_id"],
-        "--port",
-        str(port),
-        "--token-file",
-        str(token_file),
-    ]
+    args = _mcp_args(repo_root, member, token_file, port)
     args_lit = ", ".join(json.dumps(a) for a in args)
     return (
         f"[mcp_servers.meowai_{member['member_id'].replace('-', '_')}]\n"
         f"command = {json.dumps(py_exe)}\n"
         f"args = [{args_lit}]\n"
+        f"startup_timeout_sec = 30\n"
         f"enabled = true\n"
         f"\n"
         f"[mcp_servers.meowai_{member['member_id'].replace('-', '_')}.env]\n"
@@ -178,21 +169,7 @@ def _build_codex_toml(py_exe: str, repo_root: str, member: dict[str, str], token
 
 
 def _build_deepseek_yaml(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
-    args = [
-        "-B",
-        "-m",
-        "meowteam.v1.mcp_v1",
-        "--client",
-        member["client_app"],
-        "--model",
-        member["model_id"],
-        "--session-id",
-        member["session_id"],
-        "--port",
-        str(port),
-        "--token-file",
-        str(token_file),
-    ]
+    args = _mcp_args(repo_root, member, token_file, port)
     args_lit = ", ".join(repr(a) for a in args)
     return (
         "- insert:\n"
