@@ -822,6 +822,13 @@ def build_v1_engine_routes(
                 wt_bg = prepared_wt_path
                 repo_bg = str(task.get("repo_ref") or "")
                 is_readonly_task = not str(task.get("verify_cmd_id") or "").strip()
+                has_isolated_write_ws = bool(
+                    str(task.get("base_sha") or "").strip()
+                    and resolved_workspace
+                    and os.path.normcase(os.path.abspath(resolved_workspace)) != os.path.normcase(os.path.abspath(repo_bg or "."))
+                )
+                sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
+                timeout_bg = 600.0 if has_isolated_write_ws else 300.0
 
                 async def _run_codex_background() -> None:
                     try:
@@ -836,7 +843,8 @@ def build_v1_engine_routes(
                             model_id=model_bg,
                             effort=resolved_effort,
                             override_id=override_bg,
-                            timeout_seconds=300.0,
+                            sandbox_mode=sandbox_bg,
+                            timeout_seconds=timeout_bg,
                         )
                         outcome = str(codex_res.get("outcome") or "")
                         report_id = f"codex-{aid_bg}-{did_bg}"

@@ -542,6 +542,7 @@ class CodexCliAdapter:
         bridge_token: str = "",
         override_id: str | None = None,
         allow_readonly_shell: bool = False,
+        sandbox_mode: str = "read-only",
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
         """Strictly validated, gate-checked, persistently deduplicated local Codex CLI execution."""
@@ -610,6 +611,7 @@ class CodexCliAdapter:
             workspace_path=workspace_path,
             resume_thread_id=resume_thread_id,
             bridge_port=bridge_port,
+            sandbox_mode=sandbox_mode,
             allow_readonly_shell=allow_readonly_shell,
         )
         env = {
