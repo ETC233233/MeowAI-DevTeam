@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -325,6 +325,53 @@ class V1ControlEngine:
             row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
         return self._task_dict(row)
 
+    def update_task(
+        self, *, actor: str, task_id: str, changes: dict[str, Any], revision: str | None = None,
+    ) -> dict[str, Any]:
+        if actor not in ("owner", "leader"):
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 或 Leader 可编辑任务")
+        limits = {"objective": 600, "context": 12000, "repo_ref": 500}
+        if not changes or changes.keys() - limits.keys() - {"acceptance_criteria"}:
+            raise EngineError(422, "INVALID_REQUEST", "请提供可编辑的任务字段")
+        patch = {}
+        for key, value in changes.items():
+            if key == "acceptance_criteria":
+                if not isinstance(value, list) or not 1 <= len(value) <= 12:
+                    raise EngineError(422, "INVALID_REQUEST", "需提供 1 至 12 条验收标准")
+                patch[key] = [_clean_text(item, key, max_len=600) for item in value]
+            else:
+                patch[key] = _clean_text(value, key, required=key == "objective" or value is None,
+                                         max_len=limits[key])
+        with self._tx() as conn:
+            task = self.get_task(task_id)
+            if task["status"] != "OPEN" or task["active_attempt_id"] or task["dispatch_frozen"]:
+                raise EngineError(409, "TASK_LOCKED", "仅可编辑未冻结且没有执行中的开放任务")
+            if revision is not None and revision != task["updated_at"]:
+                raise EngineError(409, "STALE_TASK", "任务已变化，请重新载入后编辑")
+            changed = sorted(k for k in patch if patch[k] != task[k])
+            if not changed:
+                return task
+            # Team proposals and dispatch previews are bound to this millisecond revision.
+            updated = self._now_iso()
+            if updated <= task["updated_at"]:
+                updated = (datetime.fromisoformat(task["updated_at"]) + timedelta(milliseconds=1)).isoformat(
+                    timespec="milliseconds"
+                )
+            before = {k: task[k] for k in changed}
+            task.update(patch)
+            conn.execute(
+                "UPDATE tasks SET objective=?, context=?, repo_ref=?, acceptance_criteria_json=?, "
+                "updated_at=? WHERE task_id=?",
+                (task["objective"], task["context"], task["repo_ref"],
+                 json.dumps(task["acceptance_criteria"], ensure_ascii=False), updated, task_id),
+            )
+            self._append_event(
+                conn, event_type="task.updated", source=actor, task_id=task_id,
+                payload_summary={"changed_fields": changed, "before_hash": _canonical_hash(before),
+                                 "after_hash": _canonical_hash({k: task[k] for k in changed})},
+            )
+            return self.get_task(task_id)
+
     def get_task(self, task_id: str) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
@@ -332,25 +379,36 @@ class V1ControlEngine:
             raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
         return self._task_dict(row)
 
-    def list_tasks(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def list_tasks(self, *, status: str | None = None, limit: int = 50,
+                   with_attempt: bool = False) -> list[dict[str, Any]]:
         query = "SELECT * FROM tasks"
+        if with_attempt:
+            query = """
+                SELECT tasks.*, a.model_id AS last_model_id, a.status AS last_attempt_status,
+                       a.updated_at AS last_attempt_at, a.failure_reason AS last_failure_reason
+                FROM tasks LEFT JOIN attempts a ON a.attempt_id = COALESCE(tasks.active_attempt_id, (
+                    SELECT attempt_id FROM attempts WHERE task_id=tasks.task_id
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
+                ))
+            """
         params: list[Any] = []
         if status is not None:
-            query += " WHERE status = ?"
+            query += " WHERE tasks.status = ?"
             params.append(status)
-        query += " ORDER BY created_at DESC, task_id DESC LIMIT ?"
+        query += " ORDER BY tasks.created_at DESC, tasks.task_id DESC LIMIT ?"
         params.append(max(1, min(int(limit), 200)))
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [self._task_dict(r) for r in rows]
 
-    def list_events(self, *, task_id: str | None = None, after_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+    def list_events(self, *, task_id: str | None = None, after_seq: int = 0, limit: int = 100,
+                    latest: bool = False) -> list[dict[str, Any]]:
         query = "SELECT * FROM events WHERE seq > ?"
         params: list[Any] = [int(after_seq)]
         if task_id is not None:
             query += " AND task_id = ?"
             params.append(task_id)
-        query += " ORDER BY seq ASC LIMIT ?"
+        query += " ORDER BY seq DESC LIMIT ?" if latest else " ORDER BY seq ASC LIMIT ?"
         params.append(max(1, min(int(limit), 500)))
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
@@ -359,7 +417,7 @@ class V1ControlEngine:
             d = dict(r)
             d["payload_summary"] = json.loads(d["payload_summary"])
             out.append(d)
-        return out
+        return out[::-1] if latest else out
 
     # --------------------------------------------------- Subscription Pool & Override
 

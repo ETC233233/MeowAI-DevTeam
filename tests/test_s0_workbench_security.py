@@ -81,6 +81,51 @@ class S0WorkbenchSecurityTests(unittest.TestCase):
             self.assertEqual(res.headers.get("cache-control"), "no-store")
             self.assertIn("default-src 'self'", res.headers.get("content-security-policy", ""))
 
+    def test_workbench_uses_only_local_csp_safe_assets_and_text_reports(self):
+        html = self.hub.get("/").text
+        self.assertIn('src="/workbench.js"', html)
+        self.assertIn('href="/workbench.css"', html)
+        self.assertNotRegex(html.lower(), r'\son\w+\s*=|\sstyle\s*=|<style|<script(?![^>]* src=)|(?:href|src)="(?:https?:)?//')
+        js = self.hub.get("/workbench.js").text
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(unsafe, js)
+        self.assertIn("X-CSRF-Token", js)
+        self.assertIn('credentials:"same-origin"', js)
+        self.assertNotRegex(self.hub.get("/workbench.css").text, r"@import|url\(")
+
+    def test_password_session_and_task_model_write_guards(self):
+        session = "/api/hub/session"
+        origin = {"Origin": ORIGIN}
+        body = {"password": "workbench-test-only"}
+        self.assertEqual(self.hub.post(session + "/password-setup", json=body).status_code, 403)
+        setup = self.hub.post(session + "/password-setup", headers=origin, json=body)
+        self.assertEqual(setup.status_code, 200, setup.text)
+        old = {**origin, "X-CSRF-Token": setup.json()["csrf_token"]}
+        self.assertEqual(self.hub.post(session + "/logout", headers=old).status_code, 200)
+        writes = [
+            ("PATCH", "/api/v1/engine/tasks/security", {"objective": "after"}),
+            ("POST", "/api/v1/engine/profiles/gemini-neon/toggle", {"enabled": False}),
+        ]
+        for method, path, change in writes:
+            self.assertEqual(self.hub.request(method, path, headers=old, json=change).status_code, 401)
+        bad = self.hub.post(session + "/password-login", headers=origin, json={"password": "incorrect"})
+        self.assertEqual(bad.status_code, 401)
+        login = self.hub.post(session + "/password-login", headers=origin, json=body)
+        self.assertEqual(login.status_code, 200, login.text)
+        valid = {**origin, "X-CSRF-Token": login.json()["csrf_token"]}
+        engine = self.hub.app.state.v1_engine
+        engine.create_task(actor="leader", task_id="security", objective="before")
+        for method, path, change in writes:
+            for headers in (origin, old, {"X-CSRF-Token": valid["X-CSRF-Token"]},
+                            {**valid, "Origin": "https://evil.invalid"}, {**valid, "Sec-Fetch-Site": "cross-site"},
+                            {**valid, "Authorization": "Bearer invalid-token"}):
+                with self.subTest(method=method, fields=list(headers)):
+                    self.assertEqual(self.hub.request(method, path, headers=headers, json=change).status_code, 403)
+        self.assertEqual(engine.get_task("security")["objective"], "before")
+        self.assertEqual(engine.profiles.get("gemini-neon").status, "ACTIVE")
+        for method, path, change in writes:
+            self.assertEqual(self.hub.request(method, path, headers=valid, json=change).status_code, 200)
+
     def test_same_origin_otp_login_replay_rejection_and_csrf(self):
         code = self._issue_otp("s0-bootstrap-otp-token-0002")
         # Reject cross-origin and missing Origin on login

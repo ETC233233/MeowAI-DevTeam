@@ -1,9 +1,11 @@
-"""S1-04 acceptance tests: 8770 workbench 3 V1 panels, auth/CSRF, gate audit,
+"""S1-04 acceptance tests: 8770 workbench V2, auth/CSRF, gate audit,
 rejection of merge before verification, and approval invalidation after SHA/evidence change."""
 from __future__ import annotations
 
 import hashlib
 import json
+import re
+import sqlite3
 from pathlib import Path
 import tempfile
 import time
@@ -74,51 +76,114 @@ class V1WorkbenchTests(unittest.TestCase):
     def _bridge_headers(self) -> dict[str, str]:
         return {"Origin": ORIGIN, "Authorization": f"Bearer {BRIDGE_TOKEN}"}
 
-    def test_workbench_has_three_v1_panels_and_preserves_legacy_and_csp(self) -> None:
-        r_root = self.hub.get("/")
-        self.assertEqual(r_root.status_code, 200)
-        html = r_root.text
-        for panel_id in ("v1-tasks-panel", "v1-pools-panel", "v1-ops-panel", "v1-merge-form", "v1-override-form"):
-            self.assertIn(panel_id, html)
-        self.assertIn("default-src 'self'", r_root.headers.get("content-security-policy", ""))
-        self.assertEqual(r_root.headers.get("cache-control"), "no-store")
-
-        r_js = self.hub.get("/workbench.js")
-        self.assertEqual(r_js.status_code, 200)
-        self.assertIn("loadV1Overview", r_js.text)
-
-    def test_v2_shell_has_8_nav_items_default_overview_dual_theme_and_confirm_guard(self) -> None:
-        html = self.hub.get("/").text
+    def test_four_views_and_local_assets(self) -> None:
+        root = self.hub.get("/")
+        self.assertEqual(root.status_code, 200)
+        self.assertEqual(root.headers["cache-control"], "no-store")
+        self.assertIn("default-src 'self'", root.headers["content-security-policy"])
+        html = root.text
+        self.assertEqual(re.findall(r'data-view="(\w+)"', html), ["board", "clients", "approval", "settings"])
+        self.assertEqual(re.findall(r'<section id="(\w+)" class="view\b', html),
+                         ["board", "clients", "approval", "settings"])
+        self.assertIn('data-view="board" aria-current="page"', html)
+        for label in ("任务看板", "客户端与模型", "审批与合并", "设置与审计"):
+            self.assertIn(label, html)
+        for element in ("composer", "drawer", "editor", "dispatch", "close-task", "reports",
+                        "timeline", "client-cards", "override", "merge", "audit"):
+            self.assertIn(f'id="{element}"', html)
+        self.assertNotIn("<dialog", html)
         js = self.hub.get("/workbench.js").text
+        for feature in ("final_message", "after_seq", "Idempotency-Key", "team/preview", "X-Task-Revision",
+                        "/toggle", "/api/hub/quotas", "/api/hub/org", "Antigravity", "Codex / ChatGPT",
+                        "DeepSeek Harness", "确认检查超时卡住任务"):
+            self.assertIn(feature, js)
         css = self.hub.get("/workbench.css").text
+        for theme in ("porcelain", "obsidian"):
+            self.assertIn(f'html[data-theme="{theme}"]', css)
 
-        # Exact 8 navigation items in PRD 5.2 order
-        nav_labels = ["工作台", "项目中心", "任务中心", "团队成员", "额度中心", "审批中心", "运行与审计", "设置"]
-        positions = [html.index(f"<span>{label}</span>") for label in nav_labels]
-        self.assertEqual(positions, sorted(positions))
+    def test_patch_validates_and_preserves_immutable_history(self) -> None:
+        headers = self._login_session()
+        created = self.hub.post("/api/v1/engine/tasks", headers=headers, json={
+            "objective": "原目标", "base_sha": "a123", "verify_cmd_id": "tests",
+        }).json()
+        tid = created["task_id"]
+        path = f"/api/v1/engine/tasks/{tid}"
+        self.assertEqual(self.hub.patch("/api/v1/engine/tasks/missing", headers=headers,
+                                       json={"objective": "new"}).status_code, 404)
+        for invalid in ({}, {"objective": "  "}, {"objective": None}, {"context": None},
+                        {"acceptance_criteria": []}, {"acceptance_criteria": ["bad"] * 13},
+                        {"acceptance_criteria": [" "]}, {"repo_ref": "x" * 501}, {"context": "x" * 12001},
+                        {"status": "MERGED"}, {"base_sha": "b"}, {"verify_cmd_id": "other"},
+                        {"active_attempt_id": "abc"}, {"dispatch_frozen": False}):
+            with self.subTest(keys=list(invalid)):
+                self.assertEqual(self.hub.patch(path, headers=headers, json=invalid).status_code, 422)
+        self.assertEqual(self.hub.get(path).json()["task"], created)
+        patch = {"objective": "新目标", "context": "内部上下文", "repo_ref": "sample",
+                 "acceptance_criteria": ["测试", "复核"]}
+        first = self.hub.patch(path, headers=headers, json=patch)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertGreater(first.json()["updated_at"], created["updated_at"])
+        stale = self.hub.patch(path, headers={**headers, "X-Task-Revision": created["updated_at"]},
+                               json={"objective": "旧版"})
+        self.assertEqual(stale.status_code, 409)
+        second = self.hub.patch(path, headers=self._owner_headers(), json={"context": ""})
+        self.assertEqual(second.status_code, 200)
+        expected = {**created, **patch, "context": "", "updated_at": second.json()["updated_at"]}
+        data = self.hub.get(path).json()
+        self.assertEqual(data["task"], expected)
+        self.assertEqual([e["event_type"] for e in data["events"]], ["task.created", "task.updated", "task.updated"])
+        _, first_event, second_event = data["events"]
+        self.assertEqual(first_event["source"], "leader")
+        self.assertEqual(second_event["source"], "owner")
+        self.assertEqual(first_event["payload_summary"]["changed_fields"], sorted(patch))
+        self.assertNotIn(patch["context"], str(first_event))
+        engine = self.hub_app.state.v1_engine
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "append-only"), engine._tx() as conn:
+            conn.execute("UPDATE events SET source='changed' WHERE seq=?", (first_event["seq"],))
+        self.assertEqual(self.hub.post(path + "/close", headers=headers, json={"close_reason":"done"}).status_code, 403)
+        self.assertEqual(self.hub.post(path + "/close", headers=self._owner_headers(),
+                                       json={"close_reason":"done"}).status_code, 200)
+        self.assertEqual(self.hub.patch(path, json=patch, headers=headers).status_code, 409)
 
-        # No Workspace switcher or 开发组织 label
-        self.assertNotIn("开发组织", html)
-        self.assertNotIn("Workspace", html)
+    def test_latest_attempt_and_long_task_report_do_not_mix_tasks(self) -> None:
+        headers = self._login_session()
+        engine = self.hub_app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        tid = engine.create_task(actor="leader", objective="执行")["task_id"]
+        other = engine.create_task(actor="leader", objective="另一项")["task_id"]
+        path = f"/api/v1/engine/tasks/{tid}"
+        att = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="board-report-01",
+                                      model="gemini-neon")["attempt"]
+        self.assertEqual(self.hub.patch(path, json={"repo_ref": "changed"}, headers=headers).status_code, 409)
+        reply = "<b>纯文本</b>\n" + "完整回复" * 1000
+        for i in range(101):
+            engine.receive_client_report(task_id=tid, attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                                         report_id=f"report-{i}", event_type="PROGRESS",
+                                         payload={"final_message": reply} if i == 100 else {"step": i})
+        overview = self.hub.get("/api/v1/engine/overview").json()
+        tasks = {t["task_id"]: t for t in overview["tasks"]}
+        self.assertEqual(tasks[tid]["last_model_id"], "gemini-neon")
+        self.assertEqual(tasks[tid]["last_attempt_status"], "RUNNING")
+        self.assertIsNone(tasks[other]["last_model_id"])
+        self.assertEqual(overview["events"][-1]["report_id"], "report-100")
+        initial = self.hub.get(path).json()["events"]
+        page = self.hub.get("/api/v1/engine/events", params={"task_id": tid, "after_seq": initial[-1]["seq"]})
+        tail = page.json()["events"]
+        self.assertTrue(all(e["task_id"] == tid for e in initial + tail))
+        self.assertEqual(tail[-1]["payload_summary"]["final_message"], reply)
 
-        # Default homepage is Operations Overview, not Task Center
-        self.assertIn('id="nav-overview" type="button" class="v2-nav-item" role="tab" aria-selected="true"', html)
-        self.assertIn('<section id="view-overview" class="view-section"', html)
-        self.assertNotIn('<section id="view-overview" class="view-section" aria-label="工作台 · 团队运营总览" hidden>', html)
-        self.assertIn('<section id="v1-tasks-panel" class="view-section" aria-label="任务中心" hidden>', html)
-
-        # Dual theme tokens (porcelain + obsidian) and deep-teal sidebar + preview-confirm modal
-        self.assertIn('html[data-theme="porcelain"]', css)
-        self.assertIn('html[data-theme="obsidian"]', css)
-        self.assertIn("--sidebar-bg:", css)
-        self.assertIn('id="confirm-action-modal"', html)
-        self.assertIn("requestActionConfirm", js)
-        # Hardcoded gemini-neon dispatch removed in favor of dynamic profile picker
-        self.assertNotIn('model: "gemini-neon"', js)
-        # Partial approval source honesty & reconcile-timeouts confirm guard
-        self.assertIn("总量未知", js)
-        self.assertIn("确认检查超时卡住任务", js)
-        self.assertIn('id="ops-reconcile-notice"', html)
+    def test_toggle_updates_live_routes_persistence_and_audit(self) -> None:
+        headers = self._login_session()
+        path = "/api/v1/engine/profiles/gemini-neon/toggle"
+        for enabled in (False, True):
+            response = self.hub.post(path, json={"enabled": enabled}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            data = self.hub.get("/api/v1/engine/overview").json()
+            self.assertEqual("gemini-neon" in data["profiles"]["active_route_models"], enabled)
+            self.assertEqual(data["events"][-1]["event_type"], "model.toggled")
+            self.assertEqual(data["events"][-1]["source"], "leader")
+            persisted = json.loads((self.state / "model_toggles.json").read_text(encoding="utf-8"))
+            self.assertIs(persisted["gemini-neon"], enabled)
 
     def test_auth_csrf_and_gate_override_audit_flow(self) -> None:
         # Unauthenticated overview / events rejected

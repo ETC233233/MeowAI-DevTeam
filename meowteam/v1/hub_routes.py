@@ -49,6 +49,13 @@ class V1TaskCreateInput(StrictModel):
     verify_cmd_id: str = Field(default="", max_length=128)
 
 
+class V1TaskPatchInput(StrictModel):
+    objective: ShortText | None = None
+    context: str | None = Field(default=None, max_length=12000)
+    repo_ref: str | None = Field(default=None, max_length=500)
+    acceptance_criteria: list[ShortText] | None = Field(default=None, min_length=1, max_length=12)
+
+
 class V1DispatchInput(StrictModel):
     selection: team_plan.Selection | None = None
     task_id: str = Field(min_length=1, max_length=64)
@@ -358,10 +365,10 @@ def build_v1_engine_routes(
 
     async def overview_endpoint(r: Request):
         require_verified_read_auth(r)
-        tasks = engine.list_tasks(limit=50)
+        tasks = engine.list_tasks(limit=50, with_attempt=True)
         pools = engine.list_pool_states()
         overrides = engine.list_overrides(limit=25)
-        events = engine.list_events(limit=60)
+        events = engine.list_events(limit=60, latest=True)
         return JSONResponse(
             {
                 "tasks": tasks,
@@ -399,8 +406,15 @@ def build_v1_engine_routes(
         return JSONResponse(task, status_code=201)
 
     async def task_detail(r: Request):
-        require_verified_read_auth(r)
         tid = r.path_params["task_id"]
+        if r.method == "PATCH":
+            _, session = require_control_auth(r)
+            body = await payload(r, V1TaskPatchInput)
+            return JSONResponse(engine.update_task(
+                actor=session.role if session else "owner", task_id=tid,
+                changes=body.model_dump(exclude_unset=True), revision=r.headers.get("x-task-revision"),
+            ))
+        require_verified_read_auth(r)
         task = engine.get_task(tid)
         attempts = engine.list_attempts(task_id=tid)
         session_ids = sorted({a["session_id"] for a in attempts if a.get("session_id")})
@@ -1592,7 +1606,8 @@ def build_v1_engine_routes(
         )
 
     async def toggle_model_endpoint(r: Request):
-        _, _, actor = require_control_auth(r)
+        _, session = require_control_auth(r)
+        actor = session.role if session else "owner"
         model_id = str(r.path_params.get("model_id") or "").strip()
         body = await payload(r, V1ModelToggleInput)
         result = engine.toggle_model_enabled(actor=actor, model_id=model_id, enabled=body.enabled)
@@ -2036,7 +2051,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/settings/deepseek-quota/refresh", deepseek_quota_settings_refresh, methods=["POST"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_delete, methods=["DELETE"]),
         Route("/api/v1/engine/tasks", tasks_endpoint, methods=["GET", "POST"]),
-        Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET"]),
+        Route("/api/v1/engine/tasks/{task_id}", task_detail, methods=["GET", "PATCH"]),
         Route("/api/v1/engine/dispatch", dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/qa/dispatch", qa_dispatch_endpoint, methods=["POST"]),
         Route("/api/v1/engine/reports", client_report_endpoint, methods=["POST"]),
