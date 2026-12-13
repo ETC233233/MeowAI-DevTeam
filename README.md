@@ -49,8 +49,8 @@ MeowAI 可以把不同 AI 客户端接入同一套任务流程。
 
 目前项目围绕真实客户端和 MCP 接入建设，涉及：
 
-- ChatGPT / Dot：需求沟通、任务协调和结果检查；
-- DeepSeek Harness：任务协调与执行接入；
+- Gemini 作为本轮协调入口，负责需求、分派与结果检查。实际派单能力待验证。
+- DeepSeek Harness 提供拆解建议与执行支持。
 - Antigravity Gemini：技术分析、执行和复核接入；
 - 其他客户端：按实际适配情况逐步接入。
 
@@ -178,11 +178,11 @@ MeowAI 会一直遵守几条简单的原则：
 
 ## 文档
 
-如果你想进一步了解具体实现，可以继续阅读：
+先看[文档导航](docs/README.md)、[Gemini 接手手册](docs/GEMINI.md)和[上线验收](docs/RELEASE.md)。
 
 - [1.0 使用手册](MEOWAI-1.0-使用手册.md)
 - [架构与接入说明](ARCHITECTURE.md)
-- [任务与验收契约](docs/v1/V1-CONTRACT.md)
+- [阶段一历史契约](docs/v1/V1-CONTRACT.md)
 - [MCP 插件接入](PLUGINS.md)
 - [团队协作约定](AGENTS.md)
 
