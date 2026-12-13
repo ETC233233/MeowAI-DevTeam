@@ -200,19 +200,45 @@ class ModelProfilesRegistry:
             profiles=profiles,
         )
 
+    def with_model_effort(self, raw_model: str, effort: str) -> "ModelProfilesRegistry":
+        """Return a new immutable registry with one model's default_effort updated."""
+        profile = self.get(raw_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{raw_model}")
+        clean_effort = str(effort or "").strip().lower()
+        if clean_effort not in profile.supported_efforts:
+            raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{clean_effort}")
+        profiles = dict(self._profiles)
+        profiles[profile.model_id] = replace(profile, default_effort=clean_effort)
+        return ModelProfilesRegistry(
+            schema_version=self.schema_version,
+            phase=self.phase,
+            active_route_models=self.active_route_models,
+            qa_route_models=self.qa_route_models,
+            profiles=profiles,
+        )
+
 
 def apply_model_toggles(
     registry: ModelProfilesRegistry,
     toggles: dict[str, Any],
 ) -> ModelProfilesRegistry:
-    """Apply persisted Owner model enable/disable overrides to a registry."""
+    """Apply persisted Owner model enable/disable and default_effort overrides to a registry."""
     current = registry
-    for raw_id, enabled in (toggles or {}).items():
-        if not isinstance(raw_id, str) or not isinstance(enabled, bool):
+    for raw_id, entry in (toggles or {}).items():
+        if not isinstance(raw_id, str) or current.get(raw_id) is None:
             continue
-        if current.get(raw_id) is None:
-            continue
-        current = current.with_model_enabled(raw_id, enabled)
+        if isinstance(entry, bool):
+            current = current.with_model_enabled(raw_id, entry)
+        elif isinstance(entry, dict):
+            if isinstance(entry.get("enabled"), bool):
+                current = current.with_model_enabled(raw_id, entry["enabled"])
+            eff = entry.get("default_effort")
+            if isinstance(eff, str) and eff.strip():
+                try:
+                    current = current.with_model_effort(raw_id, eff)
+                except ValueError:
+                    pass
     return current
 
 

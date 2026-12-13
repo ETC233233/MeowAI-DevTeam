@@ -127,7 +127,8 @@ class V1ReopenInput(V1ReasonInput):
 
 
 class V1ModelToggleInput(StrictModel):
-    enabled: bool
+    enabled: bool | None = None
+    effort: str | None = Field(default=None, max_length=32)
 
 
 class V1ResolveReconcileInput(StrictModel):
@@ -1610,7 +1611,12 @@ def build_v1_engine_routes(
         actor = session.role if session else "owner"
         model_id = str(r.path_params.get("model_id") or "").strip()
         body = await payload(r, V1ModelToggleInput)
-        result = engine.toggle_model_enabled(actor=actor, model_id=model_id, enabled=body.enabled)
+        result = engine.toggle_model_enabled(
+            actor=actor,
+            model_id=model_id,
+            enabled=body.enabled,
+            effort=body.effort,
+        )
         return JSONResponse(result, status_code=200)
 
     async def client_capabilities_endpoint(r: Request):

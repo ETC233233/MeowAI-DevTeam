@@ -1568,27 +1568,56 @@ class V1ControlEngine:
         *,
         actor: str,
         model_id: str,
-        enabled: bool,
+        enabled: bool | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any]:
-        """Enable or pause a model at runtime, persisting the toggle and auditing the change."""
+        """Enable/pause a model or switch its default_effort at runtime, persisting and auditing the change."""
         clean_actor = _clean_text(actor, "actor", max_len=64)
+        if enabled is None and not (effort and effort.strip()):
+            raise EngineError(422, "INVALID_REQUEST", "至少需要提供 enabled 或 effort 其中一项")
         with self._lock:
             prof = self.profiles.get(model_id)
             if prof is None:
                 raise EngineError(404, "MODEL_UNKNOWN", f"未知模型：{model_id}")
             canonical_id = prof.model_id
             prev_status = prof.status
-            self.profiles = self.profiles.with_model_enabled(canonical_id, bool(enabled))
+            prev_effort = prof.default_effort
+            updated_reg = self.profiles
+            if enabled is not None:
+                updated_reg = updated_reg.with_model_enabled(canonical_id, bool(enabled))
+            if effort is not None and effort.strip():
+                try:
+                    updated_reg = updated_reg.with_model_effort(canonical_id, effort)
+                except ValueError as exc:
+                    raise EngineError(422, "UNSUPPORTED_EFFORT", f"模型 {canonical_id} 不支持档位 {effort!r}") from exc
+            self.profiles = updated_reg
+            new_prof = self.profiles.get(canonical_id)
+            assert new_prof is not None
+            new_enabled = new_prof.status == "ACTIVE"
             if self._toggles_path is not None:
-                existing: dict[str, bool] = {}
+                existing: dict[str, Any] = {}
                 if self._toggles_path.is_file():
                     try:
                         loaded = json.loads(self._toggles_path.read_text(encoding="utf-8"))
                         if isinstance(loaded, dict):
-                            existing = {str(k): bool(v) for k, v in loaded.items() if isinstance(v, bool)}
+                            existing = dict(loaded)
                     except Exception:
                         existing = {}
-                existing[canonical_id] = bool(enabled)
+                prev_entry = existing.get(canonical_id)
+                entry_obj: dict[str, Any] = (
+                    dict(prev_entry)
+                    if isinstance(prev_entry, dict)
+                    else ({"enabled": prev_entry} if isinstance(prev_entry, bool) else {})
+                )
+                if enabled is not None:
+                    entry_obj["enabled"] = bool(enabled)
+                if effort is not None and effort.strip():
+                    entry_obj["default_effort"] = new_prof.default_effort
+                existing[canonical_id] = (
+                    entry_obj["enabled"]
+                    if set(entry_obj.keys()) == {"enabled"}
+                    else entry_obj
+                )
                 tmp_path = self._toggles_path.with_suffix(".tmp")
                 tmp_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 tmp_path.replace(self._toggles_path)
@@ -1600,14 +1629,17 @@ class V1ControlEngine:
                     payload_summary={
                         "model_id": canonical_id,
                         "previous_status": prev_status,
-                        "new_status": "ACTIVE" if enabled else "PAUSED",
-                        "enabled": bool(enabled),
+                        "new_status": new_prof.status,
+                        "previous_effort": prev_effort,
+                        "new_effort": new_prof.default_effort,
+                        "enabled": new_enabled,
                     },
                 )
             return {
                 "model_id": canonical_id,
-                "enabled": bool(enabled),
-                "status": "ACTIVE" if enabled else "PAUSED",
+                "enabled": new_enabled,
+                "status": new_prof.status,
+                "default_effort": new_prof.default_effort,
                 "profiles": {
                     "schema_version": self.profiles.schema_version,
                     "phase": self.profiles.phase,

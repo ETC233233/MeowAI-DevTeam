@@ -560,18 +560,45 @@ async function loadClients(version) {
       const enabled = model.status === "ACTIVE";
       const row = el("div", null, "row spread model");
       const label = el("div", model.display_name.replace(" (Antigravity)", ""));
-      label.append(el("small", `${model.status} · ${model.default_effort}`));
+      const metaText = el("small", `${model.status} · 档位 ${model.default_effort}`);
+      label.append(metaText);
+      const controls = el("div", "row-actions");
+      const efforts = Array.isArray(model.supported_efforts) && model.supported_efforts.length
+        ? model.supported_efforts
+        : [model.default_effort];
+      const effortSel = document.createElement("select");
+      effortSel.setAttribute("aria-label", `${model.display_name} 档位`);
+      effortSel.style.width = "auto";
+      effortSel.style.minWidth = "86px";
+      for (const eff of efforts) {
+        const opt = document.createElement("option");
+        opt.value = eff;
+        opt.textContent = eff;
+        if (eff === model.default_effort) opt.selected = true;
+        effortSel.append(opt);
+      }
+      effortSel.disabled = efforts.length <= 1;
+      effortSel.onchange = () => run(async () => {
+        const chosen = effortSel.value;
+        const result = await post(`${engine}/profiles/${encodeURIComponent(model.model_id)}/toggle`, {effort: chosen});
+        overview.profiles = result.profiles;
+        metaText.textContent = `${result.status} · 档位 ${result.default_effort}`;
+        notify(`${model.display_name} 默认档位已切换为 ${result.default_effort}`);
+      });
       const toggle = button(enabled ? "暂停" : "启用", () => run(async () => {
-        const result = await post(`${engine}/profiles/${encodeURIComponent(model.model_id)}/toggle`, {enabled:!enabled});
+        const currentEnabled = toggle.getAttribute("aria-checked") === "true";
+        const result = await post(`${engine}/profiles/${encodeURIComponent(model.model_id)}/toggle`, {enabled: !currentEnabled});
         overview.profiles = result.profiles;
         toggle.setAttribute("aria-checked", String(result.enabled));
         toggle.textContent = result.enabled ? "暂停" : "启用";
+        metaText.textContent = `${result.status} · 档位 ${result.default_effort}`;
         notify(`${model.display_name} 已${result.enabled ? "启用" : "暂停"}`);
       }));
       toggle.setAttribute("role","switch");
       toggle.setAttribute("aria-label", model.display_name);
       toggle.setAttribute("aria-checked", String(enabled));
-      row.append(label, toggle);
+      controls.append(effortSel, toggle);
+      row.append(label, controls);
       list.append(row);
     }
     card.append(list);
