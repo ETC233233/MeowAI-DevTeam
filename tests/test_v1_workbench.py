@@ -87,10 +87,6 @@ class V1WorkbenchTests(unittest.TestCase):
         self.assertEqual(r_js.status_code, 200)
         self.assertIn("loadV1Overview", r_js.text)
 
-        r_legacy = self.hub.get("/legacy")
-        self.assertEqual(r_legacy.status_code, 200)
-        self.assertIn("text/html", r_legacy.headers.get("content-type", ""))
-
     def test_v2_shell_has_8_nav_items_default_overview_dual_theme_and_confirm_guard(self) -> None:
         html = self.hub.get("/").text
         js = self.hub.get("/workbench.js").text

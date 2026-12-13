@@ -20,7 +20,7 @@ function Open-UnlockedWorkbench {
     if ($NoBrowser) { return }
     Push-Location -LiteralPath $Repo
     try {
-        $code = python -B -c "from pathlib import Path; import sys; from meowteam.open_console import issue_bootstrap; print(issue_bootstrap(Path(sys.argv[1])))" $BootDir
+        $code = python -B -c "import hashlib,json,os,secrets,sys,time; from pathlib import Path; d=Path(sys.argv[1]); d.mkdir(parents=True,exist_ok=True); c=secrets.token_urlsafe(32); h=hashlib.sha256(c.encode()).hexdigest(); (d/f'{h}.json').write_text(json.dumps({'expires_at':time.time()+60,'role':'leader'}),encoding='utf-8'); print(c)" $BootDir
         if ($LASTEXITCODE -eq 0 -and $code) {
             Start-Process "${baseUrl}#bootstrap=$($code.Trim())"
             return
@@ -52,13 +52,6 @@ if (-not (Test-Path -LiteralPath $OwnerTokenFile)) {
     icacls $StateDir /inheritance:r /grant:r "${me}:(OI)(CI)F" | Out-Null
     icacls $OwnerTokenFile /inheritance:r /grant:r "${me}:F" | Out-Null
     Write-Host "[MeowAI 1.0] Generated new ACL-protected owner_token.local.txt"
-}
-
-$RolesFile = Join-Path $NeonBridgeDir 'roles.local.json'
-if (-not (Test-Path -LiteralPath $RolesFile)) {
-    Push-Location -LiteralPath $RepoRoot
-    python -B -c "from pathlib import Path; import sys; from starlette.testclient import TestClient; from meowteam.protocol import Config; from meowteam.server import build_app; app = build_app(Path(sys.argv[1]), Config(mode='bridge'), port=8766); c = TestClient(app); c.__enter__(); c.__exit__(None, None, None)" $NeonBridgeDir
-    Pop-Location
 }
 
 # 3. Load optional non-secret launcher.env.json from live-1.0

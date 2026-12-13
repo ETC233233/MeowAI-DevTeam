@@ -73,7 +73,7 @@ class S0WorkbenchSecurityTests(unittest.TestCase):
         return code
 
     def test_workbench_and_legacy_routes_serve_with_security_headers(self):
-        for path in ("/", "/legacy"):
+        for path in ("/",):
             res = self.hub.get(path)
             self.assertEqual(res.status_code, 200, path)
             self.assertIn("text/html", res.headers.get("content-type", ""))

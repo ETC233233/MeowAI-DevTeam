@@ -1107,11 +1107,8 @@ def build_hub(
         lifespan=lifespan,
         routes=[
             Route("/", lambda _: FileResponse(STATIC / "workbench.html")),
-            Route("/legacy", lambda _: FileResponse(STATIC / "index.html")),
             Route("/workbench.js", lambda _: FileResponse(STATIC / "workbench.js", media_type="text/javascript")),
             Route("/workbench.css", lambda _: FileResponse(STATIC / "workbench.css", media_type="text/css")),
-            Route("/app.js", lambda _: FileResponse(STATIC / "app.js", media_type="text/javascript")),
-            Route("/style.css", lambda _: FileResponse(STATIC / "style.css", media_type="text/css")),
             Route("/api/hub/session/exchange", exchange_session, methods=["POST"]),
             Route("/api/hub/session/password-status", password_status, methods=["GET"]),
             Route("/api/hub/session/password-setup", password_setup, methods=["POST"]),
