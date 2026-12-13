@@ -110,11 +110,13 @@ class V1ControlEngine:
         low_threshold_pct: float = 20.0,
         enable_deepseek_dispatch: bool = False,
         enable_codex_dispatch: bool = False,
+        enable_flagship_models: bool = False,
     ) -> None:
         self.db_path = str(db_path)
         self.profiles = profiles or load_model_profiles(
             enable_deepseek_dispatch=bool(enable_deepseek_dispatch),
             enable_codex_dispatch=bool(enable_codex_dispatch),
+            enable_flagship_models=bool(enable_flagship_models),
         )
         self._clock = clock or time.time
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()

@@ -38,6 +38,7 @@ MODEL_ALIASES: dict[str, str] = {
     "luna": "gpt-6-luna",
     "gpt-6-luna": "gpt-6-luna",
     "deepseek": "deepseek-v4.1-flash-1017",
+    "deepseek-flash": "deepseek-v4.1-flash-1017",
     "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
     "claude": "claude-sonnet-5.5",
     "claude-sonnet-5.5": "claude-sonnet-5.5",
@@ -155,6 +156,7 @@ def load_model_profiles(
     *,
     enable_deepseek_dispatch: bool = False,
     enable_codex_dispatch: bool = False,
+    enable_flagship_models: bool = False,
 ) -> ModelProfilesRegistry:
     target = path or DEFAULT_PROFILES_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
@@ -216,33 +218,73 @@ def load_model_profiles(
     if enable_deepseek_dispatch:
         ds_id = "deepseek-v4.1-flash-1017"
         if ds_id in profiles:
-            profiles[ds_id] = replace(profiles[ds_id], status="ACTIVE")
-        if ds_id not in active:
-            active = (*active, ds_id)
-    if enable_codex_dispatch:
-        codex_id = "gpt-6.2-sol"
-        if codex_id in profiles:
-            profiles[codex_id] = replace(
-                profiles[codex_id],
+            profiles[ds_id] = replace(
+                profiles[ds_id],
                 status="ACTIVE",
-                pool=profiles[codex_id].pool or "work_codex",
+                provider=DSH_EXECUTION_PROVIDER,
                 allowed_task_types=tuple(
                     dict.fromkeys(
                         (
-                            *profiles[codex_id].allowed_task_types,
+                            *profiles[ds_id].allowed_task_types,
+                            "bugfix",
+                            "regression_test",
+                            "repo_scan",
+                            "task_planning",
+                        )
+                    )
+                ),
+            )
+        if ds_id not in active:
+            active = (*active, ds_id)
+    if enable_codex_dispatch:
+        codex_targets = ["gpt-6.2-sol"]
+        if enable_flagship_models:
+            codex_targets.append(ASTRA_ID)
+        for codex_id in codex_targets:
+            if codex_id in profiles:
+                profiles[codex_id] = replace(
+                    profiles[codex_id],
+                    status="ACTIVE",
+                    pool=profiles[codex_id].pool or "work_codex",
+                    allowed_task_types=tuple(
+                        dict.fromkeys(
+                            (
+                                *profiles[codex_id].allowed_task_types,
+                                "core_engine",
+                                "bridge",
+                                "integration",
+                                "bugfix",
+                                "regression_test",
+                                "unit_test",
+                                "repo_scan",
+                            )
+                        )
+                    ),
+                )
+            if codex_id not in active:
+                active = (*active, codex_id)
+    if enable_flagship_models:
+        carbon_id = "gemini-carbon"
+        if carbon_id in profiles:
+            profiles[carbon_id] = replace(
+                profiles[carbon_id],
+                status="ACTIVE",
+                allowed_task_types=tuple(
+                    dict.fromkeys(
+                        (
+                            *profiles[carbon_id].allowed_task_types,
                             "core_engine",
                             "bridge",
                             "integration",
                             "bugfix",
                             "regression_test",
-                            "unit_test",
                             "repo_scan",
                         )
                     )
                 ),
             )
-        if codex_id not in active:
-            active = (*active, codex_id)
+        if carbon_id not in active:
+            active = (*active, carbon_id)
     qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
@@ -257,9 +299,11 @@ def default_model_profiles(
     *,
     enable_deepseek_dispatch: bool = False,
     enable_codex_dispatch: bool = False,
+    enable_flagship_models: bool = False,
 ) -> ModelProfilesRegistry:
     """Load the frozen default V1 model profiles with optional Owner-enabled routing."""
     return load_model_profiles(
         enable_deepseek_dispatch=enable_deepseek_dispatch,
         enable_codex_dispatch=enable_codex_dispatch,
+        enable_flagship_models=enable_flagship_models,
     )
