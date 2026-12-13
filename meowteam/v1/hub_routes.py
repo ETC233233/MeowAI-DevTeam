@@ -277,6 +277,7 @@ def build_v1_engine_routes(
     orchestrator=None,
     deepseek_key_file: Path | None = None,
     deepseek_adapter=None,
+    codex_adapter=None,
 ) -> list[Route]:
     def require_verified_read_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
@@ -662,6 +663,197 @@ def build_v1_engine_routes(
                     dispatch_id=attempt["dispatch_id"],
                     reason=f"deepseek dispatch failed: {exc}",
                     source="deepseek_adapter",
+                )
+                raise
+
+        is_codex = (prof is not None and prof.pool == "work_codex") or (
+            body.client_entrypoint or ""
+        ).strip() == "codex_cli_exec"
+        active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
+
+        if is_codex and active_codex_adapter is None:
+            engine.fail_attempt(
+                attempt_id=attempt["attempt_id"],
+                dispatch_id=attempt["dispatch_id"],
+                reason="managed Codex CLI adapter unavailable",
+                source="orchestrator",
+            )
+            raise Problem(503, "Codex 派单需要启用受额度门禁管理的 CodexCliAdapter")
+
+        if is_codex:
+            task = engine.get_task(body.task_id)
+            prepared_wt_path = None
+            launch_started = False
+            try:
+                if orchestrator is not None:
+                    wt_info = await asyncio.to_thread(
+                        orchestrator.prepare_worktree_for_attempt,
+                        task=task,
+                        attempt=attempt,
+                    )
+                    if wt_info is not None:
+                        attempt = wt_info["attempt"]
+                        prepared_wt_path = wt_info["worktree_path"]
+                        result["attempt"] = attempt
+                        result["worktree"] = {
+                            "worktree_path": wt_info["worktree_path"],
+                            "base_sha": wt_info["base_sha"],
+                            "detached": wt_info["detached"],
+                            "clean": wt_info["clean"],
+                        }
+
+                resolved_workspace = str(
+                    attempt.get("workspace_path")
+                    or body.workspace_path
+                    or task.get("workspace_path")
+                    or ""
+                ).strip()
+                if not resolved_workspace:
+                    engine.fail_attempt(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason="codex dispatch requires an explicit authorized workspace_path or isolated worktree",
+                        source="codex_cli_adapter",
+                    )
+                    return JSONResponse(
+                        {
+                            "code": "WORKSPACE_REQUIRED",
+                            "detail": "Codex 派单必须提供显式授权工作区或隔离 worktree，禁止回退到 hub 当前目录",
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                        },
+                        status_code=422,
+                    )
+
+                criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
+                prompt = (
+                    f"[{task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] "
+                    f"{task.get('objective') or ''}\n"
+                    f"上下文：{task.get('context') or ''}\n"
+                    f"验收标准：\n{criteria_lines}"
+                ).strip()
+                entrypoint = (body.client_entrypoint or "").strip() or "codex_cli_exec"
+                resolved_effort = str(attempt.get("effort") or body.effort or "medium").strip().lower()
+
+                launch_started = True
+                codex_res = await asyncio.to_thread(
+                    active_codex_adapter.trigger_attempt,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    prompt=prompt,
+                    workspace_path=resolved_workspace,
+                    entrypoint=entrypoint,
+                    model_id=attempt["model_id"],
+                    effort=resolved_effort,
+                    override_id=body.override_id,
+                )
+
+                outcome = str(codex_res.get("outcome") or "")
+                if outcome == "GATE_BLOCKED":
+                    if prepared_wt_path and orchestrator is not None:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree,
+                            repo_ref=str(task.get("repo_ref") or ""),
+                            worktree_path=prepared_wt_path,
+                        )
+                    gate_info = codex_res.get("gate") or {}
+                    gate_code = str(gate_info.get("code") or "QUOTA_UNKNOWN")
+                    gate_reason = str(gate_info.get("reason") or "Codex gate blocked launch")
+                    engine.fail_attempt(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason=f"codex gate blocked: {gate_code}: {gate_reason}",
+                        source="codex_cli_adapter",
+                    )
+                    status_code = (
+                        403
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
+                        else 409
+                    )
+                    return JSONResponse(
+                        {
+                            "code": gate_code,
+                            "detail": gate_reason,
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                            "codex_dispatch": codex_res,
+                        },
+                        status_code=status_code,
+                    )
+
+                report_id = f"codex-{attempt['attempt_id']}-{attempt['dispatch_id']}"
+                if outcome == "COMPLETED":
+                    stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{attempt['attempt_id']}"
+                    result["report"] = engine.receive_client_report(
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        report_id=report_id,
+                        event_type="PROGRESS",
+                        payload={
+                            "entrypoint": entrypoint,
+                            "thread_id": codex_res.get("thread_id") or "",
+                            "exit_code": codex_res.get("exit_code", 0),
+                            "execution_status": "completed_readonly",
+                            "final_message": codex_res.get("final_message") or "",
+                            "param_verification": codex_res.get("param_verification") or "",
+                            "param_evidence": codex_res.get("param_evidence") or {},
+                        },
+                        evidence_ref=str(stop_ev),
+                        source="codex_cli_adapter",
+                    )
+                elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="codex_cli_adapter",
+                    )
+                else:
+                    fail_detail = str(
+                        (codex_res.get("launch") or {}).get("detail")
+                        or f"codex launch outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                    )
+                    result["report"] = engine.receive_client_report(
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        report_id=report_id,
+                        event_type="FAILED",
+                        payload={
+                            "entrypoint": entrypoint,
+                            "outcome": outcome,
+                            "exit_code": codex_res.get("exit_code"),
+                            "reason": fail_detail,
+                        },
+                        source="codex_cli_adapter",
+                    )
+
+                result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                result["codex_dispatch"] = {
+                    "task_id": task["task_id"],
+                    "attempt_id": attempt["attempt_id"],
+                    "dispatch_id": attempt["dispatch_id"],
+                    **codex_res,
+                }
+                return JSONResponse(result, status_code=201)
+            except (Exception, asyncio.CancelledError) as exc:
+                if launch_started:
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="codex_cli_adapter",
+                    )
+                    raise
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                engine.fail_attempt(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"codex dispatch failed: {exc}",
+                    source="codex_cli_adapter",
                 )
                 raise
 

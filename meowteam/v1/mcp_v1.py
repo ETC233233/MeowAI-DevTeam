@@ -54,6 +54,7 @@ class CockpitHubClient:
         method: str = "GET",
         body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
     ) -> dict[str, Any]:
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -64,7 +65,7 @@ class CockpitHubClient:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=headers,
-                timeout=15.0,
+                timeout=timeout,
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
@@ -269,6 +270,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             method="POST",
             body=body,
             extra_headers={"Idempotency-Key": idempotency_key},
+            timeout=180.0,
         )
 
     @mcp.tool(annotations=WRITE)
@@ -304,6 +306,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             method="POST",
             body=body,
             extra_headers={"Idempotency-Key": idempotency_key},
+            timeout=180.0,
         )
 
     @mcp.tool(annotations=WRITE)

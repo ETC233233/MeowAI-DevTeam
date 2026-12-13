@@ -325,6 +325,7 @@ def build_hub(
     cockpit_deepseek_dir: Path | None = None,
     cockpit_agy_driver=None,
     deepseek_adapter: Any | None = None,
+    codex_adapter: Any | None = None,
     enable_deepseek_dispatch: bool | None = None,
     enable_codex_dispatch: bool | None = None,
 ):
@@ -430,6 +431,16 @@ def build_hub(
             engine=v1_engine,
             state_store=DeepSeekWakeStore(hub_state_dir / "deepseek_wake.sqlite3"),
             budget_gate=gate,
+        )
+    resolved_codex_adapter = codex_adapter
+    if v1_engine is not None and resolved_codex_adapter is None:
+        import subprocess
+        from .v1.codex_adapter import CodexCliAdapter, CodexWakeStore
+
+        resolved_codex_adapter = CodexCliAdapter(
+            engine=v1_engine,
+            state_store=CodexWakeStore(hub_state_dir / "codex_wake.sqlite3"),
+            runner=subprocess.run if resolved_enable_codex else None,
         )
     neon_mount = by_id.get("neon")
     v1_orchestrator = V1Orchestrator(
@@ -997,6 +1008,7 @@ def build_hub(
         idem_regex=IDEMPOTENCY_KEY,
         orchestrator=v1_orchestrator,
         deepseek_adapter=resolved_dsh_adapter,
+        codex_adapter=resolved_codex_adapter,
     )
     cockpit_routes = build_cockpit_routes(
         cockpit,
@@ -1070,6 +1082,7 @@ def build_hub(
     app.state.deepseek_balance_url = None
     app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
     app.state.deepseek_adapter = resolved_dsh_adapter
+    app.state.codex_adapter = resolved_codex_adapter
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 

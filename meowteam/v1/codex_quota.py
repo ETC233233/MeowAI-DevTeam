@@ -38,6 +38,11 @@ def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: f
     """Use only initialize and account reads. Vendor credentials stay inside Codex."""
     cli = executable or shutil.which("codex")
     if not cli:
+        from .codex_adapter import find_bundled_codex_exe
+
+        bundled = find_bundled_codex_exe()
+        cli = str(bundled) if bundled is not None else None
+    if not cli:
         raise ValueError("Codex App Server is unavailable")
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
