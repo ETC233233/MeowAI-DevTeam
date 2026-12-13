@@ -23,7 +23,7 @@
 git clone https://github.com/ETC233233/MeowAI-DevTeam.git
 cd MeowAI-DevTeam
 python -m pip install -r requirements.txt -r requirements-mcp.txt
-.\Start-MeowAI-1.0.cmd
+.\Start-MeowAI.cmd
 ```
 
 启动后浏览器会自动打开 `http://127.0.0.1:8770/`。  
@@ -56,8 +56,8 @@ python scripts/setup_mcp_bindings.py --state-dir "$env:LOCALAPPDATA\MeowAI\live-
 
 ```text
 MeowAI-DevTeam/
-├── Start-MeowAI-1.0.cmd   # Windows 一键启动入口
-├── Start-MeowAI-1.0.ps1   # 8770 服务启动脚本（读取 live-1.0 环境配置）
+├── Start-MeowAI.cmd       # Windows 一键启动入口
+├── Start-MeowAI.ps1       # 8770 服务启动脚本（读取 live-1.0 环境配置）
 ├── meowteam/              # Web 工作台服务端、静态前端、权限与额度模块
 │   ├── v1/                # 核心控制引擎、MCP 服务、Codex/DeepSeek 适配器
 │   └── static/            # 工作台前端（HTML / JS / CSS）

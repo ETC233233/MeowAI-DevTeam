@@ -294,45 +294,19 @@ class StartMeowAiBatchTests(unittest.TestCase):
         self.launcher = self.root / "Start-MeowAI.cmd"
         src = Path(__file__).resolve().parents[1] / "Start-MeowAI.cmd"
         shutil.copyfile(src, self.launcher)
-
-        self.bin_broken = self.root / "bin_broken"
-        self.bin_py = self.root / "bin_py"
-        self.bin_broken.mkdir(parents=True, exist_ok=True)
-        self.bin_py.mkdir(parents=True, exist_ok=True)
-        self.trace_file = self.root / "py_calls.log"
-
-        # Broken python.bat on PATH first -> fails version/executability probe with exit 1.
-        (self.bin_broken / "python.bat").write_text(
-            "@echo off\r\nexit /b 1\r\n",
-            encoding="ascii",
-        )
-        # Working py.cmd shim -> passes -3 -c probe and logs every invocation.
-        (self.bin_py / "py.cmd").write_text(
-            "@echo off\r\n"
-            "echo %*>>\"%FAKE_PY_TRACE%\"\r\n"
-            "if \"%~1\"==\"-3\" if \"%~2\"==\"-c\" exit /b 0\r\n"
-            "if not \"%FAKE_OPEN_CONSOLE_RC%\"==\"0\" (\r\n"
-            "  echo OPEN_CONSOLE_FAIL_MARKER:%*\r\n"
-            "  exit /b %FAKE_OPEN_CONSOLE_RC%\r\n"
-            ")\r\n"
-            "echo OPEN_CONSOLE_VIA_PY:%*\r\n"
-            "exit /b 0\r\n",
-            encoding="ascii",
+        (self.root / "Start-MeowAI.ps1").write_text(
+            "param([switch]$NoBrowser)\r\n"
+            "Write-Output \"PS1_INVOKED:NoBrowser=$NoBrowser\"\r\n"
+            "$rc = if ($env:FAKE_LAUNCHER_RC) { [int]$env:FAKE_LAUNCHER_RC } else { 0 }\r\n"
+            "exit $rc\r\n",
+            encoding="utf-8",
         )
 
-    def _run_launcher(self, *, open_console_rc: int) -> subprocess.CompletedProcess[str]:
-        self.trace_file.unlink(missing_ok=True)
-        sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
-        env = {
-            "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
-            "ComSpec": os.environ.get("ComSpec", os.path.join(sys32, "cmd.exe")),
-            "PATH": f"{self.bin_broken};{self.bin_py};{sys32}",
-            "LOCALAPPDATA": str(self.root / "localappdata"),
-            "FAKE_PY_TRACE": str(self.trace_file),
-            "FAKE_OPEN_CONSOLE_RC": str(open_console_rc),
-        }
+    def _run_launcher(self, *, launcher_rc: int) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["FAKE_LAUNCHER_RC"] = str(launcher_rc)
         return subprocess.run(
-            ["cmd.exe", "/d", "/c", str(self.launcher), "--team", "Unified", "--no-browser"],
+            ["cmd.exe", "/d", "/c", str(self.launcher), "-NoBrowser"],
             env=env,
             capture_output=True,
             text=True,
@@ -341,24 +315,14 @@ class StartMeowAiBatchTests(unittest.TestCase):
             timeout=15,
         )
 
-    def test_skips_broken_python_falls_back_to_py_and_never_retries_failed_open_console(self) -> None:
-        ok_proc = self._run_launcher(open_console_rc=0)
+    def test_delegates_to_ps1_and_propagates_exit_code(self) -> None:
+        ok_proc = self._run_launcher(launcher_rc=0)
         self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-        self.assertIn("OPEN_CONSOLE_VIA_PY:", ok_proc.stdout)
-        self.assertIn("-m meowteam.open_console --team Unified --no-browser", ok_proc.stdout)
-        calls_ok = [line for line in self.trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        self.assertEqual(len(calls_ok), 2)
+        self.assertIn("PS1_INVOKED:NoBrowser=True", ok_proc.stdout)
 
-        fail_proc = self._run_launcher(open_console_rc=7)
+        fail_proc = self._run_launcher(launcher_rc=7)
         self.assertEqual(fail_proc.returncode, 7)
-        self.assertIn("OPEN_CONSOLE_FAIL_MARKER:", fail_proc.stdout)
-        calls_fail = [line for line in self.trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-        # Exactly 1 probe call + 1 open_console invocation (must NOT retry on open_console failure).
-        self.assertEqual(len(calls_fail), 2)
-        self.assertIn(
-            os.path.normcase(os.path.join("MeowAI-Workbench-Bridge", "logs")),
-            os.path.normcase(fail_proc.stderr),
-        )
+        self.assertIn("PS1_INVOKED:NoBrowser=True", fail_proc.stdout)
 
 
 if __name__ == "__main__":
