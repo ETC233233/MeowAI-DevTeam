@@ -1033,6 +1033,21 @@ def build_v1_engine_routes(
         status_code = 202 if res.get("outcome") == "PENDING_VERIFICATION" else 200
         return JSONResponse(res, status_code=status_code)
 
+    _RESERVED_MCP_REPORT_KEYS = frozenset(
+        {
+            "mcp_binding_id",
+            "mcp_client_app",
+            "mcp_session_id",
+            "actor",
+            "member",
+            "client",
+            "source",
+            "writer",
+            "session_token",
+            "authorization",
+        }
+    )
+
     async def mcp_report_endpoint(r: Request):
         binding = resolve_scoped_mcp_binding(r)
         body = await payload(r, V1ClientReportInput)
@@ -1041,15 +1056,21 @@ def build_v1_engine_routes(
             raise Problem(404, "attempt/task/dispatch 三元组不匹配")
         if str(att.get("model_id") or "").strip().lower() != str(binding.get("model_id") or "").strip().lower():
             raise Problem(403, "当前 MCP 绑定模型与被派发尝试的模型不一致，拒绝回报")
-        if att.get("session_id"):
-            sess_rec = engine.get_session(att["session_id"])
-            ext_ref = str(sess_rec.get("external_session_ref") or "").strip()
-            if ext_ref and ext_ref != str(binding.get("session_id") or "").strip():
-                raise Problem(403, "当前 MCP 绑定会话与被派发尝试的会话不一致，拒绝回报")
-        clean_payload = dict(body.payload or {})
-        clean_payload.setdefault("mcp_binding_id", binding["binding_id"])
-        clean_payload.setdefault("mcp_client_app", binding["client_app"])
-        clean_payload.setdefault("mcp_session_id", binding["session_id"])
+        bound_session_id = str(att.get("session_id") or "").strip()
+        if not bound_session_id:
+            raise Problem(403, "该尝试未绑定独占派发会话，拒绝经 MCP 通道回报")
+        sess_rec = engine.get_session(bound_session_id)
+        ext_ref = str(sess_rec.get("external_session_ref") or "").strip()
+        if not ext_ref or ext_ref != str(binding.get("session_id") or "").strip():
+            raise Problem(403, "当前 MCP 绑定会话与被派发尝试的独占会话不一致，拒绝回报")
+        raw_payload = dict(body.payload or {})
+        forbidden_keys = sorted(k for k in raw_payload if k in _RESERVED_MCP_REPORT_KEYS)
+        if forbidden_keys:
+            raise Problem(422, f"回报载荷禁止传入服务端保留审计字段: {', '.join(forbidden_keys)}")
+        clean_payload = dict(raw_payload)
+        clean_payload["mcp_binding_id"] = binding["binding_id"]
+        clean_payload["mcp_client_app"] = binding["client_app"]
+        clean_payload["mcp_session_id"] = binding["session_id"]
         res = await asyncio.to_thread(
             engine.receive_client_report,
             worktree_manager=getattr(orchestrator, "worktree_manager", None),
@@ -1061,7 +1082,7 @@ def build_v1_engine_routes(
             payload=clean_payload,
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
-            session_id=att.get("session_id"),
+            session_id=bound_session_id,
             source=f"mcp:{binding['client_app']}:{binding['session_id']}",
         )
         if orchestrator is not None and res.get("outcome") == "RECORDED":
@@ -1091,11 +1112,12 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=status_code)
 
     async def overrides_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
         if r.method == "GET":
+            require_verified_read_auth(r)
             task_id = r.query_params.get("task_id") or None
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
+        bearer, sess = resolve_auth(r)
         owner_only(bearer, sess)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
@@ -1171,7 +1193,7 @@ def build_v1_engine_routes(
         return JSONResponse({"reconciling": moved})
 
     async def profiles_endpoint(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         return JSONResponse(
             {
                 "schema_version": engine.profiles.schema_version,
@@ -1182,7 +1204,7 @@ def build_v1_engine_routes(
         )
 
     async def client_capabilities_endpoint(r: Request):
-        resolve_auth(r)
+        require_verified_read_auth(r)
         return JSONResponse(engine.get_client_capabilities())
 
     async def param_evidence_endpoint(r: Request):
@@ -1203,7 +1225,7 @@ def build_v1_engine_routes(
     async def task_handoffs_endpoint(r: Request):
         tid = r.path_params["task_id"]
         if r.method == "GET":
-            resolve_auth(r)
+            require_verified_read_auth(r)
             return JSONResponse({"handoffs": engine.list_handoffs(task_id=tid)})
         _, sess = require_control_auth(r)
         body = await payload(r, V1HandoffRequestInput)

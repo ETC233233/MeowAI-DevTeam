@@ -4,8 +4,7 @@
       "command": "${MEOWAI_PYTHON}",
       "args": [
         "-B",
-        "-m",
-        "meowteam.v1.mcp_v1",
+        "${MEOWAI_MCP_SCRIPT}",
         "--client",
         "antigravity",
         "--model",
@@ -25,6 +24,11 @@
           "name": "MEOWAI_PYTHON",
           "title": "Python executable",
           "description": "Absolute path to the Python executable with requirements-mcp.txt installed."
+        },
+        {
+          "name": "MEOWAI_MCP_SCRIPT",
+          "title": "MeowAI V1 MCP script",
+          "description": "Absolute path to <repo>/meowteam/v1/mcp_v1.py (avoids CWD module shadowing)."
         },
         {
           "name": "MEOWAI_REPO_ROOT",

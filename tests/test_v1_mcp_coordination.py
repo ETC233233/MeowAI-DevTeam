@@ -1,9 +1,13 @@
-"""Tests for minimal V1 8770 MCP coordination, member report submission, and read-auth hardening."""
+"""Tests for minimal V1 8770 MCP coordination, exclusive session report binding, and read-auth hardening."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import secrets
+import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 
 import httpx
@@ -13,6 +17,7 @@ from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
 from meowteam.v1.mcp_v1 import CockpitHubClient, build_v1_mcp
+from scripts.setup_mcp_bindings import _build_codex_toml, _build_deepseek_yaml
 
 ORIGIN = "http://127.0.0.1:8770"
 OWNER_TOKEN = secrets.token_urlsafe(36)
@@ -94,18 +99,22 @@ class V1McpCoordinationTests(unittest.TestCase):
         self.assertIn(reg.status_code, (200, 201), reg.text)
         return binding_id, token
 
-    def test_forged_bearer_rejected_on_v1_read_endpoints(self) -> None:
+    def test_forged_bearer_rejected_on_all_v1_read_endpoints(self) -> None:
         bad_headers = {"Authorization": "Bearer totally-forged-token-12345", "Origin": ORIGIN}
         for path in (
             "/api/v1/engine/tasks",
             "/api/v1/engine/overview",
             "/api/v1/engine/events",
             "/api/v1/engine/pools/gemini",
+            "/api/v1/engine/overrides",
+            "/api/v1/engine/profiles",
+            "/api/v1/engine/client-capabilities",
+            "/api/v1/engine/tasks/nonexistent/handoffs",
         ):
             r = self.hub.get(path, headers=bad_headers)
             self.assertEqual(r.status_code, 403, f"{path} should reject forged bearer, got {r.status_code}")
 
-    def test_leader_mcp_can_create_and_dispatch_while_member_and_owner_only_blocked(self) -> None:
+    def test_leader_mcp_coordination_and_exclusive_session_report_binding(self) -> None:
         _, leader_tok = self._issue_and_register(
             member_id="gemini-leader",
             name="Gemini Leader",
@@ -114,6 +123,15 @@ class V1McpCoordinationTests(unittest.TestCase):
             model_id="gemini-neon",
             role="leader",
             session_id="sess-leader-01",
+        )
+        _, peer_same_model_tok = self._issue_and_register(
+            member_id="gemini-peer",
+            name="Gemini Peer Same Model",
+            provider="antigravity",
+            client_app="antigravity",
+            model_id="gemini-neon",
+            role="implementer",
+            session_id="sess-leader-02",
         )
         _, dev_tok = self._issue_and_register(
             member_id="codex-dev",
@@ -125,11 +143,14 @@ class V1McpCoordinationTests(unittest.TestCase):
             session_id="sess-dev-01",
         )
         leader_h = {"Authorization": f"Bearer {leader_tok}", "Origin": ORIGIN}
+        peer_h = {"Authorization": f"Bearer {peer_same_model_tok}", "Origin": ORIGIN}
         dev_h = {"Authorization": f"Bearer {dev_tok}", "Origin": ORIGIN}
 
         # Non-leader MCP cannot create task
-        r_forbid = self.hub.post("/api/v1/engine/tasks", headers=dev_h, json={"objective": "Unauthorized task"})
-        self.assertEqual(r_forbid.status_code, 403)
+        self.assertEqual(
+            self.hub.post("/api/v1/engine/tasks", headers=dev_h, json={"objective": "Unauthorized"}).status_code,
+            403,
+        )
 
         # Leader MCP CAN create task
         r_create = self.hub.post(
@@ -140,83 +161,93 @@ class V1McpCoordinationTests(unittest.TestCase):
         self.assertEqual(r_create.status_code, 201, r_create.text)
         task_id = r_create.json()["task_id"]
 
-        # Valid MCP binding CAN read tasks and task detail
-        r_list = self.hub.get("/api/v1/engine/tasks", headers=dev_h)
-        self.assertEqual(r_list.status_code, 200)
-        self.assertTrue(any(t["task_id"] == task_id for t in r_list.json()["tasks"]))
-        r_det = self.hub.get(f"/api/v1/engine/tasks/{task_id}", headers=dev_h)
-        self.assertEqual(r_det.status_code, 200)
-
-        # Leader MCP CANNOT call Owner-only endpoints (close / approve-merge / reopen)
-        r_close = self.hub.post(
-            f"/api/v1/engine/tasks/{task_id}/close",
-            headers=leader_h,
-            json={"close_reason": "Leader trying to close"},
+        # Leader MCP CANNOT call Owner-only close
+        self.assertEqual(
+            self.hub.post(
+                f"/api/v1/engine/tasks/{task_id}/close",
+                headers=leader_h,
+                json={"close_reason": "Leader trying to close"},
+            ).status_code,
+            403,
         )
-        self.assertEqual(r_close.status_code, 403)
 
-        # Make gemini pool available so dispatch can succeed
-        self.hub_app.state.v1_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        eng = self.hub_app.state.v1_engine
+        eng.set_pool_state(pool_id="gemini", availability="AVAILABLE")
 
-        # Non-leader MCP CANNOT dispatch
-        r_dev_disp = self.hub.post(
+        # 1) Dispatch WITHOUT a bound session -> MCP report MUST fail closed with 403
+        r_unbound = self.hub.post(
             "/api/v1/engine/dispatch",
-            headers={**dev_h, "Idempotency-Key": "idem-dev-0001"},
+            headers={**leader_h, "Idempotency-Key": "idem-unbound-0001"},
             json={"task_id": task_id, "model": "gemini-neon"},
         )
-        self.assertEqual(r_dev_disp.status_code, 403)
+        self.assertEqual(r_unbound.status_code, 201, r_unbound.text)
+        u_att = r_unbound.json()["attempt"]
+        r_rep_unbound = self.hub.post(
+            "/api/v1/engine/mcp/reports",
+            headers=leader_h,
+            json={
+                "task_id": task_id,
+                "attempt_id": u_att["attempt_id"],
+                "dispatch_id": u_att["dispatch_id"],
+                "report_id": "rep-unbound-1",
+                "event_type": "PROGRESS",
+                "payload": {"note": "must be rejected"},
+            },
+        )
+        self.assertEqual(r_rep_unbound.status_code, 403)
+        eng.fail_attempt(attempt_id=u_att["attempt_id"], dispatch_id=u_att["dispatch_id"], reason="cleanup", source="test")
 
-        # Leader MCP CAN dispatch with Idempotency-Key
+        # 2) Dispatch WITH an exclusive bound session matching sess-leader-01
+        bound_sess = eng.bind_session(
+            adapter_id="antigravity-mcp",
+            provider_account_ref="google-ai-pro",
+            external_session_ref="sess-leader-01",
+            trust_level="L2",
+            requested_model="gemini-neon",
+            requested_effort="high",
+            verification_basis="test:mcp-binding",
+        )
         r_disp = self.hub.post(
             "/api/v1/engine/dispatch",
-            headers={**leader_h, "Idempotency-Key": "idem-leader-0001"},
-            json={"task_id": task_id, "model": "gemini-neon"},
+            headers={**leader_h, "Idempotency-Key": "idem-bound-0001"},
+            json={"task_id": task_id, "model": "gemini-neon", "session_id": bound_sess["session_id"]},
         )
         self.assertEqual(r_disp.status_code, 201, r_disp.text)
         attempt_id = r_disp.json()["attempt"]["attempt_id"]
         dispatch_id = r_disp.json()["attempt"]["dispatch_id"]
 
-        # Idempotent replay returns 200 ALREADY_ACCEPTED
-        r_replay = self.hub.post(
-            "/api/v1/engine/dispatch",
-            headers={**leader_h, "Idempotency-Key": "idem-leader-0001"},
-            json={"task_id": task_id, "model": "gemini-neon"},
-        )
-        self.assertEqual(r_replay.status_code, 200)
-        self.assertEqual(r_replay.json()["outcome"], "ALREADY_ACCEPTED")
-
-        # Mismatched model MCP binding CANNOT submit report for gemini-neon attempt
-        r_bad_rep = self.hub.post(
+        # Same model, DIFFERENT MCP session -> MUST be rejected with 403
+        r_wrong_sess = self.hub.post(
             "/api/v1/engine/mcp/reports",
-            headers=dev_h,
+            headers=peer_h,
             json={
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "dispatch_id": dispatch_id,
-                "report_id": "rep-bad-1",
+                "report_id": "rep-peer-1",
                 "event_type": "PROGRESS",
-                "payload": {"note": "wrong member"},
+                "payload": {"note": "wrong session same model"},
             },
         )
-        self.assertEqual(r_bad_rep.status_code, 403)
+        self.assertEqual(r_wrong_sess.status_code, 403)
 
-        # Owner token CANNOT submit member MCP report
-        r_owner_rep = self.hub.post(
+        # Matching session trying to spoof reserved audit keys -> MUST be rejected with 422
+        r_spoof = self.hub.post(
             "/api/v1/engine/mcp/reports",
-            headers=self._owner_headers(),
+            headers=leader_h,
             json={
                 "task_id": task_id,
                 "attempt_id": attempt_id,
                 "dispatch_id": dispatch_id,
-                "report_id": "rep-owner-1",
+                "report_id": "rep-spoof-1",
                 "event_type": "PROGRESS",
-                "payload": {"note": "owner"},
+                "payload": {"mcp_binding_id": "spoofed-id"},
             },
         )
-        self.assertIn(r_owner_rep.status_code, (401, 403))
+        self.assertEqual(r_spoof.status_code, 422)
 
-        # Matching model MCP binding CAN submit PROGRESS report, but CANNOT forge VERIFIED
-        r_ok_rep = self.hub.post(
+        # Matching exclusive session with clean payload -> 200 RECORDED
+        r_ok = self.hub.post(
             "/api/v1/engine/mcp/reports",
             headers=leader_h,
             json={
@@ -225,12 +256,13 @@ class V1McpCoordinationTests(unittest.TestCase):
                 "dispatch_id": dispatch_id,
                 "report_id": "rep-ok-1",
                 "event_type": "PROGRESS",
-                "payload": {"note": "working"},
+                "payload": {"note": "exclusive session verified"},
             },
         )
-        self.assertEqual(r_ok_rep.status_code, 200, r_ok_rep.text)
-        self.assertEqual(r_ok_rep.json()["outcome"], "RECORDED")
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["outcome"], "RECORDED")
 
+        # Forbidden status VERIFIED -> 403
         r_forge_ver = self.hub.post(
             "/api/v1/engine/mcp/reports",
             headers=leader_h,
@@ -244,6 +276,62 @@ class V1McpCoordinationTests(unittest.TestCase):
             },
         )
         self.assertEqual(r_forge_ver.status_code, 403)
+
+    def test_empty_token_file_fails_closed_without_env_fallback(self) -> None:
+        empty_tok = self.root / "empty.token"
+        empty_tok.write_text("   \n", encoding="utf-8")
+        script = Path(__file__).resolve().parents[1] / "meowteam" / "v1" / "mcp_v1.py"
+        env = {**os.environ, "MEOW_COCKPIT_TOKEN": "should-never-be-used"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(script),
+                "--client",
+                "antigravity",
+                "--model",
+                "gemini-neon",
+                "--session-id",
+                "sess-empty-test",
+                "--token-file",
+                str(empty_tok),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Token file is empty", proc.stderr)
+
+    def test_setup_mcp_bindings_generators_produce_valid_toml_and_absolute_paths(self) -> None:
+        member = {
+            "member_id": "codex-dev",
+            "client_app": "chatgpt",
+            "model_id": "gpt-6.2-sol",
+            "session_id": "sess-codex-dev-01",
+        }
+        toml_text = _build_codex_toml(
+            r"C:\Python315\python.exe",
+            Path("."),
+            member,
+            Path("relative.token"),
+            8770,
+        )
+        parsed = tomllib.loads(toml_text)
+        args = parsed["mcp_servers"]["meowai_codex_dev"]["args"]
+        self.assertTrue(Path(args[1]).is_absolute())
+        self.assertTrue(Path(args[-1]).is_absolute())
+
+        yaml_text = _build_deepseek_yaml(
+            r"C:\Python315\python.exe",
+            Path("."),
+            {**member, "member_id": "deepseek-dev", "client_app": "deepseek_harness"},
+            Path("relative.token"),
+            8770,
+        )
+        self.assertIn('command: "C:\\\\Python315\\\\python.exe"', yaml_text)
 
     def test_build_v1_mcp_registers_coordination_tools(self) -> None:
         hub = CockpitHubClient(

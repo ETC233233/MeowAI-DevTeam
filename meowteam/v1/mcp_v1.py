@@ -352,7 +352,9 @@ def main() -> None:
         if not p.is_file():
             parser.error(f"Token file not found: {p}")
         token = p.read_text(encoding="utf-8").strip()
-    if not token:
+        if not token:
+            parser.error(f"Token file is empty: {p}")
+    else:
         token = os.environ.get("MEOW_COCKPIT_TOKEN", "").strip()
     if not token:
         parser.error("Set MEOW_COCKPIT_TOKEN or pass --token-file before starting meowteam.v1.mcp_v1")

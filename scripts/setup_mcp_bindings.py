@@ -3,17 +3,21 @@
 Run locally by the Owner against a running 8770 hub:
     python -B scripts/setup_mcp_bindings.py --state-dir %LOCALAPPDATA%\\MeowAI\\live-1.0
 
-Never prints raw tokens to stdout. Writes private .token files under <state-dir>/tokens/
-and ready-to-use client config snippets under <state-dir>/mcp-configs/.
+Never prints raw tokens or raw server error details to stdout/stderr.
+Writes ACL-protected private .token files under <state-dir>/tokens/
+and validated zero-secret client configs under <state-dir>/mcp-configs/.
 """
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import tomllib
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -96,15 +100,31 @@ def _http_json(
         try:
             parsed = json.loads(raw) if raw.strip() else {}
         except json.JSONDecodeError:
-            parsed = {"detail": raw}
-        return int(exc.code), parsed
+            parsed = {}
+        return int(exc.code), {"code": str(parsed.get("code") or f"HTTP_{exc.code}")}
     except URLError as exc:
-        raise RuntimeError(f"无法连接本地 8770 服务 {url}: {exc}") from exc
+        raise RuntimeError(f"无法连接本地 8770 服务 {origin}: {exc.reason}") from exc
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+def _protect_windows_acl(path: Path, *, is_dir: bool) -> None:
+    if os.name != "nt":
+        return
+    user = os.environ.get("USERDOMAIN")
+    acct = f"{user}\\{getpass.getuser()}" if user else getpass.getuser()
+    perm = f"{acct}:(OI)(CI)F" if is_dir else f"{acct}:F"
+    subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        shell=False,
+    )
+
+
+def _write_atomic(path: Path, text: str, *, secret: bool = False) -> None:
+    resolved = path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{resolved.name}.", suffix=".tmp", dir=str(resolved.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -112,15 +132,28 @@ def _write_atomic(path: Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         if os.name != "nt":
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
+            os.chmod(tmp_path, 0o600 if secret else 0o644)
+        os.replace(tmp_path, resolved)
+        if secret:
+            _protect_windows_acl(resolved, is_dir=False)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
-def _mcp_args(repo_root: str, member: dict[str, str], token_file: Path, port: int) -> list[str]:
-    script_path = str(Path(repo_root) / "meowteam" / "v1" / "mcp_v1.py")
+def _toml_literal(val: str) -> str:
+    if "'" in val or "\n" in val or "\r" in val:
+        raise ValueError(f"Unsupported character in TOML literal path/value: {val!r}")
+    return f"'{val}'"
+
+
+def _yaml_double_quoted(val: str) -> str:
+    # JSON double-quoted strings with ensure_ascii=False are valid YAML 1.2 scalars and escape backslashes cleanly.
+    return json.dumps(val, ensure_ascii=False)
+
+
+def _mcp_args(repo_root: Path, member: dict[str, str], token_file: Path, port: int) -> list[str]:
+    script_path = str((repo_root.resolve() / "meowteam" / "v1" / "mcp_v1.py").resolve())
     return [
         "-B",
         script_path,
@@ -133,11 +166,11 @@ def _mcp_args(repo_root: str, member: dict[str, str], token_file: Path, port: in
         "--port",
         str(port),
         "--token-file",
-        str(token_file),
+        str(token_file.resolve()),
     ]
 
 
-def _build_antigravity_json(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
+def _build_antigravity_json(py_exe: str, repo_root: Path, member: dict[str, str], token_file: Path, port: int) -> str:
     server_name = f"meowai-{member['member_id']}"
     cfg = {
         "mcpServers": {
@@ -145,7 +178,7 @@ def _build_antigravity_json(py_exe: str, repo_root: str, member: dict[str, str],
                 "command": py_exe,
                 "args": _mcp_args(repo_root, member, token_file, port),
                 "env": {
-                    "PYTHONPATH": repo_root,
+                    "PYTHONPATH": str(repo_root.resolve()),
                 },
             }
         }
@@ -153,35 +186,39 @@ def _build_antigravity_json(py_exe: str, repo_root: str, member: dict[str, str],
     return json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
 
 
-def _build_codex_toml(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
+def _build_codex_toml(py_exe: str, repo_root: Path, member: dict[str, str], token_file: Path, port: int) -> str:
     args = _mcp_args(repo_root, member, token_file, port)
-    args_lit = ", ".join(json.dumps(a) for a in args)
-    return (
-        f"[mcp_servers.meowai_{member['member_id'].replace('-', '_')}]\n"
-        f"command = {json.dumps(py_exe)}\n"
+    args_lit = ", ".join(_toml_literal(a) for a in args)
+    section = f"meowai_{member['member_id'].replace('-', '_')}"
+    content = (
+        f"[mcp_servers.{section}]\n"
+        f"command = {_toml_literal(py_exe)}\n"
         f"args = [{args_lit}]\n"
         f"startup_timeout_sec = 30\n"
         f"enabled = true\n"
         f"\n"
-        f"[mcp_servers.meowai_{member['member_id'].replace('-', '_')}.env]\n"
-        f"PYTHONPATH = {json.dumps(repo_root)}\n"
+        f"[mcp_servers.{section}.env]\n"
+        f"PYTHONPATH = {_toml_literal(str(repo_root.resolve()))}\n"
     )
+    # Validate generated TOML before returning
+    tomllib.loads(content)
+    return content
 
 
-def _build_deepseek_yaml(py_exe: str, repo_root: str, member: dict[str, str], token_file: Path, port: int) -> str:
+def _build_deepseek_yaml(py_exe: str, repo_root: Path, member: dict[str, str], token_file: Path, port: int) -> str:
     args = _mcp_args(repo_root, member, token_file, port)
-    args_lit = ", ".join(repr(a) for a in args)
+    args_lit = ", ".join(_yaml_double_quoted(a) for a in args)
     return (
         "- insert:\n"
-        f"    - id: meowai-{member['member_id']}\n"
-        "      name: '@deepseek-ai/dsh-mcp-client'\n"
+        f"    - id: {_yaml_double_quoted('meowai-' + member['member_id'])}\n"
+        '      name: "@deepseek-ai/dsh-mcp-client"\n'
         "      config:\n"
-        f"        serverName: meowai-{member['member_id']}\n"
-        "        transport: stdio\n"
-        f"        command: {py_exe!r}\n"
+        f"        serverName: {_yaml_double_quoted('meowai-' + member['member_id'])}\n"
+        '        transport: "stdio"\n'
+        f"        command: {_yaml_double_quoted(py_exe)}\n"
         f"        args: [{args_lit}]\n"
         "        env:\n"
-        f"          PYTHONPATH: {repo_root!r}\n"
+        f"          PYTHONPATH: {_yaml_double_quoted(str(repo_root.resolve()))}\n"
     )
 
 
@@ -196,7 +233,10 @@ def main() -> int:
     parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args()
 
-    owner_file = args.owner_token_file or (args.state_dir / "owner_token.local.txt")
+    state_dir = args.state_dir.resolve()
+    repo_root = args.repo_root.resolve()
+    py_exe = str(Path(args.python).resolve())
+    owner_file = (args.owner_token_file or (state_dir / "owner_token.local.txt")).resolve()
     if not owner_file.is_file():
         print(f"ERROR: Owner token file not found: {owner_file}", file=sys.stderr)
         return 2
@@ -206,9 +246,10 @@ def main() -> int:
         return 2
 
     origin = f"http://127.0.0.1:{args.port}"
-    tokens_dir = args.state_dir / "tokens"
-    configs_dir = args.state_dir / "mcp-configs"
+    tokens_dir = (state_dir / "tokens").resolve()
+    configs_dir = (state_dir / "mcp-configs").resolve()
     tokens_dir.mkdir(parents=True, exist_ok=True)
+    _protect_windows_acl(tokens_dir, is_dir=True)
     configs_dir.mkdir(parents=True, exist_ok=True)
 
     summary: list[dict[str, Any]] = []
@@ -227,11 +268,12 @@ def main() -> int:
         )
         raw_tok = issued.get("mcp_token") or issued.get("token")
         if st not in (200, 201) or not raw_tok or not issued.get("binding_id"):
-            print(f"ERROR issuing binding for {member['member_id']}: HTTP {st} {issued.get('detail') or ''}", file=sys.stderr)
+            code = issued.get("code") or f"HTTP_{st}"
+            print(f"ERROR issuing binding for {member['member_id']}: status={st} code={code}", file=sys.stderr)
             return 1
 
-        token_file = tokens_dir / f"{member['member_id']}.token"
-        _write_atomic(token_file, str(raw_tok).strip() + "\n")
+        token_file = (tokens_dir / f"{member['member_id']}.token").resolve()
+        _write_atomic(token_file, str(raw_tok).strip() + "\n", secret=True)
 
         reg_st, reg_data = _http_json(
             f"{origin}/api/hub/org/members",
@@ -251,19 +293,19 @@ def main() -> int:
             },
         )
         if reg_st not in (200, 201):
-            print(f"ERROR registering org member {member['member_id']}: HTTP {reg_st} {reg_data.get('detail') or ''}", file=sys.stderr)
+            code = reg_data.get("code") or f"HTTP_{reg_st}"
+            print(f"ERROR registering org member {member['member_id']}: status={reg_st} code={code}", file=sys.stderr)
             return 1
 
-        repo_str = str(args.repo_root.resolve())
         if member["client_app"] == "antigravity":
             cfg_path = configs_dir / f"{member['member_id']}.json"
-            _write_atomic(cfg_path, _build_antigravity_json(args.python, repo_str, member, token_file, args.port))
+            _write_atomic(cfg_path, _build_antigravity_json(py_exe, repo_root, member, token_file, args.port))
         elif member["client_app"] == "chatgpt":
             cfg_path = configs_dir / f"{member['member_id']}.toml"
-            _write_atomic(cfg_path, _build_codex_toml(args.python, repo_str, member, token_file, args.port))
+            _write_atomic(cfg_path, _build_codex_toml(py_exe, repo_root, member, token_file, args.port))
         else:
             cfg_path = configs_dir / f"{member['member_id']}.yaml"
-            _write_atomic(cfg_path, _build_deepseek_yaml(args.python, repo_str, member, token_file, args.port))
+            _write_atomic(cfg_path, _build_deepseek_yaml(py_exe, repo_root, member, token_file, args.port))
 
         summary.append(
             {
