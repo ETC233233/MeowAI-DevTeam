@@ -150,17 +150,6 @@
             <p>每 8 秒自动更新。检查超时将把符合条件的执行移入待核对状态。</p>
             <button id="reconcile">检查超时任务</button>
           </div>
-          <form class="card stack" id="wallet">
-            <h2>DeepSeek 钱包</h2>
-            <p id="v2-ds-key-status"></p>
-            <input id="v2-ds-api-key-input" type="password" autocomplete="off" placeholder="DeepSeek API Key" aria-label="DeepSeek API Key">
-            <div class="row wrap">
-              <button value="save" id="v2-ds-key-save-btn">保存并查询</button>
-              <button value="refresh" id="v2-ds-key-refresh-btn">刷新余额</button>
-              <button value="clear" class="danger" id="v2-ds-key-clear-btn">清除密钥</button>
-            </div>
-            <p id="v2-ds-key-feedback" role="status"></p>
-          </form>
         </div>
         <div class="card"><h2>审计日志</h2><p>最近 60 条事件 · 新到旧</p><div id="audit"></div></div>
       </section>

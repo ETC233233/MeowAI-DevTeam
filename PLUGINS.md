@@ -111,28 +111,10 @@ env_vars = ["MEOWTEAM_MCP_TOKEN"]
 
 端到端测试会启动实际本地 HTTP 平台和独立 MCP 子进程。它以合成内容检验协调员派单、Codex 领取、请示、恢复、提交、验收和越权拦截。部署验收还需从真实 Harness、Antigravity 及协调员分别调用工具，并查证相应事件来源。
 
-## 本机 Codex 额度采集
+## 工作台额度
 
-通过 `python -m scripts.collect_codex_quota --secret-file <受保护的采集签名文件> --identify`
-在本机取得不含原始身份信息的账户引用。Owner 确认账号后，在工作台服务和采集器的进程环境中配置相同的
-`MEOW_QUOTA_WORK_CODEX_ACCOUNT_REF`。采集时用 `--observations <本机额度快照文件>`
-替换 `--identify`。如需由正式工作台托管刷新，在同一个已登录 Codex 的本机用户下启动服务，
-同时设置 `MEOW_QUOTA_CODEX_REFRESH=1`。启用后会在启动时及每约 60 秒采集同一个已绑定账户，
-沿用 Hub 的签名密钥和快照文件。未配置账户引用时，托管刷新保持关闭。工作台读取额度不会主动发起账号或模型请求。
-没有可信账户绑定的额度组显示为未知。此路径仅用于 Codex Plus 的
-5 小时和每周窗口。普通 ChatGPT 会话及其他协调会话没有 MeowAI 额度池。签名文件仅交给本机可信采集器。
+[客户端直读说明](docs/direct-quota.md)。工作台、Leader 和派单门禁共用本机直读服务，正式派发前重读目标客户端。MCP 仅传递结果，额度来源不依赖任何挂件或外部 MCP 服务。派单前仍需独立通过账户、额度和预算核验。
 
-DeepSeek 钱包查询结果可以用于余额核对。放行 DSH 任务还需证明钱包和任务执行账号归属一致。
-Antigravity 的 Gemini 与 Claude/GPT 分别使用独立共享池，等待可验证的本机数据源。
-
-### Antigravity 本机额度探针
-
-使用 `python -m scripts.collect_antigravity_quota --probe` 查看原生客户端是否能返回额度组和账号字段。
-此命令只输出探针状态或字段是否存在，不写入额度快照。该路径始终使用现有进程和系统的认证与执行策略。
-成功后可在本机加 `--identify --secret-file <受保护的签名文件>` 查看不含原始账号的引用和原生组 ID。
-需要写入隔离快照时使用 `--observations` 和 `--secret-file`，并由 Owner 分别确认
-`MEOW_QUOTA_GEMINI_GROUP_ID`、`MEOW_QUOTA_ANTIGRAVITY_CLAUDE_GPT_GROUP_ID`
-及对应 `MEOW_QUOTA_*_ACCOUNT_REF`。组显示名、进程所属用户及 UI 数字无法证实绑定。
 ## 将 MCP 会话登记为组织成员
 
 统一工作台从 `MEOW_HUB_OWNER_TOKEN_FILE` 指定的绝对本地路径加载 Owner 凭据；未设置时读取工作台状态目录中的 `owner_token.local.txt`。例如，Windows 默认位置是 `%LOCALAPPDATA%\MeowAI\hub\owner_token.local.txt`。

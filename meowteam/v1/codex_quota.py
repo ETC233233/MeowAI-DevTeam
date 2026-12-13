@@ -34,7 +34,7 @@ def _account_ref(result: dict, secret: bytes) -> str:
     return "codex:" + hmac.new(secret, value, hashlib.sha256).hexdigest()
 
 
-def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: float = 20) -> dict:
+def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: float = 20, display_only=False) -> dict:
     """Use only initialize and account reads. Vendor credentials stay inside Codex."""
     cli = executable or shutil.which("codex")
     if not cli:
@@ -48,6 +48,7 @@ def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: f
     proc = subprocess.Popen(
         [cli, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         env={key: value for key, value in os.environ.items()
              if not key.upper().startswith(("MEOW_", "MEOWTEAM_")) and key.upper() != "DEEPSEEK_API_KEY"},
     )
@@ -94,15 +95,23 @@ def read_codex_quota(secret: bytes, *, executable: str | None = None, timeout: f
         send({"method": "initialized"})
         first_account = request(2, "account/read", {"refreshToken": False})
         first = _account_ref(first_account, secret)
-        if first_account["account"].get("planType") != "plus":
+        plan = first_account["account"].get("planType")
+        if not display_only and plan != "plus":
             raise ValueError("this quota pool is configured for ChatGPT Plus")
         limits = request(3, "account/rateLimits/read", {})
         second_account = request(4, "account/read", {"refreshToken": False})
         second = _account_ref(second_account, secret)
-        if second_account["account"].get("planType") != "plus":
+        if second_account["account"].get("planType") != plan:
             raise ValueError("Codex subscription changed during quota collection")
         if not hmac.compare_digest(first, second):
             raise ValueError("Codex account changed during quota collection")
+        if display_only:
+            by_id = limits.get("rateLimitsByLimitId")
+            rate = by_id.get("codex") if isinstance(by_id, dict) else limits.get("rateLimits")
+            if not isinstance(rate, dict) or rate.get("limitId") != "codex":
+                raise ValueError("missing Codex bucket")
+            return {"account_ref": first, "account_plan": plan, "plan": rate.get("planType") or plan,
+                    "windows": [rate.get("primary"), rate.get("secondary")]}
         return normalize_codex_windows(limits, first, datetime.now(timezone.utc))
     finally:
         proc.stdin.close()

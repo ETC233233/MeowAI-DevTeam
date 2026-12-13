@@ -94,7 +94,7 @@ class V1WorkbenchTests(unittest.TestCase):
         self.assertNotIn("<dialog", html)
         js = self.hub.get("/workbench.js").text
         for feature in ("final_message", "after_seq", "Idempotency-Key", "team/preview", "X-Task-Revision",
-                        "/toggle", "/api/hub/quotas", "/api/hub/org", "Antigravity", "Codex / ChatGPT",
+                        "/toggle", "/api/hub/quotas", "readings", "/api/hub/org", "Antigravity", "Codex / ChatGPT",
                         "DeepSeek Harness", "确认检查超时卡住任务"):
             self.assertIn(feature, js)
         css = self.hub.get("/workbench.css").text

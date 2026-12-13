@@ -3,7 +3,6 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
-from threading import Event
 import time
 from tempfile import TemporaryDirectory
 import unittest
@@ -96,50 +95,30 @@ class QuotaAccountTests(unittest.TestCase):
         clock[0] += 610
         self.assertEqual(gate.preflight(assignee="gpt")["code"], "QUOTA_STALE")
 
-    def test_managed_workbench_refresh_changes_from_bound_snapshot_to_unknown(self):
+    def test_workbench_never_substitutes_signed_snapshot_for_missing_client(self):
         from meowteam.unified import build_hub
 
-        failed = Event()
+        row = normalize_codex_windows(self.windows(), "fixture-codex", self.now)
+        write_signed_observations(self.path, {"work_codex": row}, SECRET)
         status_path = self.path.parent / "hub"
         app = build_hub((), state_dir=status_path, require_default_leader=False,
                         collector_secret=SECRET, v1_quota_observations_path=self.path,
                         v1_expected_pool_accounts={"work_codex": "fixture-codex"},
-                        require_attested_quota=True, enable_codex_quota_refresh=True)
+                        require_attested_quota=True)
         otp = "fixture-codex-refresh-otp"
         otp_path = status_path / "bootstrap" / (hashlib.sha256(otp.encode()).hexdigest() + ".json")
         otp_path.write_text(json.dumps({"role": "leader", "expires_at": time.time() + 30}), encoding="utf-8")
         origin = "http://127.0.0.1:8770"
 
-        def read_fixture(_secret):
-            if failed.is_set():
-                raise TimeoutError("fixture outage")
-            return normalize_codex_windows(self.windows(), "fixture-codex", self.now)
-
-        def wait_group(client, expected):
-            wait_until = time.monotonic() + 3
-            while time.monotonic() < wait_until:
-                response = client.get("/api/hub/quotas")
-                self.assertEqual(response.status_code, 200)
-                groups = {g["id"]: g for g in response.json()["groups"]}
-                self.assertNotIn("dot", groups)
-                if groups["work_codex"]["status"] == expected:
-                    return groups["work_codex"]
-                time.sleep(0.02)
-            self.fail(f"managed Quota Center never reached {expected}")
-
-        with patch("meowteam.v1.codex_quota.read_codex_quota", side_effect=read_fixture), patch(
-                "meowteam.unified.CODEX_QUOTA_REFRESH_SECONDS", 0.05):
-            with TestClient(app, base_url=origin) as client:
-                login = client.post("/api/hub/session/exchange", json={"code": otp}, headers={"Origin": origin})
-                self.assertEqual(login.status_code, 200, login.text)
-                self.assertEqual(wait_group(client, "snapshot")["metrics"][0]["value"], 55)
-                profiles = app.state.v1_engine.profiles.list_profiles()
-                self.assertTrue(all(not p["pool"] for p in profiles if p["client_app"] == "chatgpt"))
-                self.assertFalse(app.state.gate.preflight(assignee="gpt")["allow"])
-                self.assertEqual(app.state.v1_engine.list_tasks(), [])
-                self.assertEqual(app.state.gate.list_active_reservations(), [])
-                failed.set()
-                self.assertIsNone(wait_group(client, "unknown")["metrics"][0]["value"])
+        with TestClient(app, base_url=origin) as client:
+            login = client.post("/api/hub/session/exchange", json={"code": otp}, headers={"Origin": origin})
+            self.assertEqual(login.status_code, 200, login.text)
+            response = client.get("/api/hub/quotas")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["readings"], {})
+            self.assertNotIn("groups", response.json())
+            self.assertEqual(app.state.v1_engine.list_tasks(), [])
+            self.assertEqual(app.state.gate.list_active_reservations(), [])
 
     def test_formal_hub_startup_does_not_enable_unpinned_accounts(self):
         from meowteam.unified import main

@@ -190,7 +190,6 @@ async function refresh() {
       approvals();
     } else {
       timeline($("audit"), data.events, true);
-      await loadDeepSeekSettings(id);
     }
     if (id === refreshId) $("sync").textContent = "已同步 · " + new Date().toLocaleTimeString("zh-CN", {hour12:false});
   } catch (err) {
@@ -506,7 +505,8 @@ function members(groups = []) {
 function metric(box, label, amount, unit, max) {
   const row = el("div", null, "row spread");
   const known = Number.isFinite(amount);
-  row.append(el("span", label), el("strong", known ? `${amount} ${unit}` : "未知"));
+  const formatted = !known ? "未知" : unit === "CNY" ? "¥" + amount.toFixed(2) : `${amount}${unit}`;
+  row.append(el("span", label), el("strong", formatted));
   box.append(row);
   if (max > 0) {
     const bar = el("progress");
@@ -518,17 +518,29 @@ function metric(box, label, amount, unit, max) {
   }
 }
 function quota(id, data) {
-  const group = data?.groups.find(g => g.id === id);
+  const titles = {gemini:"Gemini · 共享额度", antigravity_claude_gpt:"Claude 与 GPT · 共享额度",
+    work_codex:"Codex · 账户用量", deepseek:"DeepSeek · 钱包"};
+  const reading = data?.readings?.[id];
+  const advice = data?.advice?.pools?.[id];
   const pool = overview.pools.find(p => p.pool_id === (id === "antigravity_claude_gpt" ? "claude" : id));
   const box = el("div", null, "quota");
-  const current = group?.status === "snapshot" && (!group.expires_at || Date.parse(group.expires_at) > Date.now());
-  const hint = current ? `更新于 ${stamp(group.checked_at)}` :
-    group?.status === "historical" || group?.status === "snapshot" ? "已过期" : "未核验";
-  box.append(el("strong", group?.title || id), el("small", `${hint} · 门禁 ${pool?.effective_availability || "UNKNOWN"}`));
-  for (const m of group?.metrics || []) {
-    metric(box, m.label, current ? m.value : null, m.unit, m.unit === "%" ? 100 : null);
-    if (current && m.reset_at) box.append(el("small", `重置于 ${stamp(m.reset_at)}`));
+  const hint = reading ? `${reading.source} · ${stamp(reading.at)}` : "无法读取，请检查客户端登录状态";
+  box.append(el("strong", titles[id]), el("small", hint));
+  if (advice) {
+    const plan = id === "deepseek" ? "按量计费" : advice.plan || "套餐未知";
+    box.append(el("small", `${plan} · ${advice.usage} · ${advice.reason}`));
   }
+  for (const m of reading?.metrics || []) {
+    const percent = m.unit === "%";
+    const label = (m.historical ? "历史 · " : "") + m.label + (percent ? "剩余" : "");
+    metric(box, label, m.value, m.unit, percent && !m.historical ? 100 : null);
+    if (percent && !m.historical) {
+      box.append(el("small", m.reset ? `重置于 ${stamp(m.reset)}${m.reset_source ? " · 模型详情" : ""}` :
+        m.value === 100 ? "首次使用后再确认重置时间" : "重置时间暂未提供"));
+    }
+  }
+  const availability = data?.quota_states?.[id] || pool?.effective_availability || "UNKNOWN";
+  box.append(el("small", `派单门禁 · ${availability}${reading?.gate_note ? " · " + reading.gate_note : ""}`));
   if (id === "deepseek") {
     const budget = data?.budget?.pools?.deepseek;
     if (budget?.daily_cap > 0) metric(box, "每日预算剩余", budget.remaining, "CNY", budget.daily_cap);
@@ -560,7 +572,9 @@ async function loadClients(version) {
       const enabled = model.status === "ACTIVE";
       const row = el("div", null, "row spread model");
       const label = el("div", model.display_name.replace(" (Antigravity)", ""));
-      const metaText = el("small", `${model.status} · 档位 ${model.default_effort}`);
+      const advice = quotas.value?.advice?.models?.[model.model_id];
+      const usage = advice ? advice.usage + (advice.owner_approval ? " · 逐单批准" : "") : model.status;
+      const metaText = el("small", `${usage} · 档位 ${model.default_effort}`);
       label.append(metaText);
       const controls = el("div", null, "row wrap");
       const efforts = Array.isArray(model.supported_efforts) && model.supported_efforts.length
@@ -699,31 +713,6 @@ submit("override", async form => {
   notify("已签发一次性放行");
 });
 
-const wallet = "/api/v1/engine/settings/deepseek-quota";
-async function loadDeepSeekSettings(version) {
-  const data = await api(wallet);
-  if (version !== refreshId) return;
-  const query = data.wallet_query;
-  const current = query?.code === "CURRENT" && query.expires_at * 1000 > Date.now() && Number.isFinite(query.balance_cny);
-  $("v2-ds-key-status").textContent = [
-    data.configured ? `${data.source === "env" ? "环境变量" : "本机密钥"} · ${data.masked_key}` : "未配置密钥",
-    current ? `当前查询余额 ¥${query.balance_cny.toFixed(2)}` : "当前余额未核验",
-    data.wake_blockers.length ? `唤醒受限 ${data.wake_blockers.join("、")}` : "执行仍需核验账户、授权与预算"
-  ].join(" · ");
-}
-
-submit("wallet", async (form, action) => {
-  const key = $("v2-ds-api-key-input");
-  if (action === "clear" && !confirm("确认清除本机 DeepSeek 查询密钥并撤销对应额度快照？")) return;
-  if (action === "save" && !key.value.trim()) throw new Error("请填写查询密钥");
-  const api_key = key.value.trim();
-  key.value = "";
-  $("v2-ds-key-feedback").textContent = "";
-  const result = action === "clear" ? await api(wallet, {method:"DELETE"}) :
-    action === "save" ? await post(wallet,{api_key}) : await post(`${wallet}/refresh`);
-  $("v2-ds-key-feedback").textContent = result.collect?.ok === false ? "余额采集未成功，请核对密钥与服务状态" :
-    action === "clear" ? "本机密钥已清除" : "已更新钱包查询";
-});
 $("reconcile").onclick = () => run(async () => {
   if (!confirm("确认检查超时卡住任务并移入待核对状态？")) return;
   const result = await post(`${engine}/reconcile-timeouts`);

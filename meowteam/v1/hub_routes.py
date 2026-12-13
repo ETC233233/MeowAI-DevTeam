@@ -298,6 +298,7 @@ def build_v1_engine_routes(
     idem_regex,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
+    subscription_view=None,
     deepseek_adapter=None,
     codex_adapter=None,
 ) -> list[Route]:
@@ -363,6 +364,12 @@ def build_v1_engine_routes(
         return cockpit.verify_mcp_binding(bearer.partition(" ")[2])
 
     default_ds_cred_state = {"lock": threading.Lock(), "generation": 0}
+
+    async def subscriptions_endpoint(r: Request):
+        require_leader_or_control_auth(r)
+        if subscription_view is None:
+            raise Problem(503, "未接入套餐读数")
+        return JSONResponse(await subscription_view(), headers={"Cache-Control": "no-store"})
 
     async def overview_endpoint(r: Request):
         require_verified_read_auth(r)
@@ -444,6 +451,7 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1DispatchInput)
+        await engine.refresh_for_dispatch(body.model)
         team_plan.check_selection(r, engine, orchestrator, body, "execute")
         target = engine.profiles.get(body.model)
         if target and target.pool == "deepseek" and body.workspace_path:
@@ -1037,6 +1045,7 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1QaDispatchInput)
+        await engine.refresh_for_dispatch(body.model)
         team_plan.check_selection(r, engine, orchestrator, body, "qa")
         result = engine.dispatch_qa_review(
             actor=actor,
@@ -1712,6 +1721,9 @@ def build_v1_engine_routes(
             raise Problem(422, "handoff resume 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1HandoffResumeInput)
         actor = sess.role if sess is not None else "owner"
+        if engine.direct_reader is not None:
+            model = body.model or engine.get_handoff(r.path_params["handoff_id"])["requested_model"]
+            await engine.refresh_for_dispatch(model or "")
         res = engine.resume_handoff(
             actor=actor,
             handoff_id=r.path_params["handoff_id"],
@@ -2049,6 +2061,7 @@ def build_v1_engine_routes(
 
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
+        Route("/api/v1/engine/subscriptions", subscriptions_endpoint, methods=["GET"]),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota/confirmation", wallet_confirmation,
               methods=["GET", "POST", "DELETE"]),

@@ -155,6 +155,14 @@ class V1McpCoordinationTests(unittest.TestCase):
         )
 
         # Leader MCP CAN create task
+        url = "/api/v1/engine/subscriptions"
+        for headers in (dev_h, peer_h):
+            self.assertEqual(self.hub.get(url, headers=headers).status_code, 403)
+        response = self.hub.get(url, headers=leader_h)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["advice"]["advisory_only"])
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
         r_create = self.hub.post(
             "/api/v1/engine/tasks",
             headers=leader_h,
@@ -455,6 +463,7 @@ class V1McpCoordinationTests(unittest.TestCase):
             "cockpit_push_message",
             "cockpit_reply_to_source",
             "v1_list_tasks",
+            "v1_get_subscriptions",
             "v1_get_task",
             "v1_propose_team",
             "v1_create_task",

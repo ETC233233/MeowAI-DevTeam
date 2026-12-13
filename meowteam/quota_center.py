@@ -247,6 +247,7 @@ IDENTITY_BASES = {
     "gemini": "antigravity_local_account",
     "antigravity_claude_gpt": "antigravity_local_account",
     "work_codex": "codex_app_server",
+    "deepseek": "harness_profile",
 }
 
 
@@ -274,6 +275,7 @@ def permits_inapplicable_window(pool: str, row: dict) -> bool:
 def read_quota_center(
     path: Path,
     *,
+    direct_rows: dict | None = None,
     now: datetime | None = None,
     collector_secret: bytes | None = None,
     expected_pool_accounts: dict[str, str] | None = None,
@@ -287,8 +289,11 @@ def read_quota_center(
     """
     now = datetime.now(timezone.utc) if now is None else now
     try:
-        with Path(path).open("rb") as fd:
-            data = json.loads(fd.read(65536))
+        if direct_rows is not None:
+            data = direct_rows.copy()
+        else:
+            with Path(path).open("rb") as fd:
+                data = json.loads(fd.read(65536))
         if not isinstance(data, dict):
             data = {}
     except (OSError, ValueError):

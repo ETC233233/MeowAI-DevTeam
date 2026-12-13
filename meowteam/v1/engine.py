@@ -136,6 +136,8 @@ class V1ControlEngine:
         self.agy_brain_dir: Path = Path(agy_brain_dir) if agy_brain_dir is not None else default_agy_brain_dir()
         self.quota_observations_path = Path(quota_observations_path) if quota_observations_path is not None else None
         self.collector_secret = collector_secret
+        self.direct_rows = None
+        self.direct_reader = None
         self.require_attested_quota = require_attested_quota
         self.expected_pool_accounts = dict(expected_pool_accounts or {})
         self.pool_low_policies = {k: dict(v) for k, v in (pool_low_policies or {}).items()}
@@ -508,7 +510,7 @@ class V1ControlEngine:
             return {"synced": False, "code": "QUOTA_MISSING", "detail": "quota_observations_path not configured", "pool": self.get_pool_state(pool_id, auto_sync=False)}
 
         verdict = read_and_validate_pool_snapshot(
-            path,
+            path, direct_rows=self.direct_rows,
             pool_id=quota_pool,
             collector_secret=secret,
             now_ts=now,
@@ -531,7 +533,7 @@ class V1ControlEngine:
                     slots = min(base_slots, low_max_slots)
                 else:
                     slots = base_slots
-                src_label = f"{verdict['source']}:{verdict['account_ref']}"
+                src_label = verdict["source"] if self.direct_rows is not None else f"{verdict['source']}:{verdict['account_ref']}"
                 snap_checked = str(verdict["checked_at"])
                 snap_expires = float(verdict["expires_at"])
                 # Avoid noisy duplicate audit events when re-importing identical unchanged snapshot
@@ -608,6 +610,14 @@ class V1ControlEngine:
             pool_out = self._effective_pool_state(conn, pool_id, now)
             return {"synced": False, "code": fail_code, "detail": str(verdict.get("detail") or ""), "pool": pool_out}
 
+    async def refresh_for_dispatch(self, model: str):
+        if self.direct_reader is None:
+            return
+        profile = self.profiles.get(model)
+        if profile:
+            pool = "work_codex" if profile.client_app == "chatgpt" else profile.pool
+            await self.direct_reader.refresh_pool(self._quota_pool_id(pool))
+
     def _quota_pool_id(self, pool_id: str) -> str:
         if self.require_attested_quota and pool_id == "claude":
             return "antigravity_claude_gpt"
@@ -648,7 +658,7 @@ class V1ControlEngine:
         effective = "UNKNOWN" if expired else raw_avail
         if self.require_attested_quota:
             verdict = read_and_validate_pool_snapshot(
-                self.quota_observations_path, pool_id=quota_pool, collector_secret=self.collector_secret,
+                self.quota_observations_path, direct_rows=self.direct_rows, pool_id=quota_pool, collector_secret=self.collector_secret,
                 now_ts=now, expected_account_ref=self.expected_pool_accounts.get(quota_pool),
                 require_attested_identity=True, low_threshold_pct=self.low_threshold_pct,
             ) if self.quota_observations_path is not None else {"ok": False}
@@ -682,7 +692,7 @@ class V1ControlEngine:
     def get_pool_state(self, pool_id: str, *, auto_sync: bool = True) -> dict[str, Any]:
         if (auto_sync and self.quota_observations_path is not None and self.collector_secret is not None
                 and (self.require_attested_quota or pool_id in ("gemini", "deepseek"))):
-            if self.quota_observations_path.is_file():
+            if self.direct_rows is not None or self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         with self._lock:
             return self._effective_pool_state(self._conn, pool_id, self._now())
@@ -707,7 +717,7 @@ class V1ControlEngine:
             raise EngineError(422, "INVALID_REQUEST", "ttl_seconds must be within (0, 86400]")
         now = self._now()
         if self.quota_observations_path is not None and self.collector_secret is not None and pool_id in ("gemini", "deepseek"):
-            if self.quota_observations_path.is_file():
+            if self.direct_rows is not None or self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(pool_id)
         override_id = uuid4().hex
         expires_at = now + float(ttl_seconds)
@@ -962,7 +972,7 @@ class V1ControlEngine:
 
         if (self.quota_observations_path is not None and self.collector_secret is not None
                 and (self.require_attested_quota or profile.pool in ("gemini", "deepseek"))):
-            if self.quota_observations_path.is_file():
+            if self.direct_rows is not None or self.quota_observations_path.is_file():
                 self.sync_pool_from_observations(profile.pool)
 
         reject_info: tuple[int, str, str] | None = None

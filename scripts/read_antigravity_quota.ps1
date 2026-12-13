@@ -1,5 +1,5 @@
-# Only the native language-server quota RPC. Never return hub metadata or credentials.
-param([switch]$SchemaOnly)
+# Project only quota data or an allowlisted subscription label.
+param([switch]$SchemaOnly, [switch]$DisplayOnly)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -20,9 +20,12 @@ function Assert-GoogleBinary([string]$Path) {
     }
 }
 
-function Assert-HubAcl([Security.AccessControl.FileSystemSecurity]$Acl, [string]$UserSid) {
+function Assert-HubAcl([Security.AccessControl.FileSystemSecurity]$Acl, [string]$UserSid, [switch]$SystemRootDirectory) {
     $trusted = @($UserSid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
-    if ($trusted -notcontains $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'untrusted_hub_owner' }
+    $owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $windowsRoot = $SystemRootDirectory -and $Acl -is [Security.AccessControl.DirectorySecurity] -and
+        $owner -eq 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    if (!$windowsRoot -and $trusted -notcontains $owner) { throw 'untrusted_hub_owner' }
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($null -eq $descriptor.DiscretionaryAcl) { throw 'untrusted_hub_access' }
 
@@ -49,6 +52,10 @@ function Assert-HubAcl([Security.AccessControl.FileSystemSecurity]$Acl, [string]
             !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
             $trusted -notcontains $rule.IdentityReference.Value -and
             ([int]$rule.FileSystemRights -band $blocked)) {
+            # Windows permits authenticated users to create sibling directories at the
+            # volume root. This grants no rights over the existing, checked Users tree.
+            if ($windowsRoot -and $rule.IdentityReference.Value -eq 'S-1-5-11' -and
+                $rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::CreateDirectories) { continue }
             throw 'untrusted_hub_access'
         }
     }
@@ -60,7 +67,8 @@ function Assert-HubAccess([string]$Path, [string]$UserSid) {
     if ($item -isnot [IO.FileInfo] -or $item.Length -gt 4096) { throw 'unsafe_hub' }
     Assert-HubAcl (Get-Acl -LiteralPath $item.FullName) $UserSid
     for ($dir = $item.Directory; $null -ne $dir; $dir = $dir.Parent) {
-        Assert-HubAcl (Get-Acl -LiteralPath $dir.FullName) $UserSid
+        $systemRootDirectory = $DisplayOnly -and !$dir.Parent -and $dir.FullName -eq "$env:SystemDrive\"
+        Assert-HubAcl (Get-Acl -LiteralPath $dir.FullName) $UserSid -SystemRootDirectory:$systemRootDirectory
     }
 }
 
@@ -128,19 +136,85 @@ try {
     $handler.AllowAutoRedirect = $false
     $handler.UseProxy = $false
     $client = [Net.Http.HttpClient]::new($handler)
-    $client.MaxResponseContentBufferSize = 65536
+    $client.MaxResponseContentBufferSize = if ($DisplayOnly) { 1048576 } else { 65536 }
     $client.Timeout = [TimeSpan]::FromSeconds(5)
     $body = [Net.Http.StringContent]::new('{}', [Text.Encoding]::UTF8, 'application/json')
     try {
         $client.DefaultRequestHeaders.Add('X-Codeium-Csrf-Token', $hub.csrfToken)
         $client.DefaultRequestHeaders.Add('Connect-Protocol-Version', '1')
-        $uri = "http://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+        $method = 'RetrieveUserQuotaSummary'
+        $uri = "http://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/$method"
+        if ($DisplayOnly) {
+            $before = $client.PostAsync($uri.Replace($method, 'GetUserStatus'), $body).GetAwaiter().GetResult()
+            try {
+                if (!$before.IsSuccessStatusCode) { throw 'quota_request_failed' }
+                $first = ($before.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json).userStatus
+            } finally { $before.Dispose() }
+            Assert-LoopbackListener $port $serverId
+            if ((Get-Process -Id $serverId).StartTime.ToUniversalTime() -ne $started) { throw 'server_replaced' }
+        }
         $result = $client.PostAsync($uri, $body).GetAwaiter().GetResult()
         if ($result.StatusCode -ne [Net.HttpStatusCode]::OK) { throw 'quota_request_failed' }
         Assert-LoopbackListener $port $serverId
         if ((Get-Process -Id $serverId).StartTime.ToUniversalTime() -ne $started) { throw 'server_replaced' }
         $stage = 'response_projection'
         $document = $result.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($DisplayOnly) {
+            $tier = $null
+            try {
+                $status = $client.PostAsync($uri.Replace($method, 'GetUserStatus'), $body).GetAwaiter().GetResult()
+                if ($status.IsSuccessStatusCode) {
+                    $info = $status.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                    $name = $info.userStatus.userTier.name
+                    if ($name -is [string] -and $name -in @('Google AI Plus','Google AI Pro','Google AI Ultra','Free')) {
+                        $tier = $name
+                    }
+                }
+            } catch { $tier = $null } finally { if ($status) { $status.Dispose() } }
+            Assert-LoopbackListener $port $serverId
+            if ((Get-Process -Id $serverId).StartTime.ToUniversalTime() -ne $started) { throw 'server_replaced' }
+            if ($SchemaOnly) {
+                @{statusFields=@($info.userStatus.PSObject.Properties.Name)
+                  quotaFields=@($document.response.PSObject.Properties.Name)
+                  groupFields=@($document.response.groups | ForEach-Object { $_.PSObject.Properties.Name })
+                } | ConvertTo-Json -Compress
+                return
+            }
+            $identity = $null
+            if ($first.email -is [string] -and $first.email.Trim() -and
+                $info.userStatus.email -is [string] -and $first.email -ceq $info.userStatus.email -and
+                $first.userTier.name -ceq $tier) {
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $identity = [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($first.email.Trim().ToLowerInvariant())))
+                } finally { $sha.Dispose() }
+            }
+            $seen = @{}
+            $windows = @(foreach ($group in $document.response.groups) {
+                $pool = switch ($group.displayName) {
+                    'Gemini Models' { 'gemini' }
+                    'Claude and GPT Models' { 'antigravity_claude_gpt' }
+                }
+                if (!$pool) { continue }
+                if ($pool -isnot [string] -or $seen.ContainsKey($pool)) { throw 'quota_request_failed' }
+                $seen[$pool] = $true
+                foreach ($bucket in $group.buckets) {
+                    if ($null -eq $bucket.remainingFraction -or $bucket.applicable -eq $false) { continue }
+                    @{pool=$pool; window=$bucket.window; fraction=$bucket.remainingFraction; reset=$bucket.resetTime}
+                }
+            }
+            )
+            $details = @(foreach ($statusView in @($first, $info.userStatus)) {
+                $models = @(foreach ($model in $statusView.cascadeModelConfigData.clientModelConfigs) {
+                    if ($model.label -match '^(Claude|GPT)') {
+                        @{label=$model.label; fraction=$model.quotaInfo.remainingFraction; reset=$model.quotaInfo.resetTime}
+                    }
+                })
+                @{models=$models}
+            })
+            @{plan=$tier; windows=$windows; identity=$identity; details=$details} | ConvertTo-Json -Depth 6 -Compress
+            return
+        }
         $quota = $document.response
         if ($SchemaOnly) {
             [ordered]@{

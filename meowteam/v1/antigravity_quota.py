@@ -28,14 +28,24 @@ class AntigravityQuotaUnavailable(ValueError):
     pass
 
 
-def read_native_quota() -> dict:
+def read_native_quota(*, display_only=False) -> dict:
     if os.name != "nt":
         raise AntigravityQuotaUnavailable("windows_native_client_required")
     script = Path(__file__).resolve().parents[2] / "scripts" / "read_antigravity_quota.ps1"
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if display_only:
+        import shutil
+        # Use only a machine-installed shell, never a workspace executable.
+        root = Path(os.environ["ProgramFiles"])
+        installed = root / "PowerShell/7/pwsh.exe"
+        detected = shutil.which("pwsh.exe")
+        if installed.is_file():
+            shell = installed
+        elif detected and Path(detected).resolve().is_relative_to((root / "WindowsApps").resolve()):
+            shell = Path(detected).resolve()
     try:
         result = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-File", str(script)],
+            [str(shell), "-NoProfile", "-NonInteractive", "-File", str(script)] + (["-DisplayOnly"] if display_only else []),
             check=False, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NO_WINDOW,
             env={key: value for key, value in os.environ.items()

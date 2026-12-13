@@ -25,11 +25,9 @@ from starlette.routing import Route
 
 from .private_directory import protect_directory, verify_role_file
 from .protocol import Agent, Decision, LongText, ShortText, StrictModel, TaskInput, Verdict
-from .quota_center import read_quota_center
 from .server import STATIC, Problem, integer, payload
 
 logger = logging.getLogger(__name__)
-CODEX_QUOTA_REFRESH_SECONDS = 60
 
 TID = re.compile(r"^[0-9a-f]{32}$")
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -317,8 +315,7 @@ def build_hub(
     v1_quota_observations_path: Path | None = None,
     v1_expected_pool_accounts: dict[str, str] | None = None,
     require_attested_quota: bool = False,
-    enable_codex_quota_refresh: bool = False,
-    widget_home: Path | None = None,
+    quota_reader=None,
     v1_pool_low_policies: dict[str, dict] | None = None,
     owner_token: str | None = None,
     repo_paths: dict[str, Path | str] | None = None,
@@ -441,6 +438,14 @@ def build_hub(
         enable_flagship_models=resolved_enable_flagship,
         enable_claude_dispatch=resolved_enable_claude,
     )
+    from .direct_quota import DirectReadings
+    if require_attested_quota and isinstance(quota_reader, DirectReadings):
+        quota_reader.connect(effective_collector_secret, quota_bindings)
+        quota_reader.on_sample = v1_engine.sync_pool_from_observations
+        v1_engine.direct_reader = quota_reader
+        v1_engine.direct_rows = quota_reader.signed
+        if gate is not None:
+            gate.direct_rows = quota_reader.signed
     resolved_dsh_adapter = deepseek_adapter
     if v1_engine is not None and resolved_dsh_adapter is None:
         resolved_dsh_adapter = DeepSeekHarnessAdapter(
@@ -700,20 +705,27 @@ def build_hub(
             }
         )
 
+    from .subscriptions import subscription_advice
+
+    async def subscription_view():
+        readings = await quota_reader.read() if quota_reader else {}
+        states = {}
+        if v1_engine.direct_reader is not None:
+            for pool in ("gemini", "antigravity_claude_gpt", "work_codex", "deepseek"):
+                state = v1_engine.get_pool_state("claude" if pool == "antigravity_claude_gpt" else pool, auto_sync=False)
+                states[pool] = state["effective_availability"]
+        return {"readings": readings, "advice": subscription_advice(readings, v1_engine.profiles),
+                "quota_states": states}
+
     async def quota_center(r: Request):
         _, sess = resolve_auth(r)
         if sess is None:
             raise Problem(401, "需要本机授权会话")
-        data = read_quota_center(
-            resolved_obs_path,
-            collector_secret=effective_collector_secret,
-            expected_pool_accounts=quota_bindings,
-        )
+        data = {"readings": {}}
         if gate is not None:
             data["budget"] = gate.budget_view()
-        if widget_home is not None and sess.role in ("owner", "leader"):
-            from .widget_quota import read_widgets
-            data["widget_readings"] = await asyncio.to_thread(read_widgets, widget_home)
+        if sess.role in ("owner", "leader"):
+            data.update(await subscription_view())
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     async def logout(r: Request):
@@ -791,6 +803,8 @@ def build_hub(
             raise Problem(403, "派发 Claude 必须开启 complex_engineering 并经 Owner 审批")
         if gate is None:
             raise Problem(503, "派单需要启用 BudgetGate")
+        if v1_engine.direct_reader is not None:
+            await quota_reader.refresh_pool(gate._resolve_pool(target.assignee, time.time()))
         req_hash = hashlib.sha256(spec.model_dump_json().encode("utf-8")).hexdigest()
         outcome, cached_status, cached_body = dedup.acquire(idem_key, req_hash)
         if outcome == "conflict":
@@ -1040,22 +1054,6 @@ def build_hub(
 
     from contextlib import asynccontextmanager
 
-    async def refresh_codex_quota(stop: asyncio.Event, account_ref: str) -> None:
-        from .v1.codex_quota import collect_codex_observation
-
-        while not stop.is_set():
-            try:
-                await asyncio.to_thread(
-                    collect_codex_observation, resolved_obs_path,
-                    secret=effective_collector_secret, expected_account_ref=account_ref,
-                )
-            except (OSError, ValueError, TimeoutError):
-                logger.warning("Codex quota refresh could not write a snapshot")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=CODEX_QUOTA_REFRESH_SECONDS)
-            except TimeoutError:
-                pass
-
     @asynccontextmanager
     async def lifespan(_app):
         if v1_engine is not None:
@@ -1072,17 +1070,13 @@ def build_hub(
                     logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
             except Exception:
                 logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
-        stop = asyncio.Event()
-        codex_account = (quota_bindings or {}).get("work_codex")
-        worker = None
-        if enable_codex_quota_refresh and codex_account and effective_collector_secret:
-            worker = asyncio.create_task(refresh_codex_quota(stop, codex_account))
+        worker = asyncio.create_task(quota_reader.refresh_loop()) if v1_engine.direct_reader else None
         try:
             yield
         finally:
             if worker is not None:
-                stop.set()
-                await worker
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
             if gate is not None:
                 gate.close()
             if org is not None:
@@ -1091,6 +1085,7 @@ def build_hub(
 
     v1_routes = build_v1_engine_routes(
         v1_engine,
+        subscription_view=subscription_view,
         resolve_auth=resolve_auth,
         owner_only=owner_only,
         idem_regex=IDEMPOTENCY_KEY,
@@ -1206,6 +1201,7 @@ def main(argv=()):
             mount = replace(mount, data_dir=directory)
         mounts.append(mount)
     from .quota_center import IDENTITY_BASES
+    from .direct_quota import DirectReadings
 
     accounts = {
         pool: ref for pool in IDENTITY_BASES
@@ -1213,8 +1209,7 @@ def main(argv=()):
     }
     app = build_hub(
         tuple(mounts), port=args.port, v1_expected_pool_accounts=accounts, require_attested_quota=True,
-        widget_home=Path.home() if os.name == "nt" and os.getenv("USERPROFILE") else None,
-        enable_codex_quota_refresh=os.getenv("MEOW_QUOTA_CODEX_REFRESH") == "1",
+        quota_reader=DirectReadings() if os.name == "nt" else None,
         state_dir=args.state_dir,
         bootstrap_dir=args.bootstrap_dir,
         v1_db_path=args.v1_db,

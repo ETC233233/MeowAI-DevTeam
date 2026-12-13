@@ -238,6 +238,7 @@ class BudgetGate:
                  expected_pool_accounts: dict[str, str] | None = None,
                  native_host_key: bytes | None = None, native_rate_id: str | None = None):
         self.db_path = str(db_path)
+        self.direct_rows = None
         self.observations_path = Path(observations_path)
         self.config = _merge_config(config)
         self._clock = clock
@@ -974,7 +975,7 @@ class BudgetGate:
         now_dt = datetime.fromtimestamp(now, timezone.utc)
         try:
             data = read_quota_center(
-                self.observations_path,
+                self.observations_path, direct_rows=self.direct_rows,
                 now=now_dt,
                 collector_secret=self._collector_secret,
                 expected_pool_accounts=self._expected_pool_accounts,

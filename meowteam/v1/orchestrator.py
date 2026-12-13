@@ -238,6 +238,7 @@ class V1Orchestrator:
             dev, conversation, kind = self.engine.rework_context(task_id, qa_id)
             task = self.engine.get_task(task_id)
             req = team_plan.PlanInput(task_id=task_id, kind=kind, mode="manual", model=dev["model_id"])
+            await self.engine.refresh_for_dispatch(dev["model_id"])
             plan = team_plan.plan(self.engine, task, req)
             if (plan["stage"] != "execute" or plan["model"] != dev["model_id"]
                     or plan["blockers"] or team_plan.runtime_blocks(self.engine, task, self, plan)):

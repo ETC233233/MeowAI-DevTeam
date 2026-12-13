@@ -18,6 +18,7 @@ from starlette.testclient import TestClient
 from meowteam.protocol import Config
 from meowteam.server import build_app
 from meowteam.unified import MOUNTS, build_hub
+from meowteam.quota_center import read_quota_center
 from meowteam.v1.quota_collector import write_signed_gemini_observations
 
 ORIGIN = "http://127.0.0.1:8770"
@@ -85,6 +86,11 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             obj = getattr(self.hub_app.state, attr, None)
             if obj is not None:
                 self.addCleanup(obj.close)
+
+    def _gate_groups(self):
+        engine = self.hub_app.state.v1_engine
+        return read_quota_center(engine.quota_observations_path,
+                                 collector_secret=engine.collector_secret)["groups"]
 
     def _login_session(self, code: str = "ds-settings-otp-0001") -> dict[str, str]:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -187,7 +193,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
                 self.assertEqual(bad_res.status_code, 422, f"{bad_key!r}: {bad_res.text}")
                 self.assertNotIn(bad_key, bad_res.text)
 
-            # 3. POST valid key -> saves file, masks output, updates BOTH /api/hub/quotas and /api/v1/engine/pools/deepseek
+            # 3. POST valid key -> saves file, masks output, updates the dispatch pool only
             raw_key = "sk-live-secret-abcdef1234"
             p_res = self.hub.post(
                 "/api/v1/engine/settings/deepseek-quota",
@@ -212,13 +218,12 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertTrue(self.hub_app.state.deepseek_key_file.is_file())
             self.assertEqual(seen[-1]["auth"], f"Bearer {raw_key}")
 
-            # Verify GET /api/hub/quotas reflects live CNY snapshot
+            # The workbench must not use the gate snapshot as a wallet reading
             q_res = self.hub.get("/api/hub/quotas", headers=sess)
             self.assertEqual(q_res.status_code, 200, q_res.text)
             self.assertNotIn(raw_key, q_res.text)
-            ds_group = next(g for g in q_res.json()["groups"] if g["id"] == "deepseek")
-            self.assertEqual(ds_group["status"], "snapshot")
-            self.assertEqual(ds_group["metrics"][0]["value"], 88.5)
+            self.assertNotIn("groups", q_res.json())
+            self.assertNotIn("deepseek", q_res.json()["readings"])
 
             # Verify GET /api/v1/engine/pools/deepseek reflects AVAILABLE
             pool_res = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess)
@@ -232,8 +237,8 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertNotIn(raw_key, ref_res.text)
             self.assertTrue(ref_res.json()["collect"]["ok"])
             self.assertEqual(ref_res.json()["collect"]["target_total"], "105.25")
-            q2 = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
-            self.assertEqual(q2["metrics"][0]["value"], 105.25)
+            q2 = self.hub.get("/api/hub/quotas", headers=sess).json()
+            self.assertNotIn("deepseek", q2["readings"])
 
             # 5. DELETE removes key file and returns configured=False
             del_res = self.hub.delete("/api/v1/engine/settings/deepseek-quota", headers=sess)
@@ -288,7 +293,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             403,
         )
 
-        # Verify workbench HTML & JS contain Settings DeepSeek UI & obey CSP (no inline handlers)
+        # No API-key wallet in the direct-read workbench (no inline handlers)
         html = self.hub.get("/").text
         js = self.hub.get("/workbench.js").text
         for elem_id in (
@@ -299,10 +304,10 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             'id="v2-ds-key-clear-btn"',
             'id="v2-ds-key-feedback"',
         ):
-            self.assertIn(elem_id, html)
+            self.assertNotIn(elem_id, html)
         self.assertNotIn("onclick=", html.lower())
-        self.assertIn("/api/v1/engine/settings/deepseek-quota", js)
-        self.assertIn("loadDeepSeekSettings", js)
+        self.assertNotIn("/api/v1/engine/settings/deepseek-quota", js)
+        self.assertNotIn("loadDeepSeekSettings", js)
 
     def test_arbitrary_bearer_token_rejected_on_all_four_endpoints(self) -> None:
         bad_hdrs = {"Origin": ORIGIN, "Authorization": "Bearer arbitrary-untrusted-token"}
@@ -367,7 +372,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertEqual(del_res.status_code, 200, del_res.text)
             self.assertFalse(del_res.json()["configured"])
 
-            q_groups = {g["id"]: g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"]}
+            q_groups = {g["id"]: g for g in self._gate_groups()}
             self.assertEqual(q_groups["gemini"]["status"], "snapshot")
             self.assertEqual(q_groups["deepseek"]["status"], "unknown")
 
@@ -431,7 +436,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             self.assertEqual(ddata["masked_key"], "sk-••••9999")
             self.assertEqual(ddata["collect"]["target_total"], "42.00")
 
-            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            q_ds = next(g for g in self._gate_groups() if g["id"] == "deepseek")
             self.assertEqual(q_ds["status"], "snapshot")
             self.assertEqual(q_ds["metrics"][0]["value"], 42.0)
 
@@ -489,7 +494,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
             # Both V1ControlEngine and /api/hub/quotas MUST remain fail-closed UNKNOWN
             pool = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess).json()
             self.assertEqual(pool["effective_availability"], "UNKNOWN")
-            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            q_ds = next(g for g in self._gate_groups() if g["id"] == "deepseek")
             self.assertEqual(q_ds["status"], "unknown")
 
     def test_delete_revoke_failure_preserves_key_and_returns_503_retryable(self) -> None:
@@ -538,7 +543,7 @@ class SettingsDeepSeekKeyTests(unittest.TestCase):
 
             pool = self.hub.get("/api/v1/engine/pools/deepseek", headers=sess).json()
             self.assertEqual(pool["effective_availability"], "UNKNOWN")
-            q_ds = next(g for g in self.hub.get("/api/hub/quotas", headers=sess).json()["groups"] if g["id"] == "deepseek")
+            q_ds = next(g for g in self._gate_groups() if g["id"] == "deepseek")
             self.assertEqual(q_ds["status"], "unknown")
 
     def test_save_revoke_failure_preserves_original_key_and_returns_503_retryable(self) -> None:

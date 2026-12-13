@@ -199,6 +199,13 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         )
 
     @mcp.tool(annotations=READ)
+    async def v1_get_subscriptions() -> dict[str, Any]:
+        """Leader: check before planning. Compare models, shared pools, tiers, remaining windows
+        and resets. Advice only. Respect approvals, budget, readiness and dispatch gates.
+        Never count models in one pool as separate capacity or assume unknown tiers."""
+        return await hub.request("engine/subscriptions")
+
+    @mcp.tool(annotations=READ)
     async def v1_list_tasks(status: str | None = None, limit: int = 25) -> dict[str, Any]:
         """List V1 verifiable engineering tasks from the 8770 control engine."""
         qs = f"?limit={limit}" + (f"&status={status}" if status else "")
@@ -211,7 +218,8 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
 
     @mcp.tool(annotations=WRITE)
     async def v1_propose_team(task_id: str, kind: str, model: str, reviewer: str, reason: str) -> dict[str, Any]:
-        """Propose a team for 15 minutes as an Owner-bound leader. No dispatch or quota override.
+        """Call v1_get_subscriptions before choosing models. Propose a team for 15 minutes
+        as an Owner-bound leader. No dispatch or quota override.
         kind: core_engine, bridge, integration, bugfix, regression_test, unit_test, repo_scan.
         Use canonical model IDs and a short public rationale. Never include credentials.
         """

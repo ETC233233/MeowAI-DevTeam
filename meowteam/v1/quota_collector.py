@@ -564,7 +564,8 @@ def validate_pool_snapshot_row(
     else:
         snapshot_expires_ts = max_allowed_exp
 
-    if require_attested_identity:
+    # Cash balances expire by TTL. Only percentage pools have reset windows.
+    if require_attested_identity and pool_id != DEEPSEEK_POOL_ID:
         for field in ("five_hour_reset_at", "weekly_reset_at"):
             if field == "five_hour_reset_at" and permits_inapplicable_window(pool_id, row):
                 continue
@@ -670,6 +671,7 @@ def validate_pool_snapshot_row(
 def read_and_validate_pool_snapshot(
     observations_path: Path,
     *,
+    direct_rows: dict | None = None,
     pool_id: str,
     collector_secret: bytes | None,
     now_ts: float,
@@ -680,8 +682,11 @@ def read_and_validate_pool_snapshot(
 ) -> dict[str, Any]:
     """Load `observations_path` from disk and validate the target `pool_id` row strictly."""
     try:
-        with Path(observations_path).open("rb") as fh:
-            data = json.loads(fh.read(65536))
+        if direct_rows is not None:
+            data = direct_rows.copy()
+        else:
+            with Path(observations_path).open("rb") as fh:
+                data = json.loads(fh.read(65536))
         if not isinstance(data, dict):
             return {"ok": False, "code": "QUOTA_MISSING", "detail": "observations file is not a JSON object"}
     except (OSError, ValueError) as exc:

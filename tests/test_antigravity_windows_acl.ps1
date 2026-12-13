@@ -52,6 +52,21 @@ Test-HubAcl 'trusted SYSTEM and Administrators' '(A;;FA;;;SY)(A;ID;FA;;;BA)' 'al
 Test-HubAcl 'untrusted owner' "(A;;FR;;;$other)" 'untrusted_hub_owner' $other
 Write-Output "$cases Windows ACL checks passed"
 
+$installer = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+foreach ($case in @(
+    @('0x4', $true, 'allowed'),
+    @('0x4', $false, 'untrusted_hub_owner'),
+    @('FA', $true, 'untrusted_hub_access'),
+    @('0x40', $true, 'untrusted_hub_access')
+)) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("O:${installer}D:(A;;$($case[0]);;;AU)")
+    $actual = 'allowed'
+    try { Assert-HubAcl $acl $owner -SystemRootDirectory:($case[1]) } catch { $actual = $_.Exception.Message }
+    if ($actual -ne $case[2]) { throw "Root ACL test failed: $actual" }
+}
+Write-Output 'PASS system root scope and permissions'
+
 $fixture = [pscustomobject]@{ accountId = 'private-value'; groups = @(); nullable = $null }
 $types = Get-QuotaFieldTypes $fixture @('accountId', 'groups', 'nullable', 'missing')
 if ($types.accountId -ne 'String' -or $types.groups -ne 'Object[]' -or
