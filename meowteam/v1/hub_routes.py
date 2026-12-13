@@ -817,6 +817,7 @@ def build_v1_engine_routes(
                 override_bg = body.override_id
                 wt_bg = prepared_wt_path
                 repo_bg = str(task.get("repo_ref") or "")
+                is_readonly_task = not str(task.get("verify_cmd_id") or "").strip()
 
                 async def _run_codex_background() -> None:
                     try:
@@ -869,6 +870,13 @@ def build_v1_engine_routes(
                                 evidence_ref=str(stop_ev),
                                 source="codex_cli_adapter",
                             )
+                            if is_readonly_task:
+                                engine.release_readonly_attempt(
+                                    attempt_id=aid_bg,
+                                    dispatch_id=did_bg,
+                                    evidence_ref=str(stop_ev),
+                                    source="codex_cli_adapter",
+                                )
                         elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
                             engine.hold_uncertain_dispatch(
                                 attempt_id=aid_bg,
@@ -1190,6 +1198,12 @@ def build_v1_engine_routes(
                                     "param_verification": codex_res.get("param_verification") or "",
                                     "param_evidence": codex_res.get("param_evidence") or {},
                                 },
+                                evidence_ref=str(stop_ev),
+                                source="codex_cli_adapter",
+                            )
+                            engine.release_readonly_attempt(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
                                 evidence_ref=str(stop_ev),
                                 source="codex_cli_adapter",
                             )

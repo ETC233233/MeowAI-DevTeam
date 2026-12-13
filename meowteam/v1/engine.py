@@ -1491,6 +1491,60 @@ class V1ControlEngine:
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         return self._attempt_dict(updated)
 
+    def release_readonly_attempt(
+        self,
+        *,
+        attempt_id: str,
+        dispatch_id: str,
+        evidence_ref: str = "",
+        source: str = "codex_cli_adapter",
+    ) -> dict[str, Any]:
+        """Release concurrency slot after a completed read-only run without forging VERIFIED."""
+        clean_source = _clean_text(source, "source", max_len=64)
+        if clean_source not in TRUSTED_STOP_SOURCES:
+            raise EngineError(403, "UNTRUSTED_SOURCE", f"source {clean_source} cannot release readonly attempt")
+        clean_ev = _clean_text(evidence_ref, "evidence_ref", required=False, max_len=500)
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=? AND dispatch_id=?",
+                (attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None:
+                raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
+            if att["status"] in TERMINAL_ATTEMPT_STATUSES:
+                return self._attempt_dict(att)
+            conn.execute(
+                """
+                UPDATE attempts
+                SET status='CANCELLED',
+                    failure_reason='readonly_completed_slot_released',
+                    evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref),
+                    updated_at=?
+                WHERE attempt_id=?
+                """,
+                (clean_ev, now_iso, attempt_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                (now_iso, att["task_id"], attempt_id),
+            )
+            self._append_event(
+                conn,
+                event_type="attempt.readonly_completed",
+                source=clean_source,
+                task_id=att["task_id"],
+                attempt_id=attempt_id,
+                session_id=att["session_id"],
+                payload_summary={
+                    "dispatch_id": dispatch_id,
+                    "evidence_ref": clean_ev,
+                    "slot_released": True,
+                },
+            )
+            updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            return self._attempt_dict(updated)
+
     def fail_attempt(
         self,
         *,
