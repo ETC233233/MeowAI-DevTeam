@@ -1,7 +1,0 @@
-{
-  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "meowai-team",
-  "displayName": "MeowAI DevTeam",
-  "description": "Claim tasks and submit reports to a local MeowAI DevTeam platform.",
-  "version": "1.0.0"
-}

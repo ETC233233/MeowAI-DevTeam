@@ -10,10 +10,9 @@
 | 如何选人和看额度 | [任务编制](team-planning.md) · [额度来源](quota-widget-readings.md) | 偏好、实际派发与采样范围 |
 | DeepSeek 为什么没有启动 | [启动前检查](core-006-readiness.md) · [一次性授权](core-005-launch.md) | 仅在使用对应通道时查阅 |
 
-## 历史和实验资料
+## 历史资料
 
-- [早期架构与调研](history/MVP.md)、[阶段一冻结契约](v1/V1-CONTRACT.md)、[旧数据处置记录](v1/S0-HISTORY-DISPOSITION.md)用来复盘设计。契约中的固定人选和测试仓库只适用于原阶段。
-- [唤醒探针](../integrations/deepseek/README-wake-probe.md)、[试点说明](../platform-pilot/README.md)和[试点使用说明](../platform-pilot/使用说明.md)用于研究，不作为正式启动入口。
+- [早期架构与调研](history/MVP.md)、[阶段一冻结契约](v1/V1-CONTRACT.md)、[旧数据处置记录](v1/S0-HISTORY-DISPOSITION.md) 仅用于复盘设计，不作为现行启动或派单依据。
 
 ## 更新规则
 
