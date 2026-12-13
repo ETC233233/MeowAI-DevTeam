@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 One-click launcher for MeowAI 1.0 Unified Workbench (8770) on live-1.0 state directory.
 #>
@@ -11,12 +11,31 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = $PSScriptRoot
+$BootstrapDir = Join-Path $StateDir 'bootstrap'
 
-# 1. If 8770 is already healthy, avoid duplicate launch
+function Open-UnlockedWorkbench {
+    param([int]$TargetPort, [string]$BootDir, [string]$Repo)
+    $baseUrl = "http://127.0.0.1:$TargetPort/"
+    Write-Host "[MeowAI 1.0] 常驻访问地址: $baseUrl"
+    if ($NoBrowser) { return }
+    Push-Location -LiteralPath $Repo
+    try {
+        $code = python -B -c "from pathlib import Path; import sys; from meowteam.open_console import issue_bootstrap; print(issue_bootstrap(Path(sys.argv[1])))" $BootDir
+        if ($LASTEXITCODE -eq 0 -and $code) {
+            Start-Process "${baseUrl}#bootstrap=$($code.Trim())"
+            return
+        }
+    } finally {
+        Pop-Location
+    }
+    Start-Process $baseUrl
+}
+
+# 1. If 8770 is already healthy, open unlocked workbench directly without duplicate launch
 try {
     $null = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-    Write-Host "[MeowAI 1.0] 8770 hub is already running at http://127.0.0.1:$Port/"
-    if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$Port/" }
+    Write-Host "[MeowAI 1.0] 8770 hub 已在运行中。"
+    Open-UnlockedWorkbench -TargetPort $Port -BootDir $BootstrapDir -Repo $RepoRoot
     exit 0
 } catch {
 }

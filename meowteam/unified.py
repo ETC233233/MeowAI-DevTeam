@@ -571,9 +571,13 @@ def build_hub(
             raise Problem(403, "本机引导仅允许签发 leader 会话")
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
-        sessions[sid] = HubSession(session_id=sid, role="leader", csrf_token=csrf, expires_at=time.time() + SESSION_TTL)
-        res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": SESSION_TTL})
-        res.set_cookie(COOKIE_NAME, sid, max_age=SESSION_TTL, httponly=True, samesite="strict", path="/")
+        sess_ttl = SESSION_TTL
+        raw_ttl = os.environ.get("MEOW_HUB_SESSION_TTL", "").strip()
+        if raw_ttl.isdigit():
+            sess_ttl = max(SESSION_TTL, min(43200, int(raw_ttl)))
+        sessions[sid] = HubSession(session_id=sid, role="leader", csrf_token=csrf, expires_at=time.time() + sess_ttl)
+        res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": sess_ttl})
+        res.set_cookie(COOKIE_NAME, sid, max_age=sess_ttl, httponly=True, samesite="strict", path="/")
         return res
 
     async def session_info(r: Request):
