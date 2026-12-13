@@ -300,14 +300,40 @@ def plan(engine, task, req, proposal=None, leaders=()):
                 stage="qa" if verified else "execute", sha=task.get("verified_commit_sha"))
 
 
-def runtime_blocks(engine, task, orchestrator, result, adapter=None):
+def _is_codex_target(engine, result) -> bool:
+    target = result["reviewer" if result["stage"] == "qa" else "model"]
+    profile = engine.profiles.get(target)
+    return bool(profile and profile.pool == "work_codex")
+
+
+def runtime_blocks(engine, task, orchestrator, result, adapter=None, codex_adapter=None):
     blocks = []
+    target = result["reviewer" if result["stage"] == "qa" else "model"]
+    profile = engine.profiles.get(target)
+    if profile and profile.pool == "work_codex":
+        if not codex_adapter:
+            blocks.append("尚未接入 Codex 执行器")
+        repo_ref = str(task.get("repo_ref") or "").strip()
+        workspace_path = str(task.get("workspace_path") or "").strip()
+        if repo_ref:
+            mapped = bool(orchestrator and orchestrator.resolve_repo_path(repo_ref))
+            is_abs_dir = False
+            try:
+                from pathlib import Path
+                p = Path(repo_ref)
+                is_abs_dir = p.is_absolute() and p.is_dir()
+            except OSError:
+                is_abs_dir = False
+            if not mapped and not is_abs_dir and not workspace_path:
+                blocks.append("此仓库未映射到本机工作区，请填写本机目录路径")
+        elif not workspace_path:
+            blocks.append("请填写目标项目目录（或仓库映射名）后再派发给 Codex")
+        return blocks
+
     if not task["base_sha"] or not task["verify_cmd_id"] or not task["repo_ref"]:
         blocks.append("请配置仓库、基准提交和验证命令")
     elif not orchestrator or not orchestrator.resolve_repo_path(task["repo_ref"]):
         blocks.append("此仓库未映射到本机工作区")
-    target = result["reviewer" if result["stage"] == "qa" else "model"]
-    profile = engine.profiles.get(target)
     if profile and profile.pool == "deepseek":
         if not adapter:
             blocks.append("尚未接入 DeepSeek 执行器")
@@ -332,17 +358,26 @@ def check_selection(request, engine, orchestrator, body, stage):
     choice = body.selection
     if not choice:
         return
-    if choice.task_id != body.task_id or not (body.conversation_id or "").strip():
+    if choice.task_id != body.task_id:
         raise Problem(422, "需要匹配的任务与目标会话")
     task = engine.get_task(body.task_id)
     proposal = get_proposal(request.app, engine, task) if choice.mode == "leader" else None
     result = plan(engine, task, choice, proposal)
+    if not _is_codex_target(engine, result) and not (body.conversation_id or "").strip():
+        raise Problem(422, "需要匹配的任务与目标会话")
     if (result["stage"] != stage or result["revision"] != choice.revision
             or result["model"] != choice.selected_model or result["reviewer"] != choice.selected_reviewer
             or body.model != result["model" if stage == "execute" else "reviewer"]
             or (stage == "qa" and (not result["sha"] or body.target_commit_sha != result["sha"]))):
         raise Problem(409, "任务或人选发生变化，请重新预览")
-    blocks = result["blockers"] + runtime_blocks(engine, task, orchestrator, result, getattr(request.app.state, "deepseek_adapter", None))
+    blocks = result["blockers"] + runtime_blocks(
+        engine,
+        task,
+        orchestrator,
+        result,
+        getattr(request.app.state, "deepseek_adapter", None),
+        getattr(request.app.state, "codex_adapter", None),
+    )
     if blocks:
         raise Problem(409, "；".join(blocks))
 
@@ -354,7 +389,15 @@ def routes(engine, control, resolve, orchestrator):
         task = engine.get_task(req.task_id)
         proposal = get_proposal(r.app, engine, task) if req.mode == "leader" else None
         result = plan(engine, task, req, proposal, bound_leaders(r.app, engine) if req.mode == "weighted" else ())
-        result["runtime"] = runtime_blocks(engine, task, orchestrator, result, getattr(r.app.state, "deepseek_adapter", None))
+        result["runtime"] = runtime_blocks(
+            engine,
+            task,
+            orchestrator,
+            result,
+            getattr(r.app.state, "deepseek_adapter", None),
+            getattr(r.app.state, "codex_adapter", None),
+        )
+        result["needs_conversation"] = not _is_codex_target(engine, result)
         result["saved"] = latest(engine, task["task_id"], "team.saved")
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 

@@ -102,3 +102,25 @@ class TeamPlanTests(unittest.TestCase):
         self.assertTrue(runtime_blocks(self.engine, self.task, bridge, result))
         adapter.wake_blockers = lambda: []
         self.assertFalse(runtime_blocks(self.engine, self.task, bridge, result, adapter))
+
+    def test_codex_uses_codex_adapter_without_legacy_bridge_or_base_sha(self):
+        from meowteam.v1.profiles import default_model_profiles
+        self.engine.profiles = default_model_profiles(enable_codex_dispatch=True, enable_flagship_models=True)
+        self.assertIn("gpt-6.2-sol", self.engine.profiles.qa_route_models)
+        self.assertIn("gpt-6.3-astra", self.engine.profiles.qa_route_models)
+        bridge = SimpleNamespace(resolve_repo_path=lambda ref: None, bridge_url=None, bridge_leader_token=None)
+        readonly_task = {
+            "task_id": "t-ro",
+            "repo_ref": str(Path(__file__).resolve().parent),
+            "base_sha": "",
+            "verify_cmd_id": "",
+        }
+        result = dict(stage="execute", model="gpt-6.2-sol", reviewer="gpt-6.3-astra")
+        # Without codex_adapter -> blocked
+        self.assertIn("尚未接入 Codex 执行器", runtime_blocks(self.engine, readonly_task, bridge, result))
+        # With codex_adapter and valid local directory -> no blocks, no legacy bridge required
+        fake_codex = SimpleNamespace()
+        self.assertEqual(runtime_blocks(self.engine, readonly_task, bridge, result, codex_adapter=fake_codex), [])
+        # Missing repo_ref & workspace_path -> blocked with clear guidance
+        empty_task = {"task_id": "t-empty", "repo_ref": "", "base_sha": "", "verify_cmd_id": ""}
+        self.assertTrue(runtime_blocks(self.engine, empty_task, bridge, result, codex_adapter=fake_codex))

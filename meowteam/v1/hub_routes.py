@@ -75,6 +75,7 @@ class V1QaDispatchInput(StrictModel):
     session_id: str | None = Field(default=None, max_length=64)
     conversation_id: str | None = Field(default=None, max_length=128)
     session_token: str | None = Field(default=None, max_length=256)
+    client_entrypoint: str = Field(default="", max_length=64)
 
 
 class V1ClientReportInput(StrictModel):
@@ -488,6 +489,19 @@ def build_v1_engine_routes(
                     or task.get("workspace_path")
                     or ""
                 ).strip()
+                if not resolved_workspace and task.get("repo_ref"):
+                    repo_ref_str = str(task.get("repo_ref") or "").strip()
+                    if orchestrator is not None:
+                        mapped_repo = orchestrator.resolve_repo_path(repo_ref_str)
+                        if mapped_repo:
+                            resolved_workspace = str(mapped_repo)
+                    if not resolved_workspace:
+                        try:
+                            repo_path = Path(repo_ref_str)
+                            if repo_path.is_absolute() and repo_path.is_dir():
+                                resolved_workspace = str(repo_path)
+                        except OSError:
+                            pass
                 if not resolved_workspace:
                     engine.fail_attempt(
                         attempt_id=attempt["attempt_id"],
@@ -717,6 +731,19 @@ def build_v1_engine_routes(
                     or task.get("workspace_path")
                     or ""
                 ).strip()
+                if not resolved_workspace and task.get("repo_ref"):
+                    repo_ref_str = str(task.get("repo_ref") or "").strip()
+                    if orchestrator is not None:
+                        mapped_repo = orchestrator.resolve_repo_path(repo_ref_str)
+                        if mapped_repo:
+                            resolved_workspace = str(mapped_repo)
+                    if not resolved_workspace:
+                        try:
+                            repo_path = Path(repo_ref_str)
+                            if repo_path.is_absolute() and repo_path.is_dir():
+                                resolved_workspace = str(repo_path)
+                        except OSError:
+                            pass
                 if not resolved_workspace:
                     engine.fail_attempt(
                         attempt_id=attempt["attempt_id"],
@@ -991,6 +1018,264 @@ def build_v1_engine_routes(
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return JSONResponse(result, status_code=200)
+
+        qa_attempt = result["attempt"]
+        qa_profile = engine.profiles.get(str(qa_attempt.get("model_id") or body.model))
+        is_codex_qa = (
+            qa_profile is not None and qa_profile.pool == "work_codex"
+        ) or (body.client_entrypoint or "").strip() == "codex_cli_exec"
+        active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
+
+        if is_codex_qa and active_codex_adapter is None:
+            engine.pause_qa_review(
+                attempt_id=qa_attempt["attempt_id"],
+                dispatch_id=qa_attempt["dispatch_id"],
+                reason="managed Codex CLI adapter unavailable for QA",
+                source="orchestrator",
+            )
+            raise Problem(503, "Codex 独立复核需要启用受额度门禁管理的 CodexCliAdapter")
+
+        if is_codex_qa:
+            task = engine.get_task(body.task_id)
+            attempt = qa_attempt
+            target_sha = str(result.get("target_commit_sha") or "")
+            prepared_wt_path: str | None = None
+            launch_started = False
+            try:
+                if orchestrator is not None:
+                    wt_info = await asyncio.to_thread(
+                        orchestrator.prepare_worktree_for_attempt,
+                        task=task,
+                        attempt=attempt,
+                        checkout_sha=target_sha,
+                    )
+                    if wt_info is not None:
+                        attempt = wt_info["attempt"]
+                        prepared_wt_path = wt_info["worktree_path"]
+                        result["attempt"] = attempt
+                        result["worktree"] = {
+                            "worktree_path": wt_info["worktree_path"],
+                            "base_sha": wt_info["base_sha"],
+                            "detached": wt_info["detached"],
+                            "clean": wt_info["clean"],
+                            "read_only_qa": True,
+                        }
+
+                resolved_workspace = str(
+                    attempt.get("workspace_path")
+                    or body.workspace_path
+                    or task.get("workspace_path")
+                    or ""
+                ).strip()
+                if not resolved_workspace and task.get("repo_ref"):
+                    repo_ref_str = str(task.get("repo_ref") or "").strip()
+                    if orchestrator is not None:
+                        mapped_repo = orchestrator.resolve_repo_path(repo_ref_str)
+                        if mapped_repo:
+                            resolved_workspace = str(mapped_repo)
+                    if not resolved_workspace:
+                        try:
+                            repo_path = Path(repo_ref_str)
+                            if repo_path.is_absolute() and repo_path.is_dir():
+                                resolved_workspace = str(repo_path)
+                        except OSError:
+                            pass
+                if not resolved_workspace:
+                    engine.pause_qa_review(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason="codex QA dispatch requires an explicit authorized workspace_path or isolated worktree",
+                        source="codex_cli_adapter",
+                    )
+                    return JSONResponse(
+                        {
+                            "code": "WORKSPACE_REQUIRED",
+                            "detail": "Codex 独立复核必须提供显式授权工作区或隔离 worktree",
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                        },
+                        status_code=422,
+                    )
+
+                criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
+                prompt = (
+                    f"[QA_READONLY {task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] "
+                    f"请对目标提交 {target_sha or '(未指定)'} 执行只读独立复核：{task.get('objective') or ''}\n"
+                    f"上下文：{task.get('context') or ''}\n"
+                    f"验收标准：\n{criteria_lines}"
+                ).strip()
+                entrypoint = (body.client_entrypoint or "").strip() or "codex_cli_exec"
+                resolved_effort = str(attempt.get("effort") or body.effort or "medium").strip().lower()
+
+                pre_gate = await asyncio.to_thread(
+                    active_codex_adapter.check_quota_gate,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    allow_v1_override_id=body.override_id,
+                    require_attempt=True,
+                    requested_model=attempt["model_id"],
+                    requested_effort=resolved_effort,
+                )
+                if not pre_gate.get("allowed"):
+                    if prepared_wt_path and orchestrator is not None:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree,
+                            repo_ref=str(task.get("repo_ref") or ""),
+                            worktree_path=prepared_wt_path,
+                        )
+                    gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
+                    gate_reason = str(pre_gate.get("reason") or "Codex QA gate blocked launch")
+                    engine.pause_qa_review(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason=f"codex QA gate blocked: {gate_code}: {gate_reason}",
+                        source="codex_cli_adapter",
+                    )
+                    status_code = (
+                        403
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
+                        else 409
+                    )
+                    return JSONResponse(
+                        {
+                            "code": gate_code,
+                            "detail": gate_reason,
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                            "codex_dispatch": {"outcome": "GATE_BLOCKED", "gate": pre_gate},
+                        },
+                        status_code=status_code,
+                    )
+
+                tid_bg = task["task_id"]
+                aid_bg = attempt["attempt_id"]
+                did_bg = attempt["dispatch_id"]
+                model_bg = attempt["model_id"]
+                override_bg = body.override_id
+                wt_bg = prepared_wt_path
+                repo_bg = str(task.get("repo_ref") or "")
+
+                async def _run_codex_qa_background() -> None:
+                    try:
+                        codex_res = await asyncio.to_thread(
+                            active_codex_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint=entrypoint,
+                            model_id=model_bg,
+                            effort=resolved_effort,
+                            override_id=override_bg,
+                            timeout_seconds=300.0,
+                        )
+                        outcome = str(codex_res.get("outcome") or "")
+                        report_id = f"codex-qa-{aid_bg}-{did_bg}"
+                        if outcome == "COMPLETED":
+                            stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                            engine.receive_client_report(
+                                task_id=tid_bg,
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                report_id=report_id,
+                                event_type="PROGRESS",
+                                payload={
+                                    "entrypoint": entrypoint,
+                                    "dispatch_mode": "qa_readonly",
+                                    "target_commit_sha": target_sha,
+                                    "thread_id": codex_res.get("thread_id") or "",
+                                    "exit_code": codex_res.get("exit_code", 0),
+                                    "execution_status": "completed_qa_readonly",
+                                    "final_message": codex_res.get("final_message") or "",
+                                    "param_verification": codex_res.get("param_verification") or "",
+                                    "param_evidence": codex_res.get("param_evidence") or {},
+                                },
+                                evidence_ref=str(stop_ev),
+                                source="codex_cli_adapter",
+                            )
+                        elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                source="codex_cli_adapter",
+                            )
+                        else:
+                            if wt_bg and orchestrator is not None:
+                                await asyncio.to_thread(
+                                    orchestrator.cleanup_attempt_worktree,
+                                    repo_ref=repo_bg,
+                                    worktree_path=wt_bg,
+                                )
+                            fail_detail = str(
+                                (codex_res.get("launch") or {}).get("detail")
+                                or f"codex QA outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                            )
+                            engine.pause_qa_review(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                reason=fail_detail,
+                                source="codex_cli_adapter",
+                            )
+                    except (Exception, asyncio.CancelledError):
+                        try:
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg,
+                                dispatch_id=did_bg,
+                                source="codex_cli_adapter",
+                            )
+                        except Exception:
+                            pass
+
+                bg_tasks = getattr(r.app.state, "codex_bg_tasks", None)
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    r.app.state.codex_bg_tasks = bg_tasks
+                launch_started = True
+                bg_task = asyncio.create_task(_run_codex_qa_background())
+                bg_tasks.add(bg_task)
+                bg_task.add_done_callback(bg_tasks.discard)
+
+                result["attempt"] = engine.get_attempt(aid_bg)
+                result["codex_dispatch"] = {
+                    "outcome": "ACCEPTED_ASYNC",
+                    "dispatched": True,
+                    "entrypoint": entrypoint,
+                    "dispatch_mode": "qa_readonly",
+                    "task_id": tid_bg,
+                    "attempt_id": aid_bg,
+                    "dispatch_id": did_bg,
+                }
+                return JSONResponse(result, status_code=201)
+            except (Exception, asyncio.CancelledError) as exc:
+                if launch_started:
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="codex_cli_adapter",
+                    )
+                    raise
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                paused = engine.pause_qa_review(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"Codex QA unavailable: {exc}",
+                    source="codex_cli_adapter",
+                )
+                return JSONResponse(
+                    {
+                        "code": "QA_PAUSED",
+                        "detail": str(exc),
+                        "qa_status": "PAUSED",
+                        "attempt": paused["attempt"],
+                        "task": paused["task"],
+                    },
+                    status_code=503,
+                )
 
         if orchestrator is not None:
             task = engine.get_task(body.task_id)

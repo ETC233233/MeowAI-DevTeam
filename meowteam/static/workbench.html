@@ -25,16 +25,14 @@
       </form>
       <p id="password-login-error" class="muted" style="color:#dc2626;margin:0 0 10px;" hidden></p>
       <div id="unlock-guide" class="unlock-guide">
-        <strong>如何重新打开当前实例的链接：</strong>
+        <strong>如何重新打开当前工作台：</strong>
         <ul>
-          <li>脚本启动：双击 <code>Start-MeowAI.cmd</code>，会自动用新的引导链接打开浏览器。</li>
-          <li>命令/后台实例：查看当前运行实例的启动终端输出，或打开其本地状态目录中的最新链接文件（如 <code>fresh_preview_url.local.txt</code> 中的 <code>#bootstrap=...</code> 链接）。</li>
-          <li>注意：引导链接为一次性短期凭据，过期或已使用后请勿刷新旧链接，直接打开新链接即可。</li>
+          <li>直接输入你设置的本地密码登录（保持 8 小时有效）。</li>
+          <li>脚本启动：双击 <code>Start-MeowAI-1.0.cmd</code>，会自动拉起 8770 服务并打开工作台。</li>
         </ul>
       </div>
       <div class="unlock-actions">
         <button id="retry-auth" type="button" class="btn-primary">重新检查登录</button>
-        <a class="btn-subtle" href="/legacy">前往旧版页面</a>
       </div>
     </div>
   </section>
@@ -192,7 +190,6 @@
             </svg>
           </button>
           <span id="owner-role-chip" class="v2-owner-chip" title="当前已授权会话角色">Owner</span>
-          <a class="legacy-link tech-only" href="/legacy">旧版</a>
         </div>
       </header>
 
@@ -467,7 +464,7 @@
                   <p class="muted">Terminal-Bench 仅同版比较。项目通过率取最近 200 次有证据的验证，所有候选各满 5 次才参与排序。</p>
                   <div id="team-matrix"></div>
                 </details>
-                <label class="plan-session">本次目标会话 ID<input id="team-conversation" autocomplete="off" maxlength="128" placeholder="填写客户端会话 ID，不要填令牌"></label>
+                <label class="plan-session" id="team-conversation-wrap">本次目标会话 ID（Codex 自动执行可留空）<input id="team-conversation" autocomplete="off" maxlength="128" placeholder="Codex CLI 自动执行无需填写；仅桥接会话模式需要"></label>
               </section>
 
               <div class="stepper" id="v1-sel-stepper">
@@ -652,7 +649,7 @@
               <div class="filter-pills" role="tablist" aria-label="运行与审计子模块">
                 <button type="button" class="filter-pill" data-ops-tab="events" aria-pressed="true">事件与审计</button>
                 <button type="button" class="filter-pill" data-ops-tab="cockpit" aria-pressed="false">AI 会话舱</button>
-                <button type="button" class="filter-pill" data-ops-tab="bridge" aria-pressed="false">历史双桥</button>
+                <button type="button" class="filter-pill" data-ops-tab="bridge" aria-pressed="false" hidden>历史双桥</button>
               </div>
             </div>
 

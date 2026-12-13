@@ -236,6 +236,7 @@ def load_model_profiles(
             )
         if ds_id not in active:
             active = (*active, ds_id)
+    qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     if enable_codex_dispatch:
         codex_targets = ["gpt-6.2-sol"]
         if enable_flagship_models:
@@ -257,12 +258,15 @@ def load_model_profiles(
                                 "regression_test",
                                 "unit_test",
                                 "repo_scan",
+                                "qa_review",
                             )
                         )
                     ),
                 )
             if codex_id not in active:
                 active = (*active, codex_id)
+            if codex_id not in qa_routes:
+                qa_routes = (*qa_routes, codex_id)
     if enable_flagship_models:
         carbon_id = "gemini-carbon"
         if carbon_id in profiles:
@@ -285,7 +289,6 @@ def load_model_profiles(
             )
         if carbon_id not in active:
             active = (*active, carbon_id)
-    qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     return ModelProfilesRegistry(
         schema_version=str(raw["schema_version"]).strip(),
         phase=str(raw.get("phase") or "stage_1").strip(),

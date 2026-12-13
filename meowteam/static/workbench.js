@@ -276,18 +276,8 @@ function showReady(info) {
 
 async function loadBridgeSummaryForOverview() {
   if (!authed) return;
-  try {
-    const data = await api("/api/hub/tasks?limit=40");
-    if (!Array.isArray(data?.tasks)) throw new Error("历史任务数据不完整");
-    bridgeSummaryState = {
-      loaded: true,
-      complete: true,
-      error: "",
-      tasks: Array.isArray(data.tasks) ? data.tasks : [],
-    };
-  } catch {
-    bridgeSummaryState = { loaded: true, complete: true, error: "", tasks: [] };
-  }
+  // Gen-1/Gen-2 legacy dual-bridge queue is retired; V1 8770 engine is the sole active source.
+  bridgeSummaryState = { loaded: true, complete: true, error: "", tasks: [] };
   renderV2Pages();
 }
 
@@ -1459,6 +1449,8 @@ function showTeam(result) {
   const button = byId("v1-sel-dispatch-btn");
   button.textContent = result.stage === "qa" ? "预览独立复核" : "预览并派发执行";
   button.disabled = teamSubmitting || blocks.length > 0;
+  const convWrap = byId("team-conversation-wrap");
+  if (convWrap) convWrap.hidden = result.needs_conversation === false;
   const matrix = byId("team-matrix");
   matrix.replaceChildren();
   const row = (...cells) => {
@@ -1971,8 +1963,9 @@ byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
   const task = v1CachedTasks.find(t => t.task_id === teamTask);
   const { result } = preview;
   if (!task || result.blockers.length || result.runtime.length) return;
+  const needsConv = result.needs_conversation !== false;
   const conversation = byId("team-conversation").value.trim();
-  if (!conversation) return v1Notice("请填写本次执行或复核的目标会话 ID。", "warn");
+  if (needsConv && !conversation) return v1Notice("请填写本次执行或复核的目标会话 ID。", "warn");
   teamSubmitting = true;
   byId("team-preview").disabled = true;
   byId("v1-sel-dispatch-btn").disabled = true;
@@ -1987,24 +1980,35 @@ byId("v1-sel-dispatch-btn")?.addEventListener("click", async () => {
       badge:"真实派单确认", okLabel:"确认派发",
       rows:[["任务目标", task.objective], ["执行", NAMES[result.model] || result.model],
             ["独立复核", NAMES[result.reviewer] || result.reviewer], ["选择依据", result.reason],
-            ["目标会话", conversation], ["提交", qa ? result.sha : task.base_sha]],
+            ["执行入口", needsConv ? (conversation || "桥接会话") : "Codex CLI 异步自动执行"],
+            ["提交/目录", qa ? (result.sha || "—") : (task.base_sha || task.repo_ref || "只读任务")]],
       warning:"只派发本次操作，服务端将再次核验额度和权限。",
     });
     if (!ok) return;
     if (!currentPreview(preview) || teamTarget !== confirmedTarget ||
-        byId("team-conversation").value.trim() !== conversation) {
+        (needsConv && byId("team-conversation").value.trim() !== conversation)) {
       return v1Notice("任务、人选或目标会话已变化，请重新预览。", "warn");
     }
     // Selection is pinned; check_selection rechecks revision, member, QA SHA,
     // runtime and budget on the server. Never retry with a different member.
     invalidateTeamPreview("请在下一次派发前重新预览。");
+    const dispatchBody = {
+      task_id: task.task_id,
+      model,
+      selection,
+      ...(conversation ? { conversation_id: conversation } : {}),
+      ...(!needsConv ? { client_entrypoint: "codex_cli_exec" } : {}),
+      ...(qa ? { target_commit_sha: result.sha } : {}),
+    };
     const res = await api(qa ? "/api/v1/engine/qa/dispatch" : "/api/v1/engine/dispatch", {
       method:"POST", headers:{"Idempotency-Key":"ui-"+newUuid().replace(/-/g,"").slice(0,20)},
-      body:{task_id:task.task_id, model, conversation_id:conversation, selection,
-            ...(qa ? {target_commit_sha:result.sha} : {})}
+      body: dispatchBody,
     });
+    const codexOutcome = res.codex_dispatch?.outcome;
     const resultCode = res.deepseek_dispatch?.outcome;
-    if (resultCode && resultCode !== "COMPLETED") {
+    if (codexOutcome === "ACCEPTED_ASYNC") {
+      v1Notice("Codex 已在后台异步启动执行，完成后会自动回报到任务详情与时间线。");
+    } else if (resultCode && resultCode !== "COMPLETED") {
       const failed = resultCode === "FAILED_NOT_STARTED";
       v1Notice(failed ? "派发未启动，请核对派发记录。" : "派发结果待核对，请勿重复提交。", "warn");
     } else if (resultCode === "COMPLETED") {
@@ -3006,35 +3010,20 @@ function renderOverviewDashboard() {
   }
 
   const v1Ok = v1OverviewState.loaded;
-  const bridgeOk = bridgeSummaryState.loaded;
-  const bridgeComplete = bridgeOk && bridgeSummaryState.complete;
   const v1PendingMerge = v1Ok ? v1CachedTasks.filter(t => t.status === "VERIFIED") : [];
-  const bridgePending = bridgeOk
-    ? bridgeSummaryState.tasks.filter(t => ["pending_owner", "waiting_leader", "review", "accepted"].includes(t.status))
-    : [];
-  if (!v1Ok && !bridgeOk) {
-    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "未知", "V1 与旧桥审批来源均未就绪");
+  const bridgePending = [];
+  if (!v1Ok) {
+    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "总量未知", "V1 任务引擎尚未就绪");
     if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = "?";
-  } else if (v1Ok && bridgeComplete) {
-    const totalPending = v1PendingMerge.length + bridgePending.length;
+  } else {
+    const totalPending = v1PendingMerge.length;
     setKpi(
       "ov-kpi-approvals",
       "ov-kpi-approvals-sub",
       totalPending,
-      `待合并 ${v1PendingMerge.length} · 历史待决 ${bridgePending.length}`
+      totalPending ? `待批准合并 ${totalPending} 项` : "当前无待审批合并"
     );
     if (byId("nav-approvals-count")) byId("nav-approvals-count").textContent = String(totalPending);
-  } else {
-    // At least one approval source failed or returned partial_failure -> NEVER show full 0!
-    const knownSubtotal = (v1Ok ? v1PendingMerge.length : 0) + (bridgeOk ? bridgePending.length : 0);
-    const v1Part = v1Ok ? `待合并 ${v1PendingMerge.length}` : "合并状态未知";
-    const bridgePart = bridgeComplete
-      ? `历史待决 ${bridgePending.length}`
-      : (bridgeOk ? `旧桥部分待决 ${bridgePending.length}（数据不完整）` : "旧桥不可用（数据不完整）");
-    setKpi("ov-kpi-approvals", "ov-kpi-approvals-sub", "总量未知", `${v1Part} · ${bridgePart}`);
-    if (byId("nav-approvals-count")) {
-      byId("nav-approvals-count").textContent = knownSubtotal > 0 ? `${knownSubtotal}+` : "?";
-    }
   }
 
   const members = orgOverview.members.map(resolveMemberSnapshot);
@@ -3104,7 +3093,7 @@ function renderOverviewDashboard() {
       label, cls, () => switchWorkspaceView("bridge"));
   }
   if (!items.length) {
-    const empty = v1Ok && bridgeComplete ? "暂无待处理事项" : "数据不完整，待办总数未知";
+    const empty = v1Ok ? "暂无待处理事项" : "数据不完整，待办总数未知";
     items.push(el("li", empty, "muted empty-state"));
   }
   updateList(byId("ov-todo-list"), items.slice(0, 5));
@@ -3303,20 +3292,12 @@ function renderApprovalsPage() {
   const box = byId("approvals-pending-list");
   if (!box) return;
   const v1Ok = v1OverviewState.loaded;
-  const bridgeComplete = bridgeSummaryState.loaded && bridgeSummaryState.complete;
-  if (!v1Ok && !bridgeSummaryState.loaded) {
+  if (!v1Ok) {
     box.replaceChildren(el("p", "等待同步待审批队列（当前状态未知）…", "muted"));
     return;
   }
   const cards = [];
-  if (!v1Ok || !bridgeComplete) {
-    const missing = [];
-    if (!v1Ok) missing.push("V1 引擎");
-    if (!bridgeComplete) missing.push("旧桥审批队列");
-    const warn = el("div", `数据不完整：${missing.join("、")}暂不可用或部分离线，当前仅展示可用来源小计，不代表全量为 0。`, "guide-banner warn");
-    cards.push(warn);
-  }
-  for (const t of (v1Ok ? v1CachedTasks.filter(x => x.status === "VERIFIED") : [])) {
+  for (const t of v1CachedTasks.filter(x => x.status === "VERIFIED")) {
     const card = el("article", undefined, "v2-approval-card");
     const info = el("div");
     info.append(
