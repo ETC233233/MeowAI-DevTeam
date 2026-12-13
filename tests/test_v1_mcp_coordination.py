@@ -346,6 +346,40 @@ class V1McpCoordinationTests(unittest.TestCase):
         self.assertFalse(dest.exists())
         self.assertEqual(list(secret_dir.iterdir()), [])
 
+    def test_setup_mcp_bindings_sanitizes_stderr_on_errors_and_uncaught_exceptions(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        # 1) _toml_literal never echoes raw input value in ValueError
+        secret_path = r"C:\secret'token-xyz\path"
+        with self.assertRaises(ValueError) as ctx:
+            setup_mcp_bindings._toml_literal(secret_path)
+        self.assertNotIn("token-xyz", str(ctx.exception))
+        self.assertNotIn(secret_path, str(ctx.exception))
+
+        # 2) Top-level _run_cli catches unexpected exceptions without printing traceback or secret details
+        buf = io.StringIO()
+        with patch.object(
+            setup_mcp_bindings,
+            "main",
+            side_effect=RuntimeError("Bearer super-secret-owner-token http://127.0.0.1:8770/secret"),
+        ), redirect_stderr(buf):
+            rc = setup_mcp_bindings._run_cli([])
+        self.assertEqual(rc, 1)
+        err = buf.getvalue()
+        self.assertIn("setup_mcp_bindings failed (RuntimeError)", err)
+        self.assertNotIn("super-secret-owner-token", err)
+        self.assertNotIn("http://127.0.0.1:8770", err)
+        self.assertNotIn("Traceback", err)
+
+        # 3) Missing or unreadable owner token file never leaks file path in stderr
+        buf2 = io.StringIO()
+        missing = self.root / "private-owner-dir" / "owner_token.local.txt"
+        with redirect_stderr(buf2):
+            rc2 = setup_mcp_bindings._run_cli(["--owner-token-file", str(missing)])
+        self.assertEqual(rc2, 2)
+        self.assertNotIn("private-owner-dir", buf2.getvalue())
+
     def test_setup_mcp_bindings_generators_produce_valid_toml_and_absolute_paths(self) -> None:
         member = {
             "member_id": "codex-dev",

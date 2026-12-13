@@ -94,7 +94,13 @@ def _http_json(
     try:
         with opener.open(req, timeout=15.0) as resp:
             raw = resp.read(262_144).decode("utf-8", errors="replace")
-            return int(resp.status), (json.loads(raw) if raw.strip() else {})
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                raise RuntimeError("invalid_json_response") from None
+            if not isinstance(parsed, dict):
+                raise RuntimeError("invalid_json_response")
+            return int(resp.status), parsed
     except HTTPError as exc:
         raw = exc.read(65_536).decode("utf-8", errors="replace")
         try:
@@ -147,7 +153,7 @@ def _write_atomic(path: Path, text: str, *, secret: bool = False) -> None:
 
 def _toml_literal(val: str) -> str:
     if "'" in val or "\n" in val or "\r" in val:
-        raise ValueError(f"Unsupported character in TOML literal path/value: {val!r}")
+        raise ValueError("invalid_toml_literal_character")
     return f"'{val}'"
 
 
@@ -226,7 +232,7 @@ def _build_deepseek_yaml(py_exe: str, repo_root: Path, member: dict[str, str], t
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Issue 8770 MCP bindings and write --token-file configs.")
     default_state = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "MeowAI" / "live-1.0"
     parser.add_argument("--state-dir", type=Path, default=default_state)
@@ -235,7 +241,7 @@ def main() -> int:
     parser.add_argument("--ttl-seconds", type=float, default=604800.0, help="Binding TTL (max 7 days = 604800s)")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--python", default=sys.executable)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     state_dir = args.state_dir.resolve()
     repo_root = args.repo_root.resolve()
@@ -244,7 +250,11 @@ def main() -> int:
     if not owner_file.is_file():
         print("ERROR: Owner token file not found.", file=sys.stderr)
         return 2
-    owner_token = owner_file.read_text(encoding="utf-8").strip()
+    try:
+        owner_token = owner_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        print("ERROR: Owner token file unreadable.", file=sys.stderr)
+        return 2
     if not owner_token:
         print("ERROR: Owner token file is empty.", file=sys.stderr)
         return 2
@@ -339,5 +349,15 @@ def main() -> int:
     return 0
 
 
+def _run_cli(argv: list[str] | None = None) -> int:
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except Exception as exc:
+        print(f"ERROR: setup_mcp_bindings failed ({type(exc).__name__}).", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_cli())
