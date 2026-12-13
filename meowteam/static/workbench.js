@@ -562,7 +562,7 @@ async function loadClients(version) {
       const label = el("div", model.display_name.replace(" (Antigravity)", ""));
       const metaText = el("small", `${model.status} · 档位 ${model.default_effort}`);
       label.append(metaText);
-      const controls = el("div", "row-actions");
+      const controls = el("div", null, "row wrap");
       const efforts = Array.isArray(model.supported_efforts) && model.supported_efforts.length
         ? model.supported_efforts
         : [model.default_effort];
