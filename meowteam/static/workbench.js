@@ -345,8 +345,8 @@ function timeline(container, events, audit = false) {
 function renderPipeline(task, attempt, key, review) {
   let step = 0, hint = "选择模型并派单后，工作台会跟踪执行进度。";
   if (task.status === "MERGED") {
-    step = 4;
-    hint = "已记录合并审批。";
+    step = 5;
+    hint = "已完成合并审批。";
   } else if (task.status === "VERIFIED") {
     step = review.passed && !task.active_attempt_id ? 4 : 3;
     hint = review.rejected ? "独立复核未通过，请查看报告。" :

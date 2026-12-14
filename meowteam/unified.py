@@ -630,7 +630,7 @@ def build_hub(
 
     async def password_status(r: Request):
         configured = pw_file.is_file()
-        owner_ready = configured and password_record().get("owner_confirmation") is not False
+        owner_ready = configured and password_record().get("owner_confirmation") is True
         return JSONResponse({"configured": configured, "owner_ready": owner_ready,
                              "setup_requires_owner": bool(owner_token)}, headers={"Cache-Control": "no-store"})
 
@@ -640,7 +640,7 @@ def build_hub(
         if owner_setup:
             owner_only(*resolve_auth(r))
         if pw_file.is_file() and (
-            not owner_setup or password_record().get("owner_confirmation") is not False
+            not owner_setup or password_record().get("owner_confirmation") is True
         ):
             raise Problem(409, "本机工作台密码已设置，请直接输入密码登录")
         salt = secrets.token_bytes(16)
@@ -666,7 +666,7 @@ def build_hub(
         if not pw_file.is_file():
             raise Problem(404, "尚未设置本机工作台密码，请先设置密码")
         rec = password_record()
-        if owner_confirmation and rec.get("owner_confirmation") is False:
+        if owner_confirmation and rec.get("owner_confirmation") is not True:
             raise Problem(403, "首次启用 Owner 密码确认需使用 Owner 令牌设置密码")
         try:
             salt = bytes.fromhex(str(rec["salt_hex"]))
@@ -888,8 +888,9 @@ def build_hub(
     def confirm_owner(r: Request) -> None:
         password = r.headers.get("x-owner-password")
         if owner_token and password is not None and not r.headers.get("authorization"):
-            if r.cookies.get(COOKIE_NAME):
-                resolve_auth(r)  # Preserve CSRF and expiration checks for browser sessions.
+            _, sess = resolve_auth(r)
+            if sess is None:
+                raise Problem(401, "密码二次确认需要已登录的工作台会话")
             if r.headers.get("x-owner-password-encoding") == "percent-utf8":
                 try:
                     password = unquote(password, encoding="utf-8", errors="strict")

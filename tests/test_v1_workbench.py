@@ -168,17 +168,45 @@ class V1WorkbenchTests(unittest.TestCase):
         path = f"/api/v1/engine/tasks/{tid}/close"
         self.assertEqual(self.hub.post(path, headers=self._owner_headers(), json=command).status_code, 200)
 
-    def test_owner_password_header_without_cookie(self) -> None:
-        password = "local-fixture-password"
-        self.assertEqual(self.hub.post("/api/hub/session/password-setup", headers=self._owner_headers(),
-                                       json={"password": password}).status_code, 200)
+    def test_owner_password_header_requires_authenticated_session_and_rejects_legacy_password_record(self) -> None:
+        # B1: legacy password file without explicit owner_confirmation=True must NOT grant Owner confirmation
+        # and MUST allow upgrading via Owner Bearer password-setup.
+        pw_path = self.state / "workbench_password.local.json"
+        salt = b"\x01" * 16
+        legacy_pw = "legacy-pre-upgrade-pw"
+        pw_path.parent.mkdir(parents=True, exist_ok=True)
+        pw_path.write_text(json.dumps({
+            "salt_hex": salt.hex(),
+            "hash_hex": hashlib.scrypt(legacy_pw.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32).hex(),
+            "created_at": 1700000000,
+        }), encoding="utf-8")
+        status_before = self.hub.get("/api/hub/session/password-status").json()
+        self.assertTrue(status_before["configured"])
+        self.assertFalse(status_before["owner_ready"])
+        leader = self._login_session()
         engine = self.hub_app.state.v1_engine
-        tid = engine.create_task(actor="leader", objective="standalone password").get("task_id")
+        tid = engine.create_task(actor="leader", objective="legacy password upgrade")["task_id"]
+        close_path = f"/api/v1/engine/tasks/{tid}/close"
+        self.assertEqual(
+            self.hub.post(close_path, headers={**leader, "X-Owner-Password": legacy_pw},
+                          json={"close_reason": "legacy attempt"}).status_code,
+            403,
+        )
+        password = "local-fixture-password"
+        upgraded = self.hub.post("/api/hub/session/password-setup", headers=self._owner_headers(),
+                                 json={"password": password})
+        self.assertEqual(upgraded.status_code, 200, upgraded.text)
+        self.assertTrue(self.hub.get("/api/hub/session/password-status").json()["owner_ready"])
+
+        # B2: X-Owner-Password without an authenticated browser session cookie must be rejected (401).
         self.hub.cookies.clear()
-        response = self.hub.post(f"/api/v1/engine/tasks/{tid}/close",
-                                 headers={"Origin": ORIGIN, "X-Owner-Password": password},
-                                 json={"close_reason": "fixture"})
-        self.assertEqual(response.status_code, 200, response.text)
+        unauth = self.hub.post(close_path,
+                               headers={"Origin": ORIGIN, "X-Owner-Password": password},
+                               json={"close_reason": "fixture"})
+        self.assertEqual(unauth.status_code, 401, unauth.text)
+        # Standalone automation still works with Owner Bearer token.
+        bearer_ok = self.hub.post(close_path, headers=self._owner_headers(), json={"close_reason": "fixture"})
+        self.assertEqual(bearer_ok.status_code, 200, bearer_ok.text)
 
     def test_force_cancel_releases_each_supported_slot(self) -> None:
         leader = self._login_session()
@@ -219,10 +247,43 @@ class V1WorkbenchTests(unittest.TestCase):
                 expected = {
                     "DISPATCHING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
                     "RUNNING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
-                    "RECONCILING": ["attempt.reconciled_cancelled"],
+                    "RECONCILING": ["attempt.cancel_requested", "attempt.reconciled_cancelled"],
                     "SUBMITTED": ["attempt.cancel_requested", "attempt.cancelled"],
                 }
                 self.assertEqual(owner_events, expected[status])
+
+    def test_reconciling_cancel_respects_force_release_flag_and_attempt_lock(self) -> None:
+        engine = self.hub_app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        tid = engine.create_task(actor="leader", objective="reconciling cancel flag")["task_id"]
+        att = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="rec-cancel-01",
+                                      model="gemini-neon")["attempt"]
+        aid = att["attempt_id"]
+        engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id="rec-cancel-01", source="fixture")
+        path = f"/api/v1/engine/attempts/{aid}/cancel"
+        # B4: force_release=False marks cancel_requested without releasing the RECONCILING slot.
+        soft = self.hub.post(path, headers=self._owner_headers(), json={
+            "task_id": tid, "dispatch_id": "rec-cancel-01", "reason": "soft cancel", "force_release": False,
+        })
+        self.assertEqual(soft.status_code, 200, soft.text)
+        self.assertEqual(soft.json()["outcome"], "CANCEL_REQUESTED")
+        self.assertEqual(engine.get_attempt(aid)["status"], "RECONCILING")
+        self.assertTrue(engine.get_attempt(aid)["cancel_requested"])
+        self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
+        # B4: force_release=True acquires _attempt_lock before releasing RECONCILING.
+        lock_calls = []
+        orig_lock = engine._attempt_lock
+        def track_lock(attempt_id: str):
+            lock_calls.append(attempt_id)
+            return orig_lock(attempt_id)
+        with patch.object(engine, "_attempt_lock", side_effect=track_lock):
+            hard = self.hub.post(path, headers=self._owner_headers(), json={
+                "task_id": tid, "dispatch_id": "rec-cancel-01", "reason": "hard release", "force_release": True,
+            })
+        self.assertEqual(hard.status_code, 200, hard.text)
+        self.assertEqual(hard.json()["attempt"]["status"], "CANCELLED")
+        self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 0)
+        self.assertGreaterEqual(lock_calls.count(aid), 2)
 
     def test_execute_git_merge_checks_review_binding_clean_tree_and_ancestry(self) -> None:
         base = self._init_repo()
@@ -271,6 +332,16 @@ class V1WorkbenchTests(unittest.TestCase):
             self.assertEqual(self._git("rev-parse", "HEAD"), previous)
             self.assertFalse(engine.list_approvals(task_id=tid))
             self._git("switch", "fixture-main")
+            # B3: reason > 500 chars must fail 422 before moving Git HEAD.
+            too_long = post(reason="r" * 501)
+            self.assertEqual(too_long.status_code, 422)
+            self.assertEqual(self._git("rev-parse", "HEAD"), base)
+            # B3: if DB approve_merge fails unexpectedly after ff-only, Git HEAD rolls back cleanly.
+            with patch.object(engine, "approve_merge", side_effect=RuntimeError("db write failed")):
+                with self.assertRaises(RuntimeError):
+                    post()
+            self.assertEqual(self._git("rev-parse", "HEAD"), base)
+            self.assertEqual(engine.get_task(tid)["status"], "VERIFIED")
             merged = post()
         self.assertEqual(merged.status_code, 200, merged.text)
         self.assertEqual(self._git("rev-parse", "HEAD"), sha)

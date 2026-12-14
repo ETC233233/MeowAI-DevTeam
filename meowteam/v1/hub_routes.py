@@ -143,7 +143,7 @@ class V1ApproveMergeInput(StrictModel):
     evidence_ref: str = Field(min_length=1, max_length=500)
     merged_sha: str = Field(default="", max_length=64)
     execute_git_merge: bool = False
-    reason: ShortText = "Owner approved merge"
+    reason: str = Field(default="Owner approved merge", min_length=1, max_length=500)
 
 
 class V1CloseTaskInput(StrictModel):
@@ -1671,8 +1671,9 @@ def build_v1_engine_routes(
                 raise EngineError(409, "QA_REJECTED", "独立复核未通过")
             if not review["passed"]:
                 raise EngineError(409, "QA_REQUIRED", "当前候选提交尚未通过独立复核")
-            if not body.reason.strip():
-                raise EngineError(422, "INVALID_REQUEST", "请填写审批说明")
+            clean_reason = body.reason.strip()
+            if not clean_reason or len(clean_reason) > 500:
+                raise EngineError(422, "INVALID_REQUEST", "请填写 1-500 字的审批说明")
             repo = orchestrator.resolve_repo_path(task["repo_ref"]) if orchestrator else None
             if repo is None:
                 raise EngineError(409, "REPO_NOT_MAPPED", "任务没有可用的本地映射仓库")
@@ -1682,6 +1683,7 @@ def build_v1_engine_routes(
                 top = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
                 if Path(top).resolve() != repo.resolve():
                     raise EngineError(409, "REPO_NOT_MAPPED", "映射路径不是仓库根目录")
+                previous_head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
                 sha = manager.resolve_commit(repo, body.commit_sha)
                 if git(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
                        "--porcelain", "--untracked-files=all", "--ignore-submodules=none").stdout:
@@ -1695,11 +1697,18 @@ def build_v1_engine_routes(
                 raise EngineError(409, "GIT_MERGE_FAILED", "Git 快进操作失败，请核对本地仓库") from None
             if merged_sha != sha:
                 raise EngineError(409, "HEAD_CHANGED", "本地 HEAD 已改变，请核对仓库")
-            return engine.approve_merge(
-                actor="owner", task_id=task_id, attempt_id=body.attempt_id,
-                commit_sha=body.commit_sha, evidence_ref=body.evidence_ref,
-                merged_sha=merged_sha, reason=body.reason,
-            )
+            try:
+                return engine.approve_merge(
+                    actor="owner", task_id=task_id, attempt_id=body.attempt_id,
+                    commit_sha=body.commit_sha, evidence_ref=body.evidence_ref,
+                    merged_sha=merged_sha, reason=clean_reason,
+                )
+            except Exception:
+                try:
+                    git(repo, "-c", "core.fsmonitor=false", "reset", "--hard", "--quiet", previous_head)
+                except (WorktreeError, OSError, subprocess.SubprocessError):
+                    pass
+                raise
 
     async def approve_merge_endpoint(r: Request):
         require_owner(r)
@@ -1729,14 +1738,12 @@ def build_v1_engine_routes(
             attempt = engine.get_attempt(attempt_id)
             if attempt["task_id"] != body.task_id or attempt["dispatch_id"] != body.dispatch_id:
                 raise EngineError(404, "NOT_FOUND", "执行记录与任务或派单不匹配")
-            if attempt["status"] == "RECONCILING":
-                return resolve_cancel()
 
-        # request_cancel acquires the attempt lock before the engine lock.
+        # Always acquire attempt lock before engine lock (consistent with submit_codex_worktree / request_cancel).
         result = engine.request_cancel(actor="owner", task_id=body.task_id, reason=reason, **ids)
         if not body.force_release or result["outcome"] != "CANCEL_REQUESTED":
             return result
-        with engine._lock:
+        with engine._attempt_lock(attempt_id), engine._lock:
             attempt = engine.get_attempt(attempt_id)
             if attempt["status"] in ("DISPATCHING", "RUNNING"):
                 attempt = engine.hold_uncertain_dispatch(source="owner", **ids)
