@@ -147,10 +147,12 @@ def get_proposal(app, engine, task):
         return None
     lease = engine.get_leader_lease()
     if int(lease.get("epoch") or 0) > 0:
+        if not lease.get("active"):
+            return None
         prop_epoch = proposal.get("leader_epoch")
         if prop_epoch is None or int(prop_epoch) != int(lease["epoch"]):
             return None
-        if lease.get("active") and lease.get("holder_binding_id") and proposal.get("binding") != lease["holder_binding_id"]:
+        if lease.get("holder_binding_id") and proposal.get("binding") != lease["holder_binding_id"]:
             return None
     bindings = app.state.cockpit.active_mcp_bindings(now=engine._now(), binding_id=proposal["binding"])
     if not any(leader_member(app, b) for b in bindings):

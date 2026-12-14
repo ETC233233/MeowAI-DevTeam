@@ -550,6 +550,11 @@ function route(form, qa = false) {
   }};
 }
 
+function leaderEpochHeader() {
+  const ep = overview?.leader_lease?.epoch;
+  return ep > 0 ? {"X-Leader-Epoch": String(ep)} : {};
+}
+
 async function dispatch(t, {model, conversation, plan}) {
   if (dirty) throw new Error("请先保存任务修改");
   const input = {...plan, task_id:t.task_id};
@@ -570,7 +575,7 @@ async function dispatch(t, {model, conversation, plan}) {
     ...(preview.needs_conversation ? {conversation_id:conversation} : {client_entrypoint:"codex_cli_exec"}),
     ...(qa ? {target_commit_sha:preview.sha} : {})
   };
-  const result = await post(`${engine}/${qa ? "qa/" : ""}dispatch`, body, {"Idempotency-Key":`ui-${crypto.randomUUID()}`});
+  const result = await post(`${engine}/${qa ? "qa/" : ""}dispatch`, body, {"Idempotency-Key":`ui-${crypto.randomUUID()}`, ...leaderEpochHeader()});
   if (result.codex_dispatch?.outcome === "ACCEPTED_ASYNC") notify("Codex 已接受后台执行");
   else if (result.deepseek_dispatch?.outcome === "COMPLETED") notify("DeepSeek 已回报，请查看验证状态");
   else if (result.bridge_dispatch?.dispatch?.status === "ACCEPTED") notify("执行桥已接收");
@@ -590,7 +595,7 @@ submit("composer", async form => {
   if (code && (!base_sha || !overview.verify_commands.includes(verify_cmd_id))) {
     throw new Error("请在高级选项中核对基准 SHA 和验证命令");
   }
-  const t = await post(`${engine}/tasks`, {...data, base_sha, verify_cmd_id});
+  const t = await post(`${engine}/tasks`, {...data, base_sha, verify_cmd_id}, leaderEpochHeader());
   form.reset();
   fillComposerDefaults();
   updateRoute(form);

@@ -4149,6 +4149,8 @@ class V1ControlEngine:
         to_external_session_ref: str = "",
         require_new_session: bool = True,
         allow_standby_model: bool = False,
+        leader_binding_id: str | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Resume a READY handoff into a new session/attempt after re-checking gates and repo SHA."""
         if actor not in ("owner", "leader", "scheduler"):
@@ -4160,12 +4162,16 @@ class V1ControlEngine:
         if lease_seconds <= 0:
             raise EngineError(422, "INVALID_REQUEST", "lease_seconds must be positive")
 
-        now = self._now()
-        now_iso = _iso_from_ts(now)
         reject_info: tuple[int, str, str] | None = None
         task_id_for_audit: str | None = None
 
         with self._tx() as conn:
+            now = self._now()
+            now_iso = _iso_from_ts(now)
+            if actor == "leader":
+                self._verify_leader_fencing_tx(
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
+                )
             ho = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
             if ho is None:
                 raise EngineError(404, "NOT_FOUND", f"handoff not found: {handoff_id}")
@@ -5120,8 +5126,9 @@ class V1ControlEngine:
         from ..subscriptions import pool_pacing
 
         now = self._now()
-        lease = self.get_leader_lease()
         with self._lock:
+            lease_row = self._ensure_leader_lease_row(self._conn)
+            lease = self._lease_dict(lease_row, now)
             total_open_tasks = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('MERGED', 'CLOSED')"
@@ -5175,51 +5182,50 @@ class V1ControlEngine:
                 """
             ).fetchall()
             pools_raw = self.list_pool_states()
-
-        ready_for_merge: list[dict[str, Any]] = []
-        total_ready_for_merge = 0
-        for vrow in all_verified_rows:
-            vt = self._task_dict(vrow)
-            if self.review_constraints(vt).get("passed"):
-                total_ready_for_merge += 1
-                if len(ready_for_merge) < 8:
-                    ready_for_merge.append(
-                        {
-                            "task_id": vt["task_id"],
-                            "objective": self._sanitize_public_brief_text(vt["objective"], max_len=80),
-                            "verified_commit_sha": vt.get("verified_commit_sha") or "",
+            ready_for_merge: list[dict[str, Any]] = []
+            total_ready_for_merge = 0
+            for vrow in all_verified_rows:
+                vt = self._task_dict(vrow)
+                if self.review_constraints(vt).get("passed"):
+                    total_ready_for_merge += 1
+                    if len(ready_for_merge) < 8:
+                        ready_for_merge.append(
+                            {
+                                "task_id": vt["task_id"],
+                                "objective": self._sanitize_public_brief_text(vt["objective"], max_len=80),
+                                "verified_commit_sha": vt.get("verified_commit_sha") or "",
+                            }
+                        )
+            active_tasks: list[dict[str, Any]] = []
+            for row in task_rows:
+                t = self._task_dict(row)
+                rev = self.review_constraints(t)
+                active_att = None
+                if t.get("active_attempt_id"):
+                    arow = self._conn.execute(
+                        "SELECT attempt_id, model_id, effort, status FROM attempts WHERE attempt_id=?",
+                        (t["active_attempt_id"],),
+                    ).fetchone()
+                    if arow is not None:
+                        active_att = {
+                            "attempt_id": arow["attempt_id"],
+                            "model_id": arow["model_id"],
+                            "effort": arow["effort"],
+                            "status": arow["status"],
                         }
-                    )
-
-        active_tasks: list[dict[str, Any]] = []
-        for row in task_rows:
-            t = self._task_dict(row)
-            rev = self.review_constraints(t)
-            active_att = None
-            if t.get("active_attempt_id"):
-                try:
-                    a = self.get_attempt(t["active_attempt_id"])
-                    active_att = {
-                        "attempt_id": a["attempt_id"],
-                        "model_id": a["model_id"],
-                        "effort": a["effort"],
-                        "status": a["status"],
+                active_tasks.append(
+                    {
+                        "task_id": t["task_id"],
+                        "objective": self._sanitize_public_brief_text(t["objective"], max_len=80),
+                        "status": t["status"],
+                        "lane": t.get("lane", "L1_STANDARD"),
+                        "preapproved_reviewer": t.get("preapproved_reviewer_model", ""),
+                        "reworks": f"{t.get('auto_rework_count', 0)}/{t.get('max_auto_reworks', 0)}",
+                        "review_passed": bool(rev.get("passed")),
+                        "review_rejected": bool(rev.get("rejected")),
+                        "active_attempt": active_att,
                     }
-                except EngineError:
-                    active_att = None
-            active_tasks.append(
-                {
-                    "task_id": t["task_id"],
-                    "objective": self._sanitize_public_brief_text(t["objective"], max_len=80),
-                    "status": t["status"],
-                    "lane": t.get("lane", "L1_STANDARD"),
-                    "preapproved_reviewer": t.get("preapproved_reviewer_model", ""),
-                    "reworks": f"{t.get('auto_rework_count', 0)}/{t.get('max_auto_reworks', 0)}",
-                    "review_passed": bool(rev.get("passed")),
-                    "review_rejected": bool(rev.get("rejected")),
-                    "active_attempt": active_att,
-                }
-            )
+                )
 
         escalations = []
         for er in esc_rows:
@@ -5270,10 +5276,20 @@ class V1ControlEngine:
                 }
             )
 
+        public_lease = {
+            "epoch": lease["epoch"],
+            "active": lease["active"],
+            "expired": lease["expired"],
+            "holder_model_id": lease["holder_model_id"],
+            "holder_client_app": lease["holder_client_app"],
+            "expires_at": lease["expires_at"],
+            "standby_order": list(lease["standby_order"])[:6],
+            "handoff_note": self._sanitize_public_brief_text(lease["handoff_note"], max_len=160),
+        }
         brief = {
             "generated_at": _iso_from_ts(now),
             "degraded_scheduler_only": bool(lease["epoch"] > 0 and not lease["active"]),
-            "lease": lease,
+            "lease": public_lease,
             "summary": {
                 "open_or_active_tasks": total_open_tasks,
                 "ready_for_merge": total_ready_for_merge,
@@ -5286,9 +5302,9 @@ class V1ControlEngine:
             "active_tasks": active_tasks,
             "escalations": escalations,
             "recent_decisions": recent_decisions,
-            "pools": pools_brief,
+            "pools": pools_brief[:8],
         }
-        # Enforce hard <1500 token (~4500 char) budget even under heavy task volume
+        # Enforce hard <1500 token (~4500 char) budget even under heavy task/pool volume
         max_chars = 4500
         while len(json.dumps(brief, ensure_ascii=False)) > max_chars:
             if brief["recent_decisions"]:
@@ -5299,6 +5315,12 @@ class V1ControlEngine:
                 brief["active_tasks"].pop()
             elif brief["ready_for_merge"]:
                 brief["ready_for_merge"].pop()
+            elif brief["pools"]:
+                brief["pools"].pop()
+            elif brief["lease"]["handoff_note"]:
+                brief["lease"]["handoff_note"] = ""
+            elif brief["lease"]["standby_order"]:
+                brief["lease"]["standby_order"].pop()
             else:
                 break
         return brief
@@ -5307,15 +5329,16 @@ class V1ControlEngine:
         """Compute accurate post-task metrics over the MOST RECENT N attempts per model and (model, effort)."""
         safe_limit = max(1, min(int(limit_attempts), 2000))
         with self._lock:
-            # Fetch MOST RECENT N attempts (DESC), then reverse to chronological order for task sequence analysis!
+            # Fetch MOST RECENT N attempts with deterministic tie-breaker (created_at DESC, rowid DESC),
+            # then reverse to chronological order for task sequence analysis!
             att_rows = list(
                 reversed(
                     self._conn.execute(
                         """
-                        SELECT attempt_id, task_id, model_id, effort, status, failure_reason,
+                        SELECT rowid AS _rowid, attempt_id, task_id, model_id, effort, status, failure_reason,
                                commit_sha, created_at, updated_at
                         FROM attempts
-                        ORDER BY created_at DESC
+                        ORDER BY created_at DESC, rowid DESC
                         LIMIT ?
                         """,
                         (safe_limit,),
@@ -5335,6 +5358,29 @@ class V1ControlEngine:
                     "WHERE event_type IN ('client.submitted', 'client.failed') AND attempt_id IS NOT NULL"
                 ).fetchall()
             }
+            # Identify (task_id, model_id) pairs that already had an earlier non-QA dev attempt BEFORE this window
+            # so a rework attempt at the window boundary is NEVER miscounted as a first-pass attempt!
+            prior_dev_keys: set[tuple[str, str]] = set()
+            if att_rows:
+                min_ts = str(att_rows[0]["created_at"] or "")
+                min_rid = int(att_rows[0]["_rowid"])
+                window_task_ids = sorted({str(r["task_id"]) for r in att_rows})
+                marks = ",".join("?" for _ in window_task_ids)
+                for pr in self._conn.execute(
+                    f"""
+                    SELECT attempt_id, task_id, model_id, status, failure_reason
+                    FROM attempts
+                    WHERE task_id IN ({marks})
+                      AND (created_at < ? OR (created_at = ? AND rowid < ?))
+                    """,
+                    (*window_task_ids, min_ts, min_ts, min_rid),
+                ).fetchall():
+                    paid = str(pr["attempt_id"])
+                    if paid in qa_ids:
+                        continue
+                    if str(pr["status"] or "") == "CANCELLED" and str(pr["failure_reason"] or "") == "readonly_completed_slot_released":
+                        continue
+                    prior_dev_keys.add((str(pr["task_id"]), str(pr["model_id"] or "unknown")))
 
         def _parse_ts(raw: str | None) -> float | None:
             if not raw:
@@ -5408,6 +5454,9 @@ class V1ControlEngine:
                     eb["silent_failures"] += 1
 
                 key = (tid, mid)
+                if key in prior_dev_keys:
+                    # Initial attempt fell outside the recent window; never miscount this rework as first_dev_tasks!
+                    continue
                 if key not in dev_seq:
                     if st in ("VERIFIED", "FAILED", "RECONCILING"):
                         dev_seq[key] = {"initial_effort": eff, "reworked": False}

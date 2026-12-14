@@ -2938,12 +2938,11 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200)
 
     async def handoff_resume_endpoint(r: Request):
-        _, sess = require_control_auth(r)
+        _, sess, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "handoff resume 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1HandoffResumeInput)
-        actor = sess.role if sess is not None else "owner"
         if engine.direct_reader is not None:
             model = body.model or engine.get_handoff(r.path_params["handoff_id"])["requested_model"]
             await engine.refresh_for_dispatch(model or "")
@@ -2961,6 +2960,8 @@ def build_v1_engine_routes(
             to_session_id=body.to_session_id,
             to_external_session_ref=body.to_external_session_ref,
             require_new_session=body.require_new_session,
+            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
+            leader_epoch=claimed_epoch,
         )
         status_code = 200 if res.get("outcome") == "ALREADY_ACCEPTED" else 201
         return JSONResponse(res, status_code=status_code)

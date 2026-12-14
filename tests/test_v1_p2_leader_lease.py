@@ -732,6 +732,7 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             self.assertEqual(brief_worker.status_code, 403, brief_worker.text)
 
             # B4: Secret/thinking redaction + exact COUNT(*) summary + hard <= 4500 char cap under 28 open tasks
+            # AND minimized public lease (no raw holder_binding_id / holder_session_id)
             for i in range(28):
                 engine.create_task(
                     actor="owner",
@@ -748,6 +749,8 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             self.assertEqual(brief_ok.status_code, 200, brief_ok.text)
             bjson = brief_ok.json()
             btext = json.dumps(bjson, ensure_ascii=False)
+            self.assertNotIn("holder_binding_id", bjson["lease"])
+            self.assertNotIn("holder_session_id", bjson["lease"])
             self.assertGreaterEqual(bjson["summary"]["open_or_active_tasks"], 29)
             self.assertLessEqual(len(btext), 4500)
             self.assertNotIn("sk-secret1234567890", btext)
@@ -757,6 +760,51 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             self.assertNotIn("secret chain", btext)
             self.assertNotIn("<think>", btext)
             self.assertNotIn("<thought>", btext)
+
+            # Sol R2 residual 1 & 2: handoff_resume rejects browser leader without lease,
+            # AND natural lease expiry immediately invalidates team.proposed; browser session can acquire when vacant + pass X-Leader-Epoch!
+            r_ho_block = browser_client.post(
+                "/api/v1/engine/handoffs/nonexistent-ho/resume",
+                headers={**browser_hdr, "Idempotency-Key": "r2-ho-block-01"},
+                json={"confirmed_repo_sha": self.base_sha, "model": "gpt-6.2-sol"},
+            )
+            self.assertEqual((r_ho_block.status_code, r_ho_block.json()["code"]), (409, "STALE_LEADER_EPOCH"))
+
+            # Leader A proposes at epoch=4, then clock advances past 120s TTL -> proposal MUST be invalidated!
+            p4 = client.post(
+                "/api/v1/engine/team/propose",
+                headers={**hdr_a, "X-Leader-Epoch": "4"},
+                json={
+                    "task_id": tid,
+                    "kind": "bugfix",
+                    "model": "gpt-6.2-sol",
+                    "reviewer": "gemini-hydrogen",
+                    "reason": "Epoch 4 before natural expiry",
+                },
+            )
+            self.assertEqual(p4.status_code, 201, p4.text)
+            self.assertIsNotNone(get_proposal(app, engine, engine.get_task(tid)))
+            self.now += 200.0
+            self.assertIsNone(get_proposal(app, engine, engine.get_task(tid)))
+
+            # Browser session acquires now-expired lease -> epoch=5 -> succeeds creating task with X-Leader-Epoch: 5!
+            web_acq = browser_client.post(
+                "/api/v1/engine/leader/lease/acquire",
+                headers=browser_hdr,
+                json={"ttl_seconds": 120.0},
+            )
+            self.assertEqual(web_acq.status_code, 200, web_acq.text)
+            self.assertEqual(web_acq.json()["lease"]["epoch"], 5)
+            web_task = browser_client.post(
+                "/api/v1/engine/tasks",
+                headers={**browser_hdr, "X-Leader-Epoch": "5"},
+                json={"objective": "Browser holder valid epoch task"},
+            )
+            self.assertEqual(web_task.status_code, 201, web_task.text)
+
+            # Verify workbench.js sends X-Leader-Epoch
+            wb_js = client.get("/workbench.js").text
+            self.assertIn("X-Leader-Epoch", wb_js)
 
         # B5: Metrics accuracy: MOST RECENT window, cross-effort rework attribution (rework_rate <= 1.0),
         # and silent_failures excludes explicit client.failed + RECONCILING!
@@ -866,6 +914,13 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
         self.assertEqual(recent_sol["failed_count"], 1)
         self.assertEqual(recent_sol["reconciling_count"], 1)
         self.assertEqual(recent_sol["silent_failure_rate"], 0.5)
+
+        # Window boundary guard (limit=3 excludes a1 so rework a2(high) is at start of window):
+        # a2 MUST NOT be miscounted as a first_pass_task for 'high'!
+        boundary_m = m_engine.get_model_metrics(limit_attempts=3)
+        boundary_by_eff = {(r["model_id"], r["effort"]): r for r in boundary_m["by_model_effort"]}
+        self.assertEqual(boundary_by_eff[("gpt-6.2-sol", "high")]["verified_count"], 1)
+        self.assertIsNone(boundary_by_eff[("gpt-6.2-sol", "high")]["first_pass_rate"])
 
 
 if __name__ == "__main__":
