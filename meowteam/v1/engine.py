@@ -1078,7 +1078,7 @@ class V1ControlEngine:
                     "(e.source='codex_cli_adapter' AND a.pool_id='work_codex' "
                     "AND a.client_entrypoint='codex_cli_exec') AS managed_codex, "
                     "(e.source='deepseek_adapter' AND a.pool_id='deepseek' "
-                    "AND a.client_entrypoint='deepseek_harness_headless') AS managed_deepseek FROM events e "
+                    "AND a.client_entrypoint IN ('deepseek_harness_headless', 'deepseek_harness_desktop')) AS managed_deepseek FROM events e "
                     "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
                     "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
                     "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
@@ -1365,6 +1365,7 @@ class V1ControlEngine:
         override_id: str | None = None,
         session_id: str | None = None,
         conversation_id: str | None = None,
+        client_entrypoint: str = "",
         leader_binding_id: str | None = None,
         leader_epoch: int | None = None,
     ) -> dict[str, Any]:
@@ -1556,7 +1557,11 @@ class V1ControlEngine:
                                 now_iso,
                                 "codex_cli_exec"
                                 if profile.pool == "work_codex"
-                                else ("deepseek_harness_headless" if profile.pool == "deepseek" else ""),
+                                else (
+                                    (client_entrypoint.strip() or "deepseek_harness_headless")
+                                    if profile.pool == "deepseek"
+                                    else ""
+                                ),
                             ),
                         )
                         conn.execute(
@@ -2238,8 +2243,11 @@ class V1ControlEngine:
     def _verify_deepseek_qa_report(
         self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
     ) -> dict[str, Any]:
-        if att["pool_id"] != "deepseek" or att["client_entrypoint"] != "deepseek_harness_headless":
-            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed DeepSeek headless")
+        if att["pool_id"] != "deepseek" or att["client_entrypoint"] not in (
+            "deepseek_harness_headless",
+            "deepseek_harness_desktop",
+        ):
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed DeepSeek")
         if candidate and candidate["model_id"] == att["model_id"]:
             raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer must differ from the original executor")
         if (not candidate or candidate["active_attempt_id"] != att["attempt_id"] or att["cancel_requested"]

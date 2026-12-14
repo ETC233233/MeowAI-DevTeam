@@ -1165,6 +1165,9 @@ def build_hub(
                 org.close()
             v1_engine.close()
 
+    from .v1.desktop_fusion import DesktopFusionBroker
+    desktop_fusion = DesktopFusionBroker(clock=v1_engine._clock)
+
     v1_routes = build_v1_engine_routes(
         v1_engine,
         subscription_view=subscription_view,
@@ -1176,6 +1179,7 @@ def build_hub(
         deepseek_adapter=resolved_dsh_adapter,
         codex_adapter=resolved_codex_adapter,
         scheduler=v1_scheduler,
+        desktop_fusion=desktop_fusion,
     )
     cockpit_routes = build_cockpit_routes(
         cockpit,
@@ -1253,6 +1257,7 @@ def build_hub(
     app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
     app.state.deepseek_adapter = resolved_dsh_adapter
     app.state.codex_adapter = resolved_codex_adapter
+    app.state.desktop_fusion = desktop_fusion
     app.add_middleware(BaseHTTPMiddleware, dispatch=guard)
     return app
 

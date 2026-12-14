@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -277,6 +278,97 @@ class V1LeaderStandbyOrderInput(StrictModel):
     standby_order: list[str] = Field(min_length=1, max_length=10)
 
 
+class V1DesktopHeartbeatInput(StrictModel):
+    plugin_version: str = Field(default="1.0", max_length=64)
+    capabilities: list[str] = Field(default_factory=list, max_length=20)
+    active_sessions: list[str] = Field(default_factory=list, max_length=20)
+
+
+class V1DesktopAckInput(StrictModel):
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    external_session_id: str = Field(min_length=1, max_length=128)
+    selected_provider: str = Field(default="", max_length=64)
+    selected_model: str = Field(default="", max_length=128)
+    selected_effort: str = Field(default="", max_length=32)
+
+
+class V1DesktopCompleteInput(StrictModel):
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    external_session_id: str = Field(default="", max_length=128)
+    outcome: str = Field(default="COMPLETED", max_length=32)
+    final_message: str = Field(default="", max_length=60000)
+    error_detail: str = Field(default="", max_length=1000)
+    selected_provider: str = Field(default="", max_length=64)
+    selected_model: str = Field(default="", max_length=128)
+    selected_effort: str = Field(default="", max_length=32)
+    delivered_commit_sha: str = Field(default="", max_length=64)
+
+
+def _reserve_deepseek_desktop_budget(
+    *,
+    adapter,
+    task_id: str,
+    attempt_id: str,
+    dispatch_id: str,
+    model_id: str,
+    effort: str,
+    workspace_path: str,
+    permission_preset: str,
+    override_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Enforce cash-pool BudgetGate preflight + atomic reservation before enqueueing a desktop job.
+
+    Returns `(blocked_gate_or_None, reservation_id, claim_receipt)`.
+    """
+    if adapter is None:
+        return None, "", ""
+    gate = adapter.check_cash_pool_gate(
+        task_id=task_id,
+        execution_id=dispatch_id,
+        attempt_id=attempt_id,
+        allow_v1_override_id=override_id,
+    )
+    if not gate.get("allowed"):
+        return gate, "", ""
+    if adapter.budget_gate is None:
+        return None, "", ""
+    launch_digest = hashlib.sha256(
+        json.dumps(
+            ["deepseek_harness_desktop", task_id, attempt_id, dispatch_id, model_id, effort, workspace_path, permission_preset],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    resv = adapter.budget_gate.reserve(
+        launch_digest=launch_digest,
+        assignee="deepseek",
+        model=model_id,
+        execution_id=dispatch_id,
+    )
+    if not resv.get("allow"):
+        return {
+            "allowed": False,
+            "gate": "budget_gate",
+            "code": str(resv.get("code") or "QUOTA_UNKNOWN"),
+            "reason": str(resv.get("reason") or "DeepSeek cash-pool reservation denied"),
+        }, "", ""
+    reservation_id = str(resv.get("reservation_id") or "")
+    claim = adapter.budget_gate.consume_launch(
+        reservation_id,
+        execution_id=dispatch_id,
+        model=model_id,
+        launch_digest=launch_digest,
+    )
+    if not claim.get("allow"):
+        adapter.budget_gate.release(reservation_id, reason="desktop_launch_claim_denied")
+        return {
+            "allowed": False,
+            "gate": "budget_gate",
+            "code": str(claim.get("code") or "RESERVATION_CLAIM_DENIED"),
+            "reason": str(claim.get("reason") or "DeepSeek reservation claim denied"),
+        }, "", ""
+    return None, reservation_id, str(claim.get("receipt") or "")
+
+
 def _mask_api_key(key: str) -> str:
     clean = key.strip()
     if len(clean) < 8:
@@ -425,6 +517,8 @@ def build_scheduler_dispatchers(
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
+        active_desktop_fusion = getattr(state, "desktop_fusion", None)
+        ds_desktop_online = bool(active_desktop_fusion is not None and active_desktop_fusion.is_online("deepseek_harness"))
         def _codex_ready(adapter) -> bool:
             return (
                 adapter is not None
@@ -434,13 +528,14 @@ def build_scheduler_dispatchers(
 
         if is_codex_qa and not _codex_ready(active_codex_adapter):
             return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex CLI 执行器未就绪（未占槽）"}
-        if is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+        if is_deepseek_qa and not ds_desktop_online and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
             return {
                 "escalated": True,
                 "code": "EXECUTION_ADMISSION_REQUIRED",
-                "detail": "DeepSeek Headless 执行器未启用或尚未完成账户核验，无法自动拉起复核（未占槽）",
+                "detail": "DeepSeek 桌面原生插件未在线且 Headless 执行器未就绪，无法自动拉起复核（未占槽）",
             }
 
+        qa_entrypoint = "deepseek_harness_desktop" if (is_deepseek_qa and ds_desktop_online) else ""
         result = engine.dispatch_qa_review(
             actor="scheduler",
             task_id=task["task_id"],
@@ -449,6 +544,7 @@ def build_scheduler_dispatchers(
             model=reviewer_model,
             effort=reviewer_effort,
             lease_seconds=900.0,
+            client_entrypoint=qa_entrypoint,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return result
@@ -492,6 +588,19 @@ def build_scheduler_dispatchers(
                     requested_model=attempt["model_id"],
                     requested_effort=resolved_effort,
                 )
+            elif ds_desktop_online:
+                blocked_gate, resv_id, claim_rcpt = await asyncio.to_thread(
+                    _reserve_deepseek_desktop_budget,
+                    adapter=active_dsh_adapter,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    model_id=attempt["model_id"],
+                    effort=resolved_effort,
+                    workspace_path=resolved_workspace,
+                    permission_preset="read-only",
+                )
+                pre_gate = {"allowed": True} if blocked_gate is None else blocked_gate
             else:
                 pre_gate = await asyncio.to_thread(
                     active_dsh_adapter.check_cash_pool_gate,
@@ -523,6 +632,36 @@ def build_scheduler_dispatchers(
                 f"上下文：{task.get('context') or ''}\n"
                 f"验收标准：\n{criteria_lines}"
             ).strip()
+            if is_deepseek_qa and ds_desktop_online:
+                verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
+                qa_prompt = (
+                    f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                    "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                    "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                    "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                    "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                    f"```json\n{verdict_example}\n```"
+                )
+                active_desktop_fusion.enqueue_job(
+                    client_app="deepseek_harness",
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    mode="qa_readonly",
+                    title=f"[MeowAI QA] {str(task.get('objective') or task['task_id'])[:64]}",
+                    prompt=qa_prompt,
+                    worktree_path=resolved_workspace,
+                    model_id=attempt["model_id"],
+                    effort=resolved_effort,
+                    permission_preset="read-only",
+                    timeout_ms=600_000,
+                    repo_ref=str(task.get("repo_ref") or ""),
+                    target_commit_sha=target_sha,
+                    reservation_id=resv_id,
+                    claim_receipt=claim_rcpt,
+                )
+                launch_started = True
+                return {"outcome": "ACCEPTED_ASYNC", "entrypoint": "deepseek_harness_desktop", "attempt": engine.get_attempt(attempt["attempt_id"])}
             tid_bg = task["task_id"]
             aid_bg = attempt["attempt_id"]
             did_bg = attempt["dispatch_id"]
@@ -684,21 +823,27 @@ def build_scheduler_dispatchers(
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
+        active_desktop_fusion = getattr(state, "desktop_fusion", None)
+        ds_desktop_online = bool(active_desktop_fusion is not None and active_desktop_fusion.is_online("deepseek_harness"))
         if is_codex and (
             active_codex_adapter is None
             or getattr(active_codex_adapter, "_runner", None) is None
             or not getattr(active_codex_adapter, "codex_exe", "")
         ):
             return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex CLI 执行器未就绪（未占槽）"}
-        if is_deepseek and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+        if is_deepseek and not ds_desktop_online and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
             return {
                 "escalated": True,
                 "code": "EXECUTION_ADMISSION_REQUIRED",
-                "detail": "DeepSeek Headless 执行器未启用或尚未完成账户核验，无法自动返工（未占槽）",
+                "detail": "DeepSeek 桌面原生插件未在线且 Headless 执行器未就绪，无法自动返工（未占槽）",
             }
 
-        default_ep = "codex_cli_exec" if is_codex else "deepseek_harness_headless"
-        entrypoint = str(dev_attempt.get("client_entrypoint") or default_ep)
+        default_ep = (
+            "codex_cli_exec"
+            if is_codex
+            else ("deepseek_harness_desktop" if ds_desktop_online else "deepseek_harness_headless")
+        )
+        entrypoint = default_ep if (is_deepseek and ds_desktop_online) else str(dev_attempt.get("client_entrypoint") or default_ep)
         result = engine.dispatch_attempt(
             actor="scheduler",
             task_id=task["task_id"],
@@ -746,6 +891,23 @@ def build_scheduler_dispatchers(
                     requested_model=attempt["model_id"],
                     requested_effort=next_effort,
                 )
+            elif ds_desktop_online:
+                is_ro_rework = not str(task.get("verify_cmd_id") or "").strip()
+                has_wr_rework = bool(
+                    not is_ro_rework and prepared_wt_path and wt_info is not None and str(task.get("base_sha") or "").strip()
+                )
+                blocked_gate, rw_resv_id, rw_claim_rcpt = await asyncio.to_thread(
+                    _reserve_deepseek_desktop_budget,
+                    adapter=active_dsh_adapter,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    model_id=attempt["model_id"],
+                    effort=next_effort,
+                    workspace_path=resolved_workspace,
+                    permission_preset="workspace-write" if has_wr_rework else "read-only",
+                )
+                pre_gate = {"allowed": True} if blocked_gate is None else blocked_gate
             else:
                 pre_gate = await asyncio.to_thread(
                     active_dsh_adapter.check_cash_pool_gate,
@@ -803,6 +965,29 @@ def build_scheduler_dispatchers(
                 engine.ensure_codex_write_lease(
                     task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
                 )
+
+            if is_deepseek and ds_desktop_online:
+                active_desktop_fusion.enqueue_job(
+                    client_app="deepseek_harness",
+                    task_id=tid_bg,
+                    attempt_id=aid_bg,
+                    dispatch_id=did_bg,
+                    mode="write" if has_isolated_write_ws else "readonly",
+                    title=f"[MeowAI 返工#{rework_index}] {str(task.get('objective') or tid_bg)[:60]}",
+                    prompt=prompt,
+                    worktree_path=resolved_workspace,
+                    model_id=model_bg,
+                    effort=next_effort,
+                    permission_preset=sandbox_bg,
+                    timeout_ms=int(timeout_bg * 1000),
+                    repo_ref=repo_bg,
+                    repo_path=str(wt_info["repo_path"]) if wt_info is not None else "",
+                    base_sha=str(wt_info["base_sha"]) if wt_info is not None else str(task.get("base_sha") or ""),
+                    reservation_id=rw_resv_id,
+                    claim_receipt=rw_claim_rcpt,
+                )
+                launch_started = True
+                return {"outcome": "ACCEPTED_ASYNC", "entrypoint": "deepseek_harness_desktop", "attempt": engine.get_attempt(aid_bg)}
 
             def _submit_managed_worktree() -> str:
                 if not has_isolated_write_ws or wt_info is None or wt_bg is None:
@@ -964,6 +1149,7 @@ def build_v1_engine_routes(
     deepseek_adapter=None,
     codex_adapter=None,
     scheduler: PipelineScheduler | None = None,
+    desktop_fusion=None,
 ) -> list[Route]:
     def require_owner(r: Request) -> None:
         if confirm_owner is not None:
@@ -1113,6 +1299,11 @@ def build_v1_engine_routes(
                 },
                 "client_capabilities": engine.get_client_capabilities(),
                 "leader_lease": engine.get_leader_lease(),
+                "desktop_fusion": (
+                    (getattr(r.app.state, "desktop_fusion", None) or desktop_fusion).status_snapshot()
+                    if (getattr(r.app.state, "desktop_fusion", None) or desktop_fusion) is not None
+                    else {"heartbeat_ttl_seconds": 45.0, "clients": {}}
+                ),
             }
         )
 
@@ -1188,6 +1379,16 @@ def build_v1_engine_routes(
         if target and target.pool == "deepseek" and body.workspace_path:
             if engine.get_task(body.task_id).get("repo_ref"):
                 raise Problem(403, "仓库任务只能使用服务端为本次执行准备的工作区")
+        active_desktop_fusion = getattr(r.app.state, "desktop_fusion", None) or desktop_fusion
+        requested_ep = (body.client_entrypoint or "").strip()
+        use_ds_desktop = bool(
+            target is not None
+            and target.pool == "deepseek"
+            and active_desktop_fusion is not None
+            and active_desktop_fusion.is_online("deepseek_harness")
+            and requested_ep in ("", "deepseek_harness_desktop")
+        )
+        effective_client_ep = "deepseek_harness_desktop" if use_ds_desktop else body.client_entrypoint
         result = engine.dispatch_attempt(
             actor=actor,
             task_id=body.task_id,
@@ -1198,7 +1399,7 @@ def build_v1_engine_routes(
             lease_seconds=body.lease_seconds,
             override_id=body.override_id,
             session_id=body.session_id,
-            client_entrypoint=body.client_entrypoint,
+            client_entrypoint=effective_client_ep,
             task_kind=body.selection.kind if body.selection else None,
             leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
@@ -1210,11 +1411,11 @@ def build_v1_engine_routes(
         attempt_model = str(attempt.get("model_id") or "")
         prof = engine.profiles.get(attempt_model)
         is_deepseek = (prof is not None and prof.pool == "deepseek") or (
-            body.client_entrypoint or ""
+            effective_client_ep or ""
         ).strip().startswith("deepseek_harness_")
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
 
-        if is_deepseek and active_dsh_adapter is None:
+        if is_deepseek and not use_ds_desktop and active_dsh_adapter is None:
             engine.fail_attempt(
                 attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
                 reason="managed DeepSeek adapter unavailable", source="orchestrator",
@@ -1293,11 +1494,11 @@ def build_v1_engine_routes(
                         prompt += "\n\nIndependent QA findings for the previous candidate:\n" + json.dumps(
                             feedback, ensure_ascii=False,
                         )
-                entrypoint = (body.client_entrypoint or "").strip() or "deepseek_harness_headless"
+                entrypoint = (effective_client_ep or "").strip() or "deepseek_harness_headless"
                 resolved_effort = (
                     body.effort
                     if entrypoint == "deepseek_harness_webhook"
-                    else (attempt.get("effort") or body.effort)
+                    else (attempt.get("effort") or body.effort or "low")
                 )
                 perm_mode = "workspace-write" if has_isolated_write_ws else "read-only"
                 dsh_timeout = 600.0 if has_isolated_write_ws else 120.0
@@ -1308,6 +1509,82 @@ def build_v1_engine_routes(
                         dispatch_id=attempt["dispatch_id"],
                         minimum_seconds=dsh_timeout + 300.0,
                     )
+
+                if use_ds_desktop and active_desktop_fusion is not None:
+                    blocked_gate, resv_id, claim_rcpt = await asyncio.to_thread(
+                        _reserve_deepseek_desktop_budget,
+                        adapter=active_dsh_adapter,
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        model_id=attempt["model_id"],
+                        effort=str(resolved_effort or "low"),
+                        workspace_path=resolved_workspace,
+                        permission_preset=perm_mode,
+                        override_id=body.override_id,
+                    )
+                    if blocked_gate is not None:
+                        if prepared_wt_path and orchestrator is not None:
+                            await asyncio.to_thread(
+                                orchestrator.cleanup_attempt_worktree,
+                                repo_ref=str(task.get("repo_ref") or ""),
+                                worktree_path=prepared_wt_path,
+                            )
+                        gate_code = str(blocked_gate.get("code") or "QUOTA_UNKNOWN")
+                        gate_reason = str(blocked_gate.get("reason") or "DeepSeek desktop gate blocked launch")
+                        engine.fail_attempt(
+                            attempt_id=attempt["attempt_id"],
+                            dispatch_id=attempt["dispatch_id"],
+                            reason=f"deepseek gate blocked: {gate_code}: {gate_reason}",
+                            source="deepseek_adapter",
+                        )
+                        status_code = (
+                            403
+                            if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
+                            else 409
+                        )
+                        return JSONResponse(
+                            {
+                                "code": gate_code,
+                                "detail": gate_reason,
+                                "attempt": engine.get_attempt(attempt["attempt_id"]),
+                                "deepseek_dispatch": {"outcome": "GATE_BLOCKED", "gate": blocked_gate},
+                            },
+                            status_code=status_code,
+                        )
+                    job = active_desktop_fusion.enqueue_job(
+                        client_app="deepseek_harness",
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        mode="write" if has_isolated_write_ws else "readonly",
+                        title=f"[MeowAI] {str(task.get('objective') or task['task_id'])[:64]}",
+                        prompt=prompt,
+                        worktree_path=resolved_workspace,
+                        model_id=attempt["model_id"],
+                        effort=str(resolved_effort or "low"),
+                        permission_preset=perm_mode,
+                        timeout_ms=int(dsh_timeout * 1000),
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        repo_path=str(wt_info["repo_path"]) if wt_info is not None else "",
+                        base_sha=str(wt_info["base_sha"]) if wt_info is not None else str(task.get("base_sha") or ""),
+                        reservation_id=resv_id,
+                        claim_receipt=claim_rcpt,
+                        override_id=body.override_id,
+                        resume_session_id=(body.conversation_id or ""),
+                    )
+                    launch_started = True
+                    result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                    result["deepseek_dispatch"] = {
+                        "outcome": "ACCEPTED_DESKTOP_FUSION",
+                        "dispatched": True,
+                        "entrypoint": "deepseek_harness_desktop",
+                        "desktop_binding_id": job["target_binding_id"],
+                        "task_id": task["task_id"],
+                        "attempt_id": attempt["attempt_id"],
+                        "dispatch_id": attempt["dispatch_id"],
+                    }
+                    return JSONResponse(result, status_code=201)
 
                 launch_started = True
                 dsh_res = await asyncio.to_thread(
@@ -1907,17 +2184,25 @@ def build_v1_engine_routes(
         ) or (body.client_entrypoint or "").strip() == "codex_cli_exec"
         pre_is_deepseek_qa = (
             pre_qa_profile is not None and pre_qa_profile.pool == "deepseek"
-        ) or (body.client_entrypoint or "").strip() == "deepseek_harness_headless"
+        ) or (body.client_entrypoint or "").strip() in ("deepseek_harness_headless", "deepseek_harness_desktop")
         active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
+        active_desktop_fusion = getattr(r.app.state, "desktop_fusion", None) or desktop_fusion
+        req_qa_ep = (body.client_entrypoint or "").strip()
+        use_ds_desktop_qa = bool(
+            pre_is_deepseek_qa
+            and active_desktop_fusion is not None
+            and active_desktop_fusion.is_online("deepseek_harness")
+            and req_qa_ep in ("", "deepseek_harness_desktop")
+        )
         if pre_is_codex_qa and (
             active_codex_adapter is None
             or getattr(active_codex_adapter, "_runner", None) is None
             or not getattr(active_codex_adapter, "codex_exe", "")
         ):
             raise Problem(503, "Codex 独立复核需要启用已就绪的 CodexCliAdapter 与本机 codex 可执行文件")
-        if pre_is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
-            raise Problem(503, "DeepSeek 独立复核需要启用已核验账户的 DeepSeek Headless 执行器")
+        if pre_is_deepseek_qa and not use_ds_desktop_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+            raise Problem(503, "DeepSeek 独立复核需要 DeepSeek 桌面原生插件在线或启用已核验账户的 Headless 执行器")
 
         effective_qa_lease = (
             max(float(body.lease_seconds), 900.0)
@@ -1936,6 +2221,7 @@ def build_v1_engine_routes(
             override_id=body.override_id,
             session_id=body.session_id,
             conversation_id=body.conversation_id,
+            client_entrypoint="deepseek_harness_desktop" if use_ds_desktop_qa else req_qa_ep,
             leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
         )
@@ -2012,13 +2298,28 @@ def build_v1_engine_routes(
                         status_code=422,
                     )
 
-                pre_gate = await asyncio.to_thread(
-                    active_dsh_adapter.check_cash_pool_gate,
-                    task_id=task["task_id"],
-                    execution_id=attempt["dispatch_id"],
-                    attempt_id=attempt["attempt_id"],
-                    allow_v1_override_id=body.override_id,
-                )
+                if use_ds_desktop_qa and active_desktop_fusion is not None:
+                    blocked_gate, qa_resv_id, qa_claim_rcpt = await asyncio.to_thread(
+                        _reserve_deepseek_desktop_budget,
+                        adapter=active_dsh_adapter,
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        model_id=attempt["model_id"],
+                        effort=str(attempt.get("effort") or body.effort or "medium").strip().lower(),
+                        workspace_path=resolved_workspace,
+                        permission_preset="read-only",
+                        override_id=body.override_id,
+                    )
+                    pre_gate = {"allowed": True} if blocked_gate is None else blocked_gate
+                else:
+                    pre_gate = await asyncio.to_thread(
+                        active_dsh_adapter.check_cash_pool_gate,
+                        task_id=task["task_id"],
+                        execution_id=attempt["dispatch_id"],
+                        attempt_id=attempt["attempt_id"],
+                        allow_v1_override_id=body.override_id,
+                    )
                 if not pre_gate.get("allowed"):
                     if prepared_wt_path and orchestrator is not None:
                         await asyncio.to_thread(
@@ -2057,6 +2358,47 @@ def build_v1_engine_routes(
                     f"验收标准：\n{criteria_lines}"
                 ).strip()
                 resolved_effort = str(attempt.get("effort") or body.effort or "medium").strip().lower()
+                if use_ds_desktop_qa and active_desktop_fusion is not None:
+                    verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
+                    qa_prompt = (
+                        f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                        "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                        "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                        "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                        "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                        f"```json\n{verdict_example}\n```"
+                    )
+                    job = active_desktop_fusion.enqueue_job(
+                        client_app="deepseek_harness",
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        mode="qa_readonly",
+                        title=f"[MeowAI QA] {str(task.get('objective') or task['task_id'])[:64]}",
+                        prompt=qa_prompt,
+                        worktree_path=resolved_workspace,
+                        model_id=attempt["model_id"],
+                        effort=resolved_effort,
+                        permission_preset="read-only",
+                        timeout_ms=600_000,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        target_commit_sha=target_sha,
+                        reservation_id=qa_resv_id,
+                        claim_receipt=qa_claim_rcpt,
+                        override_id=body.override_id,
+                    )
+                    launch_started = True
+                    result["attempt"] = engine.get_attempt(attempt["attempt_id"])
+                    result["deepseek_dispatch"] = {
+                        "outcome": "ACCEPTED_DESKTOP_FUSION",
+                        "dispatched": True,
+                        "entrypoint": "deepseek_harness_desktop",
+                        "desktop_binding_id": job["target_binding_id"],
+                        "task_id": task["task_id"],
+                        "attempt_id": attempt["attempt_id"],
+                        "dispatch_id": attempt["dispatch_id"],
+                    }
+                    return JSONResponse(result, status_code=201)
                 tid_bg = task["task_id"]
                 aid_bg = attempt["attempt_id"]
                 did_bg = attempt["dispatch_id"]
@@ -2758,6 +3100,8 @@ def build_v1_engine_routes(
 
         # Always acquire attempt lock before engine lock (consistent with submit_codex_worktree / request_cancel).
         result = engine.request_cancel(actor="owner", task_id=body.task_id, reason=reason, **ids)
+        if desktop_fusion is not None:
+            desktop_fusion.request_cancel(body.dispatch_id)
         if not body.force_release or result["outcome"] != "CANCEL_REQUESTED":
             return result
         with engine._attempt_lock(attempt_id), engine._lock:
@@ -2853,7 +3197,12 @@ def build_v1_engine_routes(
 
     async def client_capabilities_endpoint(r: Request):
         require_verified_read_auth(r)
-        return JSONResponse(engine.get_client_capabilities())
+        caps = engine.get_client_capabilities()
+        broker = getattr(r.app.state, "desktop_fusion", None) or desktop_fusion
+        caps["desktop_fusion"] = (
+            broker.status_snapshot() if broker is not None else {"heartbeat_ttl_seconds": 45.0, "clients": {}}
+        )
+        return JSONResponse(caps)
 
     async def param_evidence_endpoint(r: Request):
         token = writer_header(r)
@@ -3501,10 +3850,329 @@ def build_v1_engine_routes(
         limit = integer(r, "limit", 500, 1, 2000)
         return JSONResponse(engine.get_model_metrics(limit_attempts=limit), headers={"Cache-Control": "no-store"})
 
+    def _require_desktop_fusion_binding(r: Request) -> tuple[dict[str, Any], Any]:
+        binding = resolve_scoped_mcp_binding(r)
+        app_key = str(binding.get("client_app") or "").strip().lower()
+        if app_key not in ("deepseek_harness", "antigravity"):
+            raise Problem(403, f"客户端 {app_key or 'unknown'} 未开通桌面原生融合通道")
+        broker = getattr(r.app.state, "desktop_fusion", None) or desktop_fusion
+        if broker is None:
+            raise Problem(503, "桌面原生融合服务未初始化")
+        return binding, broker
+
+    async def desktop_status_endpoint(r: Request):
+        require_verified_read_auth(r)
+        broker = getattr(r.app.state, "desktop_fusion", None) or desktop_fusion
+        snap = broker.status_snapshot() if broker is not None else {"heartbeat_ttl_seconds": 45.0, "clients": {}}
+        return JSONResponse(snap, headers={"Cache-Control": "no-store"})
+
+    async def desktop_heartbeat_endpoint(r: Request):
+        binding, broker = _require_desktop_fusion_binding(r)
+        body = await payload(r, V1DesktopHeartbeatInput)
+        rec = broker.record_heartbeat(
+            client_app=binding["client_app"],
+            binding_id=binding["binding_id"],
+            plugin_version=body.plugin_version,
+            capabilities=body.capabilities,
+            active_sessions=body.active_sessions,
+            model_id=str(binding.get("model_id") or ""),
+            session_id=str(binding.get("session_id") or ""),
+        )
+        return JSONResponse({"ok": True, "client": rec}, headers={"Cache-Control": "no-store"})
+
+    async def desktop_queue_endpoint(r: Request):
+        binding, broker = _require_desktop_fusion_binding(r)
+        raw_wait = r.query_params.get("wait_seconds", "0")
+        try:
+            wait_s = max(0.0, min(float(raw_wait), 25.0))
+        except ValueError:
+            raise Problem(422, "wait_seconds 必须为数字")
+        res = await broker.poll_jobs(
+            client_app=binding["client_app"],
+            binding_id=binding["binding_id"],
+            wait_seconds=wait_s,
+        )
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    async def desktop_ack_endpoint(r: Request):
+        binding, broker = _require_desktop_fusion_binding(r)
+        body = await payload(r, V1DesktopAckInput)
+        job = broker.ack_job(
+            client_app=binding["client_app"],
+            binding_id=binding["binding_id"],
+            dispatch_id=body.dispatch_id,
+            external_session_id=body.external_session_id,
+        )
+        if job is None:
+            raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
+        engine.receive_client_report(
+            task_id=job["task_id"],
+            attempt_id=job["attempt_id"],
+            dispatch_id=job["dispatch_id"],
+            report_id=f"dsh-desktop-ack-{job['attempt_id']}",
+            event_type="PROGRESS",
+            payload={
+                "entrypoint": "deepseek_harness_desktop",
+                "external_session_id": body.external_session_id,
+                "selected_provider": body.selected_provider,
+                "selected_model": body.selected_model,
+                "selected_effort": body.selected_effort,
+                "execution_status": "desktop_session_started",
+            },
+            evidence_ref=f"dsh-desktop://{body.external_session_id}",
+            source="deepseek_adapter",
+        )
+        return JSONResponse({"ok": True, "dispatch_id": job["dispatch_id"], "external_session_id": body.external_session_id})
+
+    async def desktop_complete_endpoint(r: Request):
+        from .deepseek_adapter import extract_deepseek_param_evidence
+
+        binding, broker = _require_desktop_fusion_binding(r)
+        body = await payload(r, V1DesktopCompleteInput)
+        first, job = broker.mark_completed(
+            client_app=binding["client_app"],
+            binding_id=binding["binding_id"],
+            dispatch_id=body.dispatch_id,
+            external_session_id=body.external_session_id,
+        )
+        if job is None:
+            raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
+        if not first:
+            return JSONResponse({"ok": True, "outcome": "ALREADY_COMPLETED", "dispatch_id": job["dispatch_id"]})
+
+        tid = job["task_id"]
+        aid = job["attempt_id"]
+        did = job["dispatch_id"]
+        mode = job["mode"]
+        ext_sid = str(body.external_session_id or job.get("external_session_id") or "").strip()
+        outcome = str(body.outcome or "COMPLETED").strip().upper()
+        active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
+        sessions_dir = getattr(active_dsh_adapter, "sessions_dir", None) if active_dsh_adapter is not None else None
+
+        # 1. Extract real parameter & cost evidence from local session.v4.jsonl.zstd when present (ZERO raw reasoning!)
+        ev = (
+            await asyncio.to_thread(extract_deepseek_param_evidence, sessions_dir=sessions_dir, session_id=ext_sid)
+            if ext_sid
+            else {"evidence_found": False}
+        )
+        observed_cost = ev.get("observed_cost_cny") if isinstance(ev, dict) else None
+
+        # 2. Settle cash-pool BudgetGate reservation cleanly
+        resv_id = str(job.get("reservation_id") or "").strip()
+        if resv_id and active_dsh_adapter is not None and active_dsh_adapter.budget_gate is not None:
+            try:
+                if outcome == "FAILED_NOT_STARTED" and job.get("claim_receipt"):
+                    active_dsh_adapter.budget_gate.release(
+                        resv_id,
+                        unstarted_receipt=job["claim_receipt"],
+                        reason=body.error_detail or "desktop_not_started",
+                    )
+                else:
+                    active_dsh_adapter.budget_gate.commit(
+                        resv_id,
+                        actual_cost=float(observed_cost) if observed_cost is not None else 0.0,
+                    )
+            except Exception:
+                pass
+
+        # 3. Record verified parameter evidence & stop confirmation for managed DeepSeek checks
+        obs_model = str(ev.get("observed_model") or "") if ev.get("evidence_found") else str(body.selected_model or "")
+        obs_effort = str(ev.get("observed_effort") or "") if ev.get("evidence_found") else str(body.selected_effort or "")
+        obs_provider = str(ev.get("observed_provider") or "") if ev.get("evidence_found") else str(body.selected_provider or "deepseek-account")
+        param_ev_ref = (
+            str(ev.get("evidence_ref") or "")
+            if ev.get("evidence_found")
+            else (f"dsh-desktop://{ext_sid}#selectModel" if ext_sid else f"dsh-desktop://{aid}")
+        )
+        if obs_model:
+            try:
+                engine.record_attempt_param_evidence(
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    observed_model=obs_model,
+                    observed_effort=obs_effort or None,
+                    observed_provider=obs_provider,
+                    evidence_ref=param_ev_ref,
+                    source="deepseek_harness_adapter",
+                )
+            except EngineError:
+                pass
+
+        stop_ev = f"dsh-desktop-exit://{ext_sid or aid}#{outcome.lower()}"
+        try:
+            stop_cred = engine.issue_runner_stop_credential(
+                adapter_id="deepseek_harness_adapter",
+                task_id=tid,
+                attempt_id=aid,
+                dispatch_id=did,
+            )
+            engine.record_attempt_stop_confirmation(
+                attempt_id=aid,
+                dispatch_id=did,
+                client_state="STOPPED" if outcome == "COMPLETED" else "FAILED",
+                evidence_ref=stop_ev,
+                adapter_token=stop_cred["adapter_token"],
+            )
+        except EngineError:
+            pass
+
+        report_id = f"dsh-desktop-{aid}"
+        completion = {
+            "entrypoint": "deepseek_harness_desktop",
+            "external_session_id": ext_sid,
+            "outcome": outcome,
+            "final_message": body.final_message or "",
+            "error_detail": body.error_detail or "",
+        }
+        wt_path = str(job.get("worktree_path") or "").strip()
+        repo_ref = str(job.get("repo_ref") or "").strip()
+
+        if mode == "qa_readonly":
+            try:
+                if outcome == "COMPLETED":
+                    target_sha = str(job.get("target_commit_sha") or "").strip()
+                    try:
+                        verdict = parse_codex_qa_verdict(str(body.final_message or ""), target_sha)
+                        passed = verdict["verdict"] == "PASS"
+                        res = engine.receive_client_report(
+                            task_id=tid,
+                            attempt_id=aid,
+                            dispatch_id=did,
+                            report_id=report_id,
+                            event_type="QA_PASSED" if passed else "QA_FAILED",
+                            payload={
+                                **verdict,
+                                "verdict": "PASSED" if passed else "FAILED",
+                                **({} if passed else {"failure_kind": "candidate"}),
+                                "external_session_id": ext_sid,
+                                "entrypoint": "deepseek_harness_desktop",
+                            },
+                            commit_sha=verdict["checked_sha"],
+                            evidence_ref=stop_ev,
+                            source="deepseek_adapter",
+                            worktree_manager=orchestrator.worktree_manager if orchestrator else None,
+                        )
+                        return JSONResponse({"ok": True, "mode": mode, "result": res})
+                    except (ValueError, RecursionError, EngineError) as exc:
+                        reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
+                        engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
+                        engine.enqueue_pipeline_event(
+                            task_id=tid,
+                            attempt_id=aid,
+                            event_type="PIPELINE_ESCALATED",
+                            idempotency_key=f"escalate-desktop-qa-{aid}",
+                            payload={"code": "QA_VERDICT_INVALID", "stage": "auto_qa", "reason": reason[:300]},
+                        )
+                        return JSONResponse({"ok": False, "mode": mode, "code": "QA_VERDICT_INVALID", "detail": reason[:300]})
+                reason = body.error_detail or f"desktop QA outcome={outcome}"
+                engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
+                return JSONResponse({"ok": False, "mode": mode, "detail": reason[:300]})
+            finally:
+                if wt_path and orchestrator is not None and repo_ref:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
+                    )
+
+        if mode == "readonly":
+            if outcome == "COMPLETED":
+                engine.receive_client_report(
+                    task_id=tid,
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    report_id=report_id,
+                    event_type="PROGRESS",
+                    payload={**completion, "execution_status": "completed_readonly"},
+                    evidence_ref=stop_ev,
+                    source="deepseek_adapter",
+                )
+                engine.release_readonly_attempt(
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    evidence_ref=stop_ev,
+                    source="deepseek_adapter",
+                )
+                return JSONResponse({"ok": True, "mode": mode, "outcome": "COMPLETED_READONLY"})
+            engine.fail_attempt(
+                attempt_id=aid,
+                dispatch_id=did,
+                reason=body.error_detail or f"desktop readonly outcome={outcome}",
+                source="deepseek_adapter",
+            )
+            return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
+
+        # mode == "write"
+        if outcome != "COMPLETED":
+            if outcome == "FAILED_NOT_STARTED" and wt_path and orchestrator is not None and repo_ref:
+                await asyncio.to_thread(
+                    orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
+                )
+            engine.receive_client_report(
+                task_id=tid,
+                attempt_id=aid,
+                dispatch_id=did,
+                report_id=report_id,
+                event_type="FAILED",
+                payload={**completion, "reason": body.error_detail or f"desktop write outcome={outcome}"},
+                evidence_ref=stop_ev,
+                source="deepseek_adapter",
+            )
+            return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
+
+        def _submit_desktop_wt() -> str:
+            if orchestrator is None or not wt_path or not job.get("repo_path") or not job.get("base_sha"):
+                raise WorktreeError("WORKTREE_REQUIRED", "DeepSeek desktop write submission requires an isolated worktree")
+            return orchestrator.worktree_manager.submit_attempt_worktree(
+                repo_path=Path(job["repo_path"]),
+                worktree_path=wt_path,
+                base_sha=str(job["base_sha"]),
+            )
+
+        try:
+            submitted = await asyncio.to_thread(
+                engine.submit_deepseek_worktree,
+                task_id=tid,
+                attempt_id=aid,
+                dispatch_id=did,
+                report_id=report_id,
+                submit_fn=_submit_desktop_wt,
+                payload=completion,
+                evidence_ref=stop_ev,
+            )
+        except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
+                return JSONResponse({"ok": True, "mode": mode, "outcome": "ALREADY_SETTLED"})
+            engine.receive_client_report(
+                task_id=tid,
+                attempt_id=aid,
+                dispatch_id=did,
+                report_id=report_id,
+                event_type="FAILED",
+                payload={**completion, "reason": str(exc)[:500]},
+                evidence_ref=stop_ev,
+                source="deepseek_adapter",
+            )
+            return JSONResponse({"ok": False, "mode": mode, "detail": str(exc)[:300]})
+        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
+        if submitted.get("outcome") == "RECORDED" and (active_sched is None or not active_sched.is_running):
+            if orchestrator is not None:
+                await asyncio.to_thread(
+                    orchestrator.auto_verify_on_submitted,
+                    task_id=tid,
+                    attempt_id=aid,
+                    report_result={"status": submitted["outcome"], "attempt": submitted["attempt"]},
+                    event_type="SUBMITTED",
+                )
+        return JSONResponse({"ok": True, "mode": mode, "submitted": submitted})
+
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
         Route("/api/v1/engine/subscriptions", subscriptions_endpoint, methods=["GET"]),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/desktop/status", desktop_status_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/desktop/heartbeat", desktop_heartbeat_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/desktop/queue", desktop_queue_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/desktop/ack", desktop_ack_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/desktop/complete", desktop_complete_endpoint, methods=["POST"]),
         Route("/api/v1/engine/leader/lease", leader_lease_get_endpoint, methods=["GET"]),
         Route("/api/v1/engine/leader/lease/acquire", leader_lease_acquire_endpoint, methods=["POST"]),
         Route("/api/v1/engine/leader/lease/heartbeat", leader_lease_heartbeat_endpoint, methods=["POST"]),

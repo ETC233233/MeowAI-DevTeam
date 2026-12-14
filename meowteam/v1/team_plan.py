@@ -557,7 +557,7 @@ def _is_codex_target(engine, result) -> bool:
     return bool(profile and profile.pool in ("work_codex", "deepseek"))
 
 
-def runtime_blocks(engine, task, orchestrator, result, adapter=None, codex_adapter=None):
+def runtime_blocks(engine, task, orchestrator, result, adapter=None, codex_adapter=None, desktop_fusion=None):
     blocks = []
     target = result["reviewer" if result["stage"] == "qa" else "model"]
     profile = engine.profiles.get(target)
@@ -586,6 +586,16 @@ def runtime_blocks(engine, task, orchestrator, result, adapter=None, codex_adapt
     elif not orchestrator or not orchestrator.resolve_repo_path(task["repo_ref"]):
         blocks.append("此仓库未映射到本机工作区")
     if profile and profile.pool == "deepseek":
+        ds_desktop_online = bool(desktop_fusion is not None and desktop_fusion.is_online("deepseek_harness"))
+        if ds_desktop_online:
+            # Native desktop fusion uses the running desktop client's own account & sidebar;
+            # only keep hard cash-pool budget gate / route-enabled checks!
+            if adapter is not None:
+                for code in adapter.wake_blockers():
+                    if code in ("ROUTE_DISABLED", "BUDGET_GATE_REQUIRED"):
+                        blocks.append({"ROUTE_DISABLED": "DeepSeek 自动派单未启用",
+                                       "BUDGET_GATE_REQUIRED": "钱包预算门禁未接入"}.get(code, code))
+            return blocks
         if not adapter:
             blocks.append("尚未接入 DeepSeek 执行器")
         else:
@@ -628,6 +638,7 @@ def check_selection(request, engine, orchestrator, body, stage):
         result,
         getattr(request.app.state, "deepseek_adapter", None),
         getattr(request.app.state, "codex_adapter", None),
+        getattr(request.app.state, "desktop_fusion", None),
     )
     if blocks:
         raise Problem(409, "；".join(blocks))
@@ -647,6 +658,7 @@ def routes(engine, control, resolve, orchestrator):
             result,
             getattr(r.app.state, "deepseek_adapter", None),
             getattr(r.app.state, "codex_adapter", None),
+            getattr(r.app.state, "desktop_fusion", None),
         )
         result["needs_conversation"] = not _is_codex_target(engine, result)
         result["saved"] = latest(engine, task["task_id"], "team.saved")
