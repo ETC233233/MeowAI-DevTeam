@@ -169,6 +169,61 @@ class WorktreeManager:
         except (OSError, WorktreeError, subprocess.TimeoutExpired):
             return False
 
+    def submit_attempt_worktree(
+        self,
+        *,
+        repo_path: Path | str,
+        worktree_path: Path | str,
+        base_sha: str,
+    ) -> str:
+        """Commit changes in a host-prepared detached checkout and return its full SHA."""
+        repo = Path(repo_path).resolve()
+        assigned = Path(worktree_path)
+        with self._lock:
+            wt = assigned.resolve(strict=True)
+            if (wt != assigned or wt == repo or self.root not in wt.parents
+                    or not (wt / ".git").is_file() or not self._is_detached_checkout(repo, wt)):
+                raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "expected a managed detached worktree")
+
+            base = self.resolve_commit(repo, base_sha)
+            head = self.resolve_commit(wt, self._run_git(wt, "rev-parse", "HEAD").stdout.strip())
+            candidate = self.inspect_candidate_commit(
+                repo_path=repo, worktree_path=wt, base_sha=base, candidate_sha=head,
+            )
+            if not candidate.worktree_clean:
+                self._run_git(wt, "add", "--all", "--", ".")
+                staged = self._run_git(wt, "diff", "--cached", "--quiet", "--exit-code", "--", check=False)
+                net = self._run_git(wt, "diff", "--cached", "--quiet", "--exit-code", base, "--", check=False)
+                if staged.returncode == 1 and net.returncode == 1:
+                    self._run_git(
+                        wt, "-c", "user.name=MeowAI Codex Runner",
+                        "-c", "user.email=codex-runner@meowai.local",
+                        "commit", "--no-gpg-sign", "-m", "Submit Codex attempt",
+                    )
+                    head = self._run_git(wt, "rev-parse", "HEAD").stdout.strip()
+                    candidate = self.inspect_candidate_commit(
+                        repo_path=repo, worktree_path=wt, base_sha=base, candidate_sha=head,
+                    )
+                elif staged.returncode not in (0, 1) or net.returncode not in (0, 1):
+                    raise WorktreeError("GIT_COMMAND_FAILED", "could not inspect staged changes")
+                elif net.returncode == 0:
+                    raise WorktreeError("NO_CANDIDATE_CHANGES", "Codex produced no changes relative to the base")
+            if not candidate.has_commits_after_base or not candidate.changed_files:
+                raise WorktreeError("NO_CANDIDATE_CHANGES", "Codex produced no changes relative to the base")
+            if not candidate.worktree_clean:
+                raise WorktreeError("DIRTY_WORKTREE", "candidate checkout still has uncommitted changes")
+            return candidate.commit_sha
+
+    def _is_detached_checkout(self, repo: Path, wt: Path) -> bool:
+        repo_git = self._run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        wt_git = self._run_git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        top = self._run_git(wt, "rev-parse", "--show-toplevel").stdout.strip()
+        git_dir = Path(self._run_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()).resolve()
+        common = Path(repo_git).resolve()
+        return (Path(wt_git).resolve() == common and Path(top).resolve() == wt
+                and git_dir.parent == common / "worktrees"
+                and self._run_git(wt, "symbolic-ref", "-q", "HEAD", check=False).returncode == 1)
+
     def inspect_candidate_commit(
         self,
         *,

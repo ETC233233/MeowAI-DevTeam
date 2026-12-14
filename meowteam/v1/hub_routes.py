@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 import os
@@ -21,6 +22,7 @@ from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
 from .engine import EngineError, V1ControlEngine
+from .worktree import WorktreeError
 from . import team_plan
 from .quota_collector import (
     DEEPSEEK_API_KEY_ENV,
@@ -34,6 +36,36 @@ from .quota_collector import (
     wallet_query_status,
     fetch_deepseek_balance_http,
 )
+
+
+def parse_codex_qa_verdict(final_message: str, expected_sha: str) -> dict[str, Any]:
+    """Read a single terminal, fenced JSON verdict from the runner's final message."""
+    opening = re.findall(r"(?m)^[ \t]*`{3}json[ \t]*\r?$", final_message)
+    block = re.search(r"(?ms)^`{3}json[ \t]*\r?\n(.*?)\r?\n`{3}[ \t]*\Z", final_message.rstrip())
+    if len(opening) != 1 or block is None:
+        raise ValueError("QA requires one terminal fenced JSON verdict")
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("QA verdict contains duplicate JSON fields")
+            result[key] = value
+        return result
+
+    verdict = json.loads(block.group(1), object_pairs_hook=unique_fields)
+    if not isinstance(verdict, dict) or verdict.keys() != {"verdict", "checked_sha", "findings"}:
+        raise ValueError("QA verdict must contain verdict, checked_sha and findings")
+    if verdict["verdict"] not in ("PASS", "FAIL"):
+        raise ValueError("QA verdict must be PASS or FAIL")
+    if not re.fullmatch(r"[0-9a-f]{40}", expected_sha) or verdict["checked_sha"] != expected_sha:
+        raise ValueError("QA verdict SHA does not match the target")
+    findings = verdict["findings"]
+    if (not isinstance(findings, list)
+            or any(not isinstance(item, str) or not item.strip() for item in findings)
+            or (verdict["verdict"] == "FAIL" and not findings)):
+        raise ValueError("QA findings must be nonblank strings, with at least one finding for FAIL")
+    return verdict
 
 
 class V1TaskCreateInput(StrictModel):
@@ -846,10 +878,14 @@ def build_v1_engine_routes(
                 repo_bg = str(task.get("repo_ref") or "")
                 is_readonly_task = not str(task.get("verify_cmd_id") or "").strip()
                 has_isolated_write_ws = bool(
-                    str(task.get("base_sha") or "").strip()
-                    and resolved_workspace
-                    and os.path.normcase(os.path.abspath(resolved_workspace)) != os.path.normcase(os.path.abspath(repo_bg or "."))
+                    not is_readonly_task and wt_bg and str(task.get("base_sha") or "").strip()
                 )
+                if has_isolated_write_ws:
+                    feedback = engine.rework_feedback(tid_bg, aid_bg)
+                    if feedback:
+                        prompt += "\n\nIndependent QA findings for the previous candidate:\n" + json.dumps(
+                            feedback, ensure_ascii=False,
+                        )
                 sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
                 timeout_bg = 600.0 if has_isolated_write_ws else 300.0
 
@@ -870,7 +906,7 @@ def build_v1_engine_routes(
                             timeout_seconds=timeout_bg,
                         )
                         outcome = str(codex_res.get("outcome") or "")
-                        report_id = f"codex-{aid_bg}-{did_bg}"
+                        report_id = f"codex-{aid_bg}"
                         if outcome == "GATE_BLOCKED":
                             if wt_bg and orchestrator is not None:
                                 await asyncio.to_thread(
@@ -887,31 +923,54 @@ def build_v1_engine_routes(
                             )
                         elif outcome == "COMPLETED":
                             stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
-                            engine.receive_client_report(
-                                task_id=tid_bg,
-                                attempt_id=aid_bg,
-                                dispatch_id=did_bg,
-                                report_id=report_id,
-                                event_type="PROGRESS",
-                                payload={
-                                    "entrypoint": entrypoint,
-                                    "thread_id": codex_res.get("thread_id") or "",
-                                    "exit_code": codex_res.get("exit_code", 0),
-                                    "execution_status": "completed_readonly",
-                                    "final_message": codex_res.get("final_message") or "",
-                                    "param_verification": codex_res.get("param_verification") or "",
-                                    "param_evidence": codex_res.get("param_evidence") or {},
-                                },
-                                evidence_ref=str(stop_ev),
-                                source="codex_cli_adapter",
+                            completion = {
+                                "entrypoint": entrypoint,
+                                "thread_id": codex_res.get("thread_id") or "",
+                                "exit_code": codex_res.get("exit_code", 0),
+                                "final_message": codex_res.get("final_message") or "",
+                                "param_verification": codex_res.get("param_verification") or "",
+                                "param_evidence": codex_res.get("param_evidence") or {},
+                            }
+                            report_scope = dict(
+                                task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                                evidence_ref=str(stop_ev), source="codex_cli_adapter",
                             )
                             if is_readonly_task:
+                                engine.receive_client_report(
+                                    **report_scope, event_type="PROGRESS",
+                                    payload={**completion, "execution_status": "completed_readonly"},
+                                )
                                 engine.release_readonly_attempt(
                                     attempt_id=aid_bg,
                                     dispatch_id=did_bg,
                                     evidence_ref=str(stop_ev),
                                     source="codex_cli_adapter",
                                 )
+                            else:
+                                try:
+                                    if not has_isolated_write_ws:
+                                        raise WorktreeError("WORKTREE_REQUIRED", "Codex submission requires a managed worktree")
+                                    sha = await asyncio.to_thread(
+                                        orchestrator.worktree_manager.submit_attempt_worktree,
+                                        repo_path=wt_info["repo_path"], worktree_path=wt_bg,
+                                        base_sha=wt_info["base_sha"],
+                                    )
+                                    submitted = engine.receive_client_report(
+                                        **report_scope, event_type="SUBMITTED", commit_sha=sha, payload=completion,
+                                    )
+                                except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+                                    engine.receive_client_report(
+                                        **report_scope, event_type="FAILED",
+                                        payload={**completion, "reason": str(exc)[:500]},
+                                    )
+                                else:
+                                    if submitted["outcome"] == "RECORDED":
+                                        await asyncio.to_thread(
+                                            orchestrator.auto_verify_on_submitted,
+                                            task_id=tid_bg, attempt_id=aid_bg,
+                                            report_result={"status": submitted["outcome"], "attempt": submitted["attempt"]},
+                                            event_type="SUBMITTED",
+                                        )
                         elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
                             engine.hold_uncertain_dispatch(
                                 attempt_id=aid_bg,
@@ -1200,49 +1259,55 @@ def build_v1_engine_routes(
 
                 async def _run_codex_qa_background() -> None:
                     try:
+                        verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
                         codex_res = await asyncio.to_thread(
                             active_codex_adapter.trigger_attempt,
                             task_id=tid_bg,
                             attempt_id=aid_bg,
                             dispatch_id=did_bg,
-                            prompt=prompt,
+                            prompt=(
+                                f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                                "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                                "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                                "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                                "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                                f"```json\n{verdict_example}\n```"
+                            ),
                             workspace_path=resolved_workspace,
                             entrypoint=entrypoint,
                             model_id=model_bg,
                             effort=resolved_effort,
                             override_id=override_bg,
+                            sandbox_mode="read-only",
                             timeout_seconds=300.0,
                         )
                         outcome = str(codex_res.get("outcome") or "")
-                        report_id = f"codex-qa-{aid_bg}-{did_bg}"
+                        report_id = f"codex-qa-{aid_bg}"
                         if outcome == "COMPLETED":
                             stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
-                            engine.receive_client_report(
-                                task_id=tid_bg,
-                                attempt_id=aid_bg,
-                                dispatch_id=did_bg,
-                                report_id=report_id,
-                                event_type="PROGRESS",
-                                payload={
-                                    "entrypoint": entrypoint,
-                                    "dispatch_mode": "qa_readonly",
-                                    "target_commit_sha": target_sha,
-                                    "thread_id": codex_res.get("thread_id") or "",
-                                    "exit_code": codex_res.get("exit_code", 0),
-                                    "execution_status": "completed_qa_readonly",
-                                    "final_message": codex_res.get("final_message") or "",
-                                    "param_verification": codex_res.get("param_verification") or "",
-                                    "param_evidence": codex_res.get("param_evidence") or {},
-                                },
-                                evidence_ref=str(stop_ev),
-                                source="codex_cli_adapter",
-                            )
-                            engine.release_readonly_attempt(
-                                attempt_id=aid_bg,
-                                dispatch_id=did_bg,
-                                evidence_ref=str(stop_ev),
-                                source="codex_cli_adapter",
-                            )
+                            try:
+                                verdict = parse_codex_qa_verdict(str(codex_res.get("final_message") or ""), target_sha)
+                                passed = verdict["verdict"] == "PASS"
+                                engine.receive_client_report(
+                                    task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                                    event_type="QA_PASSED" if passed else "QA_FAILED",
+                                    payload={
+                                        **verdict,
+                                        "verdict": "PASSED" if passed else "FAILED",
+                                        **({} if passed else {"failure_kind": "candidate"}),
+                                        "thread_id": codex_res.get("thread_id") or "",
+                                    },
+                                    commit_sha=verdict["checked_sha"],
+                                    evidence_ref=str(stop_ev),
+                                    source="codex_cli_adapter",
+                                    worktree_manager=orchestrator.worktree_manager if orchestrator else None,
+                                )
+                            except (ValueError, RecursionError, EngineError) as exc:
+                                reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
+                                engine.pause_qa_review(
+                                    attempt_id=aid_bg, dispatch_id=did_bg,
+                                    reason=reason[:500], source="codex_cli_adapter",
+                                )
                         elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
                             engine.hold_uncertain_dispatch(
                                 attempt_id=aid_bg,

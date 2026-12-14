@@ -886,21 +886,27 @@ class V1ControlEngine:
                     "SELECT e.event_type,e.payload_summary, EXISTS (SELECT 1 FROM events b "
                     "WHERE b.task_id=e.task_id AND b.dispatch_id=e.dispatch_id AND b.attempt_id=e.attempt_id "
                     "AND b.session_id=e.session_id AND b.event_type='bridge.writer_bound' "
-                    "AND b.source=e.source AND e.source='antigravity-8766') AS trusted FROM events e "
+                    "AND b.source=e.source AND e.source='antigravity-8766') AS trusted, "
+                    "(e.source='codex_cli_adapter' AND a.pool_id='work_codex' "
+                    "AND a.client_entrypoint='codex_cli_exec') AS managed_codex FROM events e "
                     "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
                     "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
                     "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
                     (task["task_id"], task["verified_commit_sha"]),
                 ).fetchall()
-                for event, payload, trusted in rows:
+                for event, payload, trusted, managed_codex in rows:
                     if event == "qa.dispatched":
                         started, passed = True, False
                         continue
                     data = json.loads(payload)
-                    reviewed = data.get("model_verification", {}).get("reviewed_attempt_id")
+                    verification = data.get("model_verification", {})
+                    reviewed = verification.get("reviewed_attempt_id")
                     if reviewed == task["verified_attempt_id"]:
                         rejected |= event == "qa.failed"
-                        passed |= event == "qa.passed" and bool(trusted) and bool(data.get("writer"))
+                        passed |= event == "qa.passed" and (
+                            (bool(trusted) and bool(data.get("writer")))
+                            or (bool(managed_codex) and verification.get("managed_adapter") == "codex_cli_adapter")
+                        )
         return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
 
     def dispatch_attempt(
@@ -1149,7 +1155,7 @@ class V1ControlEngine:
         session_id: str | None = None,
         conversation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Dedicated independent QA review route (Hydrogen only; NEVER falls back to Neon or original executor)."""
+        """Dispatch a dedicated independent reviewer without falling back to the executor."""
         if actor not in ("owner", "leader", "scheduler"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized QA dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
             raise EngineError(403, "AUTH_FAILED", "无权派发独立 QA 复核")
@@ -1300,8 +1306,8 @@ class V1ControlEngine:
                                 attempt_id, task_id, session_id, dispatch_id, request_hash,
                                 pool_id, model_id, effort, status, cancel_requested,
                                 workspace_path, lease_expires_at, infra_heartbeat_at,
-                                commit_sha, override_id, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?, ?)
+                                commit_sha, override_id, created_at, updated_at, client_entrypoint
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHING', 0, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 attempt_id,
@@ -1319,6 +1325,7 @@ class V1ControlEngine:
                                 used_override_id,
                                 now_iso,
                                 now_iso,
+                                "codex_cli_exec" if profile.pool == "work_codex" else "",
                             ),
                         )
                         conn.execute(
@@ -1785,6 +1792,54 @@ class V1ControlEngine:
 
     # ------------------------------------------------- Client Reports (Max SUBMITTED)
 
+    def _verify_codex_qa_report(
+        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
+    ) -> dict[str, Any]:
+        if att["pool_id"] != "work_codex" or att["client_entrypoint"] != "codex_cli_exec":
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed Codex CLI")
+        if candidate and candidate["model_id"] == att["model_id"]:
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer must differ from the original executor")
+        if not candidate or candidate["active_attempt_id"] != att["attempt_id"] or att["cancel_requested"]:
+            raise EngineError(409, "INVALID_STATE", "managed Codex QA requires the active review of a verified candidate")
+        if not re.fullmatch(r"[0-9a-f]{40}", reported_sha) or not (
+            candidate["verified_commit_sha"] == reported_sha == expected_sha == body.get("checked_sha")
+        ):
+            raise EngineError(409, "QA_SHA_MISMATCH", "managed Codex QA must review the current verified SHA")
+        events = conn.execute(
+            "SELECT event_type,source,payload_summary FROM events "
+            "WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type IN ('qa.dispatched','attempt.params_verified','attempt.stop_confirmed') ORDER BY seq",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchall()
+        if not any(event["event_type"] == "qa.dispatched" for event in events):
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "managed Codex QA requires a QA dispatch")
+        runner_events = {
+            event["event_type"]: event
+            for event in events if event["source"] == "codex_cli_adapter"
+        }
+        params = runner_events.get("attempt.params_verified")
+        if (att["param_verification_status"] != "MATCHED" or not params
+                or json.loads(params["payload_summary"]).get("status") != "MATCHED"
+                or "attempt.stop_confirmed" not in runner_events):
+            raise EngineError(409, "QA_EVIDENCE_PENDING", "managed Codex QA requires matched parameters and confirmed exit")
+        findings = body.get("findings")
+        if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
+                or any(not isinstance(item, str) or not item.strip() for item in findings)
+                or (event_type == "QA_FAILED" and (not findings or body.get("failure_kind") != "candidate"))):
+            raise EngineError(409, "QA_INCONCLUSIVE", "managed Codex QA requires a structured verdict and candidate findings")
+        if (att["workspace_path"] or candidate["repo_ref"]) and (
+            not worktree_manager or not worktree_manager.review_matches(att["workspace_path"], reported_sha)
+        ):
+            raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed Codex QA requires a clean checkout of the verified SHA")
+        return {
+            "managed_adapter": "codex_cli_adapter",
+            "reviewed_attempt_id": candidate["attempt_id"],
+            "target_commit_sha": expected_sha,
+            "sha_matched": True,
+            "observed_model": att["observed_model"],
+            "observed_effort": att["observed_effort"],
+        }
+
     def receive_client_report(
         self,
         *,
@@ -1872,7 +1927,8 @@ class V1ControlEngine:
                         sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
                         if not sha:
                             reject_info = (422, "INVALID_REQUEST", "SUBMITTED report requires commit_sha")
-                        elif writer and (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                        elif (writer or source == "codex_cli_adapter") and (
+                            not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
                                          or sha == self._last_return(conn, task_id).get("invalidated_commit_sha")):
                             reject_info = (409, "INVALID_CANDIDATE", "须提交本次执行的新完整 SHA")
                         elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
@@ -1947,11 +2003,34 @@ class V1ControlEngine:
                                     else None
                                 )
                                 candidate = conn.execute(
-                                    "SELECT t.active_attempt_id,t.verified_commit_sha,a.attempt_id,a.model_id,"
+                                    "SELECT t.active_attempt_id,t.verified_commit_sha,t.repo_ref,a.attempt_id,a.model_id,"
                                     "s.external_session_ref FROM tasks t JOIN attempts a ON a.attempt_id=t.verified_attempt_id "
                                     "LEFT JOIN sessions s ON s.session_id=a.session_id WHERE t.task_id=?", (task_id,),
                                 ).fetchone()
-                                if candidate and (
+                                if source == "codex_cli_adapter":
+                                    try:
+                                        qa_model_verification = self._verify_codex_qa_report(
+                                            conn, att, candidate, ev_type, body, reported_sha,
+                                            expected_sha, worktree_manager,
+                                        )
+                                    except EngineError as exc:
+                                        reject_info = (exc.status, exc.code, exc.detail)
+                                    else:
+                                        passed = ev_type == "QA_PASSED"
+                                        reason = str(body.get("summary") or "qa_review_failed")
+                                        conn.execute(
+                                            "UPDATE attempts SET status=?, failure_reason=?, "
+                                            "evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=? "
+                                            "WHERE attempt_id=?",
+                                            ("VERIFIED" if passed else "FAILED", None if passed else reason[:500],
+                                             evidence_ref, now, now_iso, attempt_id),
+                                        )
+                                        conn.execute(
+                                            "UPDATE tasks SET active_attempt_id=NULL, updated_at=? "
+                                            "WHERE task_id=? AND active_attempt_id=?",
+                                            (now_iso, task_id, attempt_id),
+                                        )
+                                elif candidate and (
                                     not writer or not self._writer_binding(conn, self.get_attempt(candidate["attempt_id"]))
                                     or not srow or source != "antigravity-8766" or srow["adapter_id"] != source
                                     or not session_id or session_id != att["session_id"]
