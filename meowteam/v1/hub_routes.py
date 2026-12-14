@@ -1036,6 +1036,13 @@ def build_v1_engine_routes(
         bearer, sess, actor, _binding, _epoch = require_leader_or_control_with_binding(r)
         return bearer, sess, actor
 
+    def _effective_leader_binding_id(sess: Any, actor: str, binding: dict[str, Any] | None) -> str | None:
+        if binding is not None:
+            return binding["binding_id"]
+        if sess is not None and actor != "owner":
+            return f"web:{sess.session_id[:16]}"
+        return None
+
     def resolve_scoped_mcp_binding(r: Request) -> dict[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None or not bearer:
@@ -1115,7 +1122,7 @@ def build_v1_engine_routes(
             status_filter = r.query_params.get("status")
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"tasks": engine.list_tasks(status=status_filter, limit=limit)})
-        _, _, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
+        _, sess, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
         body = await payload(r, V1TaskCreateInput)
         task = engine.create_task(
             actor=actor,
@@ -1131,7 +1138,7 @@ def build_v1_engine_routes(
             max_auto_reworks=body.max_auto_reworks,
             in_scope_paths=body.in_scope_paths,
             out_of_scope_paths=body.out_of_scope_paths,
-            leader_binding_id=binding["binding_id"] if binding else None,
+            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
         )
         return JSONResponse(task, status_code=201)
@@ -1170,7 +1177,7 @@ def build_v1_engine_routes(
         )
 
     async def dispatch_endpoint(r: Request):
-        _, _, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
+        _, sess, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
@@ -1193,7 +1200,7 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             client_entrypoint=body.client_entrypoint,
             task_kind=body.selection.kind if body.selection else None,
-            leader_binding_id=binding["binding_id"] if binding else None,
+            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
@@ -1885,7 +1892,7 @@ def build_v1_engine_routes(
         return JSONResponse(result, status_code=201)
 
     async def qa_dispatch_endpoint(r: Request):
-        _, _, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
+        _, sess, actor, binding, claimed_epoch = require_leader_or_control_with_binding(r)
         idem_key = r.headers.get("idempotency-key", "")
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
@@ -1929,7 +1936,7 @@ def build_v1_engine_routes(
             override_id=body.override_id,
             session_id=body.session_id,
             conversation_id=body.conversation_id,
-            leader_binding_id=binding["binding_id"] if binding else None,
+            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
@@ -3357,36 +3364,74 @@ def build_v1_engine_routes(
         return JSONResponse(engine.get_leader_lease(), headers={"Cache-Control": "no-store"})
 
     async def leader_lease_acquire_endpoint(r: Request):
-        _, sess, actor, binding, _ = require_leader_or_control_with_binding(r)
         body = await payload(r, V1LeaderLeaseAcquireInput)
-        effective_actor = "owner" if (actor == "owner" or sess is not None) else "leader"
+        if body.force:
+            # Force takeover / manual leader switch strictly requires verified Owner auth (never plain browser leader cookie!)
+            require_owner(r)
+            res = engine.acquire_leader_lease(
+                actor="owner",
+                holder_binding_id=body.holder_binding_id,
+                holder_model_id=body.holder_model_id,
+                holder_client_app=body.holder_client_app,
+                holder_session_id=body.holder_session_id,
+                ttl_seconds=body.ttl_seconds,
+                force=True,
+                expected_epoch=body.expected_epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+
+        _, sess, actor, binding, _ = require_leader_or_control_with_binding(r)
         if binding is not None:
-            holder_bid = binding["binding_id"]
-            holder_model = str(binding.get("model_id") or body.holder_model_id)
-            holder_client = str(binding.get("client_app") or body.holder_client_app)
-            holder_sess = str(binding.get("session_id") or body.holder_session_id)
-        else:
-            holder_bid = body.holder_binding_id
-            holder_model = body.holder_model_id
-            holder_client = body.holder_client_app
-            holder_sess = body.holder_session_id
+            res = engine.acquire_leader_lease(
+                actor="leader",
+                holder_binding_id=binding["binding_id"],
+                holder_model_id=str(binding.get("model_id") or body.holder_model_id),
+                holder_client_app=str(binding.get("client_app") or body.holder_client_app),
+                holder_session_id=str(binding.get("session_id") or body.holder_session_id),
+                ttl_seconds=body.ttl_seconds,
+                force=False,
+                expected_epoch=body.expected_epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+        if actor == "owner" and sess is None:
+            res = engine.acquire_leader_lease(
+                actor="owner",
+                holder_binding_id=body.holder_binding_id,
+                holder_model_id=body.holder_model_id,
+                holder_client_app=body.holder_client_app,
+                holder_session_id=body.holder_session_id,
+                ttl_seconds=body.ttl_seconds,
+                force=False,
+                expected_epoch=body.expected_epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+        # Local browser session without Owner confirmation must bind its own verifiable session holder ID
+        sess_holder = f"web:{sess.session_id[:16]}"
         res = engine.acquire_leader_lease(
-            actor=effective_actor,
-            holder_binding_id=holder_bid,
-            holder_model_id=holder_model,
-            holder_client_app=holder_client,
-            holder_session_id=holder_sess,
+            actor="leader",
+            holder_binding_id=sess_holder,
+            holder_model_id=body.holder_model_id or "web_workbench",
+            holder_client_app="workbench",
+            holder_session_id=sess.session_id[:16],
             ttl_seconds=body.ttl_seconds,
-            force=body.force,
+            force=False,
             expected_epoch=body.expected_epoch,
             handoff_note=body.handoff_note,
         )
         return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def leader_lease_heartbeat_endpoint(r: Request):
-        _, _, _, binding, _ = require_leader_or_control_with_binding(r)
+        _, sess, actor, binding, _ = require_leader_or_control_with_binding(r)
         body = await payload(r, V1LeaderLeaseHeartbeatInput)
-        holder_bid = binding["binding_id"] if binding is not None else body.holder_binding_id
+        if binding is not None:
+            holder_bid = binding["binding_id"]
+        elif actor == "owner" and sess is None:
+            holder_bid = body.holder_binding_id
+        else:
+            holder_bid = f"web:{sess.session_id[:16]}"
         res = engine.heartbeat_leader_lease(
             holder_binding_id=holder_bid,
             epoch=body.epoch,
@@ -3397,11 +3442,35 @@ def build_v1_engine_routes(
     async def leader_lease_release_endpoint(r: Request):
         _, sess, actor, binding, _ = require_leader_or_control_with_binding(r)
         body = await payload(r, V1LeaderLeaseReleaseInput)
-        effective_actor = "owner" if (actor == "owner" or sess is not None) else "leader"
-        holder_bid = binding["binding_id"] if binding is not None else body.holder_binding_id
+        if binding is not None:
+            res = engine.release_leader_lease(
+                actor="leader",
+                holder_binding_id=binding["binding_id"],
+                epoch=body.epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+        if sess is not None and body.holder_binding_id and body.holder_binding_id != f"web:{sess.session_id[:16]}":
+            # Releasing another holder's lease strictly requires Owner confirmation!
+            require_owner(r)
+            res = engine.release_leader_lease(
+                actor="owner",
+                holder_binding_id=body.holder_binding_id,
+                epoch=body.epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
+        if actor == "owner" and sess is None:
+            res = engine.release_leader_lease(
+                actor="owner",
+                holder_binding_id=body.holder_binding_id,
+                epoch=body.epoch,
+                handoff_note=body.handoff_note,
+            )
+            return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
         res = engine.release_leader_lease(
-            actor=effective_actor,
-            holder_binding_id=holder_bid,
+            actor="leader",
+            holder_binding_id=f"web:{sess.session_id[:16]}",
             epoch=body.epoch,
             handoff_note=body.handoff_note,
         )
@@ -3414,7 +3483,8 @@ def build_v1_engine_routes(
         return JSONResponse(res, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def leader_brief_endpoint(r: Request):
-        require_verified_read_auth(r)
+        # Strictly restrict battle brief to Owner, local workbench, or Owner-bound Leader MCP (never arbitrary workers)
+        require_leader_or_control_auth(r)
         readings = None
         if subscription_view is not None:
             try:

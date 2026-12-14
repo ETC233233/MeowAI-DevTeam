@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -553,6 +555,317 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
                 self.assertIn("by_model", met_payload)
 
             asyncio.run(_exercise())
+
+    def test_r2_regression_blockers_b1_b2_b3_b4_b5(self) -> None:
+        """Regression tests for all 5 Sol R1 Blockers (B1..B5)."""
+        from meowteam.v1.team_plan import get_proposal
+
+        self.now = time.time()
+        boot_dir = self.root / "hub_r2_boot"
+        app = build_hub(
+            (),
+            state_dir=self.root / "hub_r2_reg",
+            bootstrap_dir=boot_dir,
+            owner_token=OWNER_TOKEN,
+            require_default_leader=False,
+            collector_secret=COLLECTOR_SECRET,
+            require_attested_quota=False,
+            repo_paths={"demo": self.repo_path},
+            enable_codex_dispatch=True,
+            enable_deepseek_dispatch=True,
+        )
+        engine = app.state.v1_engine
+        engine._clock = lambda: self.now
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=3600)
+        engine.set_pool_state(pool_id="work_codex", availability="AVAILABLE", max_slots=1, ttl_seconds=3600)
+
+        with TestClient(app, base_url=ORIGIN) as client:
+            bid_a, tok_a = self._bind_leader(
+                client, client_app="antigravity", model_id="gemini-neon", session_id="r2-leader-a"
+            )
+            bid_b, tok_b = self._bind_leader(
+                client, client_app="chatgpt", model_id="gpt-6.2-sol", session_id="r2-leader-b"
+            )
+            # Non-leader worker binding for B4 auth check
+            r_worker = client.post(
+                "/api/v1/cockpit/mcp/bindings",
+                headers=self._owner_headers(),
+                json={"client_app": "chatgpt", "model_id": "gpt-6.2-sol", "session_id": "r2-worker-1"},
+            )
+            self.assertEqual(r_worker.status_code, 201, r_worker.text)
+            tok_worker = r_worker.json()["mcp_token"]
+
+            hdr_a = {"Origin": ORIGIN, "Authorization": f"Bearer {tok_a}"}
+            hdr_b = {"Origin": ORIGIN, "Authorization": f"Bearer {tok_b}"}
+            hdr_worker = {"Origin": ORIGIN, "Authorization": f"Bearer {tok_worker}"}
+            # Mark Leader A active in cockpit so active_mcp_bindings() recognizes its proposal
+            hb_cockpit = client.post(
+                "/api/v1/cockpit/mcp/heartbeat",
+                headers=hdr_a,
+                json={"client_app": "antigravity", "model_id": "gemini-neon", "session_id": "r2-leader-a"},
+            )
+            self.assertEqual(hb_cockpit.status_code, 200, hb_cockpit.text)
+
+            # Mint a real local browser leader session cookie (role="leader", NOT owner) via OTP exchange for B1
+            otp_code = "p2-r2-leader-otp-0001"
+            (boot_dir / f"{hashlib.sha256(otp_code.encode('utf-8')).hexdigest()}.json").write_text(
+                json.dumps({"role": "leader", "expires_at": time.time() + 120}),
+                encoding="utf-8",
+            )
+            browser_client = TestClient(app, base_url=ORIGIN)
+            self.addCleanup(browser_client.close)
+            r_exch = browser_client.post("/api/hub/session/exchange", json={"code": otp_code}, headers={"Origin": ORIGIN})
+            self.assertEqual(r_exch.status_code, 200, r_exch.text)
+            browser_hdr = {"Origin": ORIGIN, "X-CSRF-Token": r_exch.json()["csrf_token"]}
+
+            # Leader A acquires epoch=1 with sensitive text in handoff_note (B4 sanitization check)
+            acq_a = client.post(
+                "/api/v1/engine/leader/lease/acquire",
+                headers=hdr_a,
+                json={
+                    "ttl_seconds": 120.0,
+                    "handoff_note": "<think>secret chain</think> key=sk-secret1234567890 Bearer tok99887766 ok",
+                },
+            )
+            self.assertEqual(acq_a.status_code, 200, acq_a.text)
+            self.assertEqual(acq_a.json()["lease"]["epoch"], 1)
+
+            # B1: Browser leader cookie CANNOT force takeover, CANNOT release Leader A's lease,
+            # and CANNOT create/dispatch tasks while Leader A holds epoch=1!
+            b1_force = browser_client.post(
+                "/api/v1/engine/leader/lease/acquire",
+                headers=browser_hdr,
+                json={"holder_binding_id": "hijack", "force": True, "ttl_seconds": 120.0},
+            )
+            self.assertEqual(b1_force.status_code, 403, b1_force.text)
+
+            b1_rel = browser_client.post(
+                "/api/v1/engine/leader/lease/release",
+                headers=browser_hdr,
+                json={"holder_binding_id": bid_a, "epoch": 1},
+            )
+            self.assertEqual(b1_rel.status_code, 403, b1_rel.text)
+
+            b1_create = browser_client.post(
+                "/api/v1/engine/tasks",
+                headers=browser_hdr,
+                json={"objective": "Browser leader bypass attempt"},
+            )
+            self.assertEqual((b1_create.status_code, b1_create.json()["code"]), (409, "STALE_LEADER_EPOCH"))
+
+            # B3: Active Leader A omitting X-Leader-Epoch is rejected once epoch >= 1!
+            b3_omit = client.post(
+                "/api/v1/engine/tasks",
+                headers=hdr_a,
+                json={"objective": "Omitted epoch header"},
+            )
+            self.assertEqual((b3_omit.status_code, b3_omit.json()["code"]), (409, "STALE_LEADER_EPOCH"))
+
+            # Leader A creates task and records team proposal at epoch=1
+            t_res = client.post(
+                "/api/v1/engine/tasks",
+                headers={**hdr_a, "X-Leader-Epoch": "1"},
+                json={"objective": "B2 proposal task", "repo_ref": "demo", "base_sha": self.base_sha},
+            )
+            self.assertEqual(t_res.status_code, 201, t_res.text)
+            tid = t_res.json()["task_id"]
+
+            p1 = client.post(
+                "/api/v1/engine/team/propose",
+                headers={**hdr_a, "X-Leader-Epoch": "1"},
+                json={
+                    "task_id": tid,
+                    "kind": "bugfix",
+                    "model": "gpt-6.2-sol",
+                    "reviewer": "gemini-hydrogen",
+                    "reason": "Epoch 1 proposal",
+                },
+            )
+            self.assertEqual(p1.status_code, 201, p1.text)
+            self.assertEqual(p1.json()["leader_epoch"], 1)
+            self.assertIsNotNone(get_proposal(app, engine, engine.get_task(tid)))
+
+            # B3: Voluntary release without epoch is rejected with 409 STALE_LEADER_EPOCH
+            rel_no_ep = client.post(
+                "/api/v1/engine/leader/lease/release",
+                headers=hdr_a,
+                json={"handoff_note": "missing epoch"},
+            )
+            self.assertEqual((rel_no_ep.status_code, rel_no_ep.json()["code"]), (409, "STALE_LEADER_EPOCH"))
+
+            # B2: Owner forces handover to Leader B -> epoch=2; old epoch=1 proposal MUST be invalidated!
+            to_b = client.post(
+                "/api/v1/engine/leader/lease/acquire",
+                headers=self._owner_headers(),
+                json={
+                    "holder_binding_id": bid_b,
+                    "holder_model_id": "gpt-6.2-sol",
+                    "holder_client_app": "chatgpt",
+                    "holder_session_id": "r2-leader-b",
+                    "ttl_seconds": 120.0,
+                    "force": True,
+                },
+            )
+            self.assertEqual(to_b.status_code, 200)
+            self.assertEqual(to_b.json()["lease"]["epoch"], 2)
+            self.assertIsNone(get_proposal(app, engine, engine.get_task(tid)))
+
+            # B3: Leader A re-acquires after Owner releases (epoch=3 -> epoch=4): old epoch=1 & omitted header STILL rejected!
+            client.post("/api/v1/engine/leader/lease/release", headers=self._owner_headers(), json={})
+            reacq_a = client.post(
+                "/api/v1/engine/leader/lease/acquire",
+                headers=hdr_a,
+                json={"ttl_seconds": 120.0},
+            )
+            self.assertEqual(reacq_a.status_code, 200)
+            self.assertEqual(reacq_a.json()["lease"]["epoch"], 4)
+            for bad_hdr in ({}, {"X-Leader-Epoch": "1"}):
+                r_bad = client.post(
+                    "/api/v1/engine/tasks",
+                    headers={**hdr_a, **bad_hdr},
+                    json={"objective": "Stale or missing epoch after re-acquire"},
+                )
+                self.assertEqual((r_bad.status_code, r_bad.json()["code"]), (409, "STALE_LEADER_EPOCH"))
+
+            # B4: Non-leader worker binding gets 403 on /api/v1/engine/leader/brief
+            brief_worker = client.get("/api/v1/engine/leader/brief", headers=hdr_worker)
+            self.assertEqual(brief_worker.status_code, 403, brief_worker.text)
+
+            # B4: Secret/thinking redaction + exact COUNT(*) summary + hard <= 4500 char cap under 28 open tasks
+            for i in range(28):
+                engine.create_task(
+                    actor="owner",
+                    objective=f"Heavy task #{i} with secret sk-leaksecret999999 and <think>hidden</think> " + ("x" * 60),
+                )
+            engine.enqueue_pipeline_event(
+                task_id=tid,
+                attempt_id=None,
+                event_type="PIPELINE_ESCALATED",
+                idempotency_key="b4-esc-secret",
+                payload={"code": "TEST_ESC", "stage": "qa", "reason": "Bearer supersecrettoken123 <thought>raw</thought>"},
+            )
+            brief_ok = client.get("/api/v1/engine/leader/brief", headers=hdr_a)
+            self.assertEqual(brief_ok.status_code, 200, brief_ok.text)
+            bjson = brief_ok.json()
+            btext = json.dumps(bjson, ensure_ascii=False)
+            self.assertGreaterEqual(bjson["summary"]["open_or_active_tasks"], 29)
+            self.assertLessEqual(len(btext), 4500)
+            self.assertNotIn("sk-secret1234567890", btext)
+            self.assertNotIn("sk-leaksecret999999", btext)
+            self.assertNotIn("tok99887766", btext)
+            self.assertNotIn("supersecrettoken123", btext)
+            self.assertNotIn("secret chain", btext)
+            self.assertNotIn("<think>", btext)
+            self.assertNotIn("<thought>", btext)
+
+        # B5: Metrics accuracy: MOST RECENT window, cross-effort rework attribution (rework_rate <= 1.0),
+        # and silent_failures excludes explicit client.failed + RECONCILING!
+        m_engine = V1ControlEngine(
+            self.root / "b5_metrics.sqlite",
+            clock=lambda: self.now,
+            enable_codex_dispatch=True,
+        )
+        self.addCleanup(m_engine.close)
+        m_engine.set_pool_state(pool_id="work_codex", availability="AVAILABLE", max_slots=1, ttl_seconds=3600)
+
+        # Task 1 (oldest): fails with EXPLICIT client.failed at medium -> NOT a silent failure;
+        # then reworks at high -> VERIFIED! Rework must attribute to initial effort ('medium'), NOT 'high'!
+        t1 = m_engine.create_task(actor="owner", objective="B5 task 1 cross-effort rework")
+        a1 = m_engine.dispatch_attempt(
+            actor="owner", task_id=t1["task_id"], dispatch_id="b5-t1-a1", model="gpt-6.2-sol", effort="medium",
+            client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        self.now += 5.0
+        m_engine.receive_client_report(
+            task_id=t1["task_id"],
+            attempt_id=a1["attempt_id"],
+            dispatch_id=a1["dispatch_id"],
+            report_id="b5-rep-fail",
+            event_type="FAILED",
+            payload={"reason": "explicit unit test error"},
+            source="codex_cli_adapter",
+        )
+        self.now += 5.0
+        a2 = m_engine.dispatch_attempt(
+            actor="owner", task_id=t1["task_id"], dispatch_id="b5-t1-a2", model="gpt-6.2-sol", effort="high",
+            client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        self.now += 5.0
+        m_engine.record_attempt_param_evidence(
+            attempt_id=a2["attempt_id"],
+            dispatch_id=a2["dispatch_id"],
+            observed_model="gpt-6.2-sol",
+            observed_effort="high",
+            observed_provider="openai",
+            evidence_ref="codex://b5-a2",
+            source="codex_cli_adapter",
+        )
+        m_engine.receive_client_report(
+            task_id=t1["task_id"],
+            attempt_id=a2["attempt_id"],
+            dispatch_id=a2["dispatch_id"],
+            report_id="b5-rep-sub",
+            event_type="SUBMITTED",
+            commit_sha="a" * 40,
+            payload={"summary": "fixed"},
+            source="codex_cli_adapter",
+        )
+        m_engine.record_verification(
+            actor="verifier",
+            task_id=t1["task_id"],
+            attempt_id=a2["attempt_id"],
+            commit_sha="a" * 40,
+            verify_cmd_id="pytest",
+            exit_code=0,
+            evidence_ref="ev://ok",
+        )
+
+        # Task 2 (middle): silent failure (infra fail_attempt without client.failed/client.submitted)
+        self.now += 5.0
+        t2 = m_engine.create_task(actor="owner", objective="B5 task 2 silent failure")
+        a3 = m_engine.dispatch_attempt(
+            actor="owner", task_id=t2["task_id"], dispatch_id="b5-t2-a1", model="gpt-6.2-sol", effort="medium",
+            client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        self.now += 5.0
+        m_engine.fail_attempt(
+            attempt_id=a3["attempt_id"], dispatch_id=a3["dispatch_id"], reason="process vanished", source="orchestrator"
+        )
+
+        # Task 3 (most recent): stuck in RECONCILING (NOT counted as silent_failure!)
+        self.now += 5.0
+        t3 = m_engine.create_task(actor="owner", objective="B5 task 3 reconciling")
+        a4 = m_engine.dispatch_attempt(
+            actor="owner", task_id=t3["task_id"], dispatch_id="b5-t3-a1", model="gpt-6.2-sol", effort="medium",
+            client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        self.now += 5.0
+        m_engine.hold_uncertain_dispatch(
+            attempt_id=a4["attempt_id"], dispatch_id=a4["dispatch_id"], source="codex_cli_adapter"
+        )
+
+        full_m = m_engine.get_model_metrics(limit_attempts=50)
+        self.assertEqual(full_m["window"], "most_recent")
+        sol = full_m["by_model"]["gpt-6.2-sol"]
+        self.assertEqual(sol["dev_attempts"], 4)
+        self.assertEqual(sol["reconciling_count"], 1)
+        # Only a3 (1/4 = 0.25) is a silent failure; a1 had explicit client.failed and a4 is still RECONCILING
+        self.assertEqual(sol["silent_failure_rate"], 0.25)
+        self.assertLessEqual(sol["rework_rate"], 1.0)
+        by_eff = {(r["model_id"], r["effort"]): r for r in full_m["by_model_effort"]}
+        # Rework from a1(medium) -> a2(high) attributed to 'medium' (1/3 = 0.3333), NOT 'high'!
+        self.assertLessEqual(by_eff[("gpt-6.2-sol", "medium")]["rework_rate"], 1.0)
+        self.assertEqual(by_eff[("gpt-6.2-sol", "medium")]["rework_rate"], 0.3333)
+        self.assertIsNone(by_eff[("gpt-6.2-sol", "high")]["rework_rate"])
+
+        # Limit=2 MUST return the 2 MOST RECENT attempts (a3 FAILED + a4 RECONCILING), NOT oldest (a1 + a2 VERIFIED)!
+        recent_m = m_engine.get_model_metrics(limit_attempts=2)
+        self.assertEqual(recent_m["sample_attempts"], 2)
+        recent_sol = recent_m["by_model"]["gpt-6.2-sol"]
+        self.assertEqual(recent_sol["verified_count"], 0)
+        self.assertEqual(recent_sol["failed_count"], 1)
+        self.assertEqual(recent_sol["reconciling_count"], 1)
+        self.assertEqual(recent_sol["silent_failure_rate"], 0.5)
 
 
 if __name__ == "__main__":

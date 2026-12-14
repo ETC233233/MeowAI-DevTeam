@@ -460,11 +460,12 @@ class V1ControlEngine:
         clean_in_scope = _clean_scope_list(in_scope_paths, "in_scope_paths")
         clean_out_scope = _clean_scope_list(out_of_scope_paths, "out_of_scope_paths")
         tid = _clean_text(task_id, "task_id", required=False, max_len=64) or uuid4().hex
-        now_iso = self._now_iso()
         with self._tx() as conn:
-            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+            now = self._now()
+            now_iso = _iso_from_ts(now)
+            if actor == "leader":
                 self._verify_leader_fencing_tx(
-                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=self._now()
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
                 )
             conn.execute(
                 """
@@ -1177,7 +1178,9 @@ class V1ControlEngine:
         now = self._now()
         now_iso = _iso_from_ts(now)
         with self._tx() as conn:
-            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+            now = self._now()
+            now_iso = _iso_from_ts(now)
+            if actor == "leader":
                 self._verify_leader_fencing_tx(
                     conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
                 )
@@ -1423,7 +1426,9 @@ class V1ControlEngine:
 
         resolved_target_sha = _clean_text(target_commit_sha, "target_commit_sha", required=False, max_len=64)
         with self._tx() as conn:
-            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+            now = self._now()
+            now_iso = _iso_from_ts(now)
+            if actor == "leader":
                 self._verify_leader_fencing_tx(
                     conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
                 )
@@ -4735,6 +4740,24 @@ class V1ControlEngine:
         "claude-sonnet-5.5",
     )
 
+    _SECRET_REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+        re.compile(r"(?is)<(?:think|thought|reasoning|chain_of_thought)>.*?</(?:think|thought|reasoning|chain_of_thought)>"),
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}"),
+        re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
+        re.compile(r"\bmcp-[A-Za-z0-9_-]{8,}"),
+        re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[:=]\s*\S+"),
+    )
+
+    @classmethod
+    def _sanitize_public_brief_text(cls, raw: Any, max_len: int = 160) -> str:
+        text = str(raw or "")
+        for pat in cls._SECRET_REDACTION_PATTERNS:
+            text = pat.sub("[REDACTED]", text)
+        collapsed = " ".join(text.split())
+        if len(collapsed) > max_len:
+            return collapsed[: max(0, max_len - 1)] + "…"
+        return collapsed
+
     def _ensure_leader_lease_row(self, conn: sqlite3.Connection) -> sqlite3.Row:
         now_iso = self._now_iso()
         conn.execute(
@@ -4751,8 +4774,8 @@ class V1ControlEngine:
         assert row is not None
         return row
 
-    @staticmethod
-    def _lease_dict(row: sqlite3.Row, now: float) -> dict[str, Any]:
+    @classmethod
+    def _lease_dict(cls, row: sqlite3.Row, now: float) -> dict[str, Any]:
         holder = str(row["holder_binding_id"] or "")
         expires_at = float(row["expires_at"] or 0.0)
         epoch = int(row["epoch"] or 0)
@@ -4776,7 +4799,7 @@ class V1ControlEngine:
             "expired": expired,
             "ttl_remaining_seconds": max(0.0, round(expires_at - now, 1)) if active else 0.0,
             "standby_order": standby,
-            "handoff_note": str(row["handoff_note"] or ""),
+            "handoff_note": cls._sanitize_public_brief_text(row["handoff_note"] or "", max_len=240),
             "updated_at": str(row["updated_at"] or ""),
         }
 
@@ -4787,7 +4810,7 @@ class V1ControlEngine:
         binding_id: str | None,
         claimed_epoch: int | None,
         now: float,
-    ) -> None:
+    ) -> int:
         """Enforce single active leader fencing atomically inside BEGIN IMMEDIATE transaction."""
         row = self._ensure_leader_lease_row(conn)
         cur_epoch = int(row["epoch"] or 0)
@@ -4803,7 +4826,13 @@ class V1ControlEngine:
             )
         # Backwards compatible when lease system has never been activated (epoch == 0).
         if cur_epoch == 0:
-            return
+            return 0
+        if claimed_epoch is None:
+            raise EngineError(
+                409,
+                "STALE_LEADER_EPOCH",
+                f"领队租约已启用（epoch={cur_epoch}），协调写操作必须显式携带当前 X-Leader-Epoch",
+            )
         clean_bid = str(binding_id or "").strip()
         if not active:
             raise EngineError(
@@ -4817,6 +4846,7 @@ class V1ControlEngine:
                 "STALE_LEADER_EPOCH",
                 f"指挥权已移交至另一值班领队（epoch={cur_epoch}），旧领队请求已拦截",
             )
+        return cur_epoch
 
     def verify_leader_fencing(
         self,
@@ -4825,16 +4855,40 @@ class V1ControlEngine:
         claimed_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Validate a Leader MCP binding against the active leader_lease epoch."""
-        now = self._now()
         with self._tx() as conn:
+            now = self._now()
             self._verify_leader_fencing_tx(conn, binding_id=binding_id, claimed_epoch=claimed_epoch, now=now)
             row = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
             assert row is not None
             return self._lease_dict(row, now)
 
-    def get_leader_lease(self) -> dict[str, Any]:
-        now = self._now()
+    def record_team_proposal(
+        self,
+        *,
+        task_id: str,
+        binding_id: str,
+        claimed_epoch: int | None,
+        proposal_data: dict[str, Any],
+    ) -> tuple[str, int]:
+        """Atomically verify leader fencing and persist team.proposed with leader_epoch in ONE transaction."""
         with self._tx() as conn:
+            now = self._now()
+            cur_epoch = self._verify_leader_fencing_tx(
+                conn, binding_id=binding_id, claimed_epoch=claimed_epoch, now=now
+            )
+            payload = dict(proposal_data, leader_epoch=cur_epoch)
+            ev_id = self._append_event(
+                conn,
+                event_type="team.proposed",
+                source="leader",
+                task_id=task_id,
+                payload_summary=payload,
+            )
+            return ev_id, cur_epoch
+
+    def get_leader_lease(self) -> dict[str, Any]:
+        with self._tx() as conn:
+            now = self._now()
             row = self._ensure_leader_lease_row(conn)
             return self._lease_dict(row, now)
 
@@ -4860,14 +4914,16 @@ class V1ControlEngine:
         clean_model = _clean_text(holder_model_id, "holder_model_id", required=False, max_len=64)
         clean_client = _clean_text(holder_client_app, "holder_client_app", required=False, max_len=64)
         clean_sess = _clean_text(holder_session_id, "holder_session_id", required=False, max_len=128)
-        clean_note = _clean_text(handoff_note, "handoff_note", required=False, max_len=600)
+        clean_note = self._sanitize_public_brief_text(
+            _clean_text(handoff_note, "handoff_note", required=False, max_len=600), max_len=240
+        )
         ttl = float(ttl_seconds)
         if not (10.0 <= ttl <= 3600.0):
             raise EngineError(422, "INVALID_REQUEST", "ttl_seconds 必须在 10 到 3600 之间")
 
-        now = self._now()
-        now_iso = _iso_from_ts(now)
         with self._tx() as conn:
+            now = self._now()
+            now_iso = _iso_from_ts(now)
             row = self._ensure_leader_lease_row(conn)
             cur_epoch = int(row["epoch"] or 0)
             cur_holder = str(row["holder_binding_id"] or "")
@@ -4900,7 +4956,7 @@ class V1ControlEngine:
                     outcome = "ACQUIRED"
                     ev_type = "leader.lease_acquired"
 
-            next_note = clean_note if clean_note else str(row["handoff_note"] or "")
+            next_note = clean_note if clean_note else self._sanitize_public_brief_text(row["handoff_note"] or "", max_len=240)
             conn.execute(
                 """
                 UPDATE leader_lease
@@ -4948,14 +5004,14 @@ class V1ControlEngine:
         epoch: int,
         ttl_seconds: float = 120.0,
     ) -> dict[str, Any]:
-        """Renew active leader lease; rejects stale epoch or non-holder."""
+        """Renew active leader lease; rejects stale epoch or non-holder (clock sampled inside write lock)."""
         clean_bid = _clean_text(holder_binding_id, "holder_binding_id", max_len=128)
         ttl = float(ttl_seconds)
         if not (10.0 <= ttl <= 3600.0):
             raise EngineError(422, "INVALID_REQUEST", "ttl_seconds 必须在 10 到 3600 之间")
-        now = self._now()
-        now_iso = _iso_from_ts(now)
         with self._tx() as conn:
+            now = self._now()
+            now_iso = _iso_from_ts(now)
             row = self._ensure_leader_lease_row(conn)
             cur_epoch = int(row["epoch"] or 0)
             cur_holder = str(row["holder_binding_id"] or "")
@@ -4989,18 +5045,20 @@ class V1ControlEngine:
         """Vacate the active leader lease and advance epoch so stale holders cannot write."""
         if actor not in ("owner", "leader"):
             raise EngineError(403, "AUTH_FAILED", "无权释放领队租约")
-        clean_note = _clean_text(handoff_note, "handoff_note", required=False, max_len=600)
-        now = self._now()
-        now_iso = _iso_from_ts(now)
+        clean_note = self._sanitize_public_brief_text(
+            _clean_text(handoff_note, "handoff_note", required=False, max_len=600), max_len=240
+        )
         with self._tx() as conn:
+            now = self._now()
+            now_iso = _iso_from_ts(now)
             row = self._ensure_leader_lease_row(conn)
             cur_epoch = int(row["epoch"] or 0)
             cur_holder = str(row["holder_binding_id"] or "")
             if actor != "owner":
+                if epoch is None or int(epoch) != cur_epoch:
+                    raise EngineError(409, "STALE_LEADER_EPOCH", "领队主动释放必须携带当前匹配 epoch")
                 if not holder_binding_id or holder_binding_id != cur_holder:
                     raise EngineError(409, "STALE_LEADER_EPOCH", "非当前值班领队，无法释放租约")
-                if epoch is not None and int(epoch) != cur_epoch:
-                    raise EngineError(409, "STALE_LEADER_EPOCH", "任期不匹配，无法释放租约")
             new_epoch = cur_epoch + 1
             conn.execute(
                 """
@@ -5039,9 +5097,9 @@ class V1ControlEngine:
                 raise EngineError(422, "MODEL_UNKNOWN", f"候补队列包含未知模型：{raw_m}")
             if prof.model_id not in canonical:
                 canonical.append(prof.model_id)
-        now = self._now()
-        now_iso = _iso_from_ts(now)
         with self._tx() as conn:
+            now = self._now()
+            now_iso = _iso_from_ts(now)
             self._ensure_leader_lease_row(conn)
             conn.execute(
                 "UPDATE leader_lease SET standby_order_json=?, updated_at=? WHERE singleton_id=1",
@@ -5058,14 +5116,34 @@ class V1ControlEngine:
             return self._lease_dict(updated, now)
 
     def get_leader_brief(self, *, readings: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Assemble a compact (<1500 Token) structured battle snapshot directly from SQLite for instant takeover."""
+        """Assemble a sanitized, strictly bounded (<1500 Token / <=4500 chars) battle snapshot from SQLite."""
         from ..subscriptions import pool_pacing
 
         now = self._now()
         lease = self.get_leader_lease()
         with self._lock:
+            total_open_tasks = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('MERGED', 'CLOSED')"
+                ).fetchone()[0]
+            )
+            total_in_flight = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.active_attempt_id=a.attempt_id "
+                    "WHERE t.status NOT IN ('MERGED', 'CLOSED') AND a.status != 'RECONCILING'"
+                ).fetchone()[0]
+            )
+            total_reconciling = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.active_attempt_id=a.attempt_id "
+                    "WHERE t.status NOT IN ('MERGED', 'CLOSED') AND a.status = 'RECONCILING'"
+                ).fetchone()[0]
+            )
+            all_verified_rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE status='VERIFIED' ORDER BY updated_at DESC"
+            ).fetchall()
             task_rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status NOT IN ('MERGED', 'CLOSED') ORDER BY updated_at DESC LIMIT 20"
+                "SELECT * FROM tasks WHERE status NOT IN ('MERGED', 'CLOSED') ORDER BY updated_at DESC LIMIT 12"
             ).fetchall()
             pending_outbox_count = int(
                 self._conn.execute(
@@ -5082,7 +5160,7 @@ class V1ControlEngine:
                 SELECT task_id, attempt_id, payload_summary, created_at
                 FROM events
                 WHERE event_type='pipeline.escalated'
-                ORDER BY seq DESC LIMIT 8
+                ORDER BY seq DESC LIMIT 6
                 """
             ).fetchall()
             dec_rows = self._conn.execute(
@@ -5093,15 +5171,27 @@ class V1ControlEngine:
                     'task.created', 'qa.passed', 'qa.failed', 'merge.approved',
                     'leader.lease_acquired', 'leader.lease_taken_over', 'leader.lease_released'
                 )
-                ORDER BY seq DESC LIMIT 10
+                ORDER BY seq DESC LIMIT 8
                 """
             ).fetchall()
             pools_raw = self.list_pool_states()
 
-        active_tasks: list[dict[str, Any]] = []
         ready_for_merge: list[dict[str, Any]] = []
-        in_flight_count = 0
-        reconciling_count = 0
+        total_ready_for_merge = 0
+        for vrow in all_verified_rows:
+            vt = self._task_dict(vrow)
+            if self.review_constraints(vt).get("passed"):
+                total_ready_for_merge += 1
+                if len(ready_for_merge) < 8:
+                    ready_for_merge.append(
+                        {
+                            "task_id": vt["task_id"],
+                            "objective": self._sanitize_public_brief_text(vt["objective"], max_len=80),
+                            "verified_commit_sha": vt.get("verified_commit_sha") or "",
+                        }
+                    )
+
+        active_tasks: list[dict[str, Any]] = []
         for row in task_rows:
             t = self._task_dict(row)
             rev = self.review_constraints(t)
@@ -5109,40 +5199,27 @@ class V1ControlEngine:
             if t.get("active_attempt_id"):
                 try:
                     a = self.get_attempt(t["active_attempt_id"])
-                    if a["status"] == "RECONCILING":
-                        reconciling_count += 1
-                    else:
-                        in_flight_count += 1
                     active_att = {
                         "attempt_id": a["attempt_id"],
                         "model_id": a["model_id"],
                         "effort": a["effort"],
                         "status": a["status"],
-                        "workspace_path": a.get("workspace_path") or "",
                     }
                 except EngineError:
                     active_att = None
-            item = {
-                "task_id": t["task_id"],
-                "objective": str(t["objective"])[:100],
-                "status": t["status"],
-                "lane": t.get("lane", "L1_STANDARD"),
-                "preapproved_reviewer": t.get("preapproved_reviewer_model", ""),
-                "reworks": f"{t.get('auto_rework_count', 0)}/{t.get('max_auto_reworks', 0)}",
-                "review_passed": bool(rev.get("passed")),
-                "review_rejected": bool(rev.get("rejected")),
-                "active_attempt": active_att,
-            }
-            if len(active_tasks) < 12:
-                active_tasks.append(item)
-            if t["status"] == "VERIFIED" and rev.get("passed"):
-                ready_for_merge.append(
-                    {
-                        "task_id": t["task_id"],
-                        "objective": str(t["objective"])[:100],
-                        "verified_commit_sha": t.get("verified_commit_sha") or "",
-                    }
-                )
+            active_tasks.append(
+                {
+                    "task_id": t["task_id"],
+                    "objective": self._sanitize_public_brief_text(t["objective"], max_len=80),
+                    "status": t["status"],
+                    "lane": t.get("lane", "L1_STANDARD"),
+                    "preapproved_reviewer": t.get("preapproved_reviewer_model", ""),
+                    "reworks": f"{t.get('auto_rework_count', 0)}/{t.get('max_auto_reworks', 0)}",
+                    "review_passed": bool(rev.get("passed")),
+                    "review_rejected": bool(rev.get("rejected")),
+                    "active_attempt": active_att,
+                }
+            )
 
         escalations = []
         for er in esc_rows:
@@ -5150,9 +5227,9 @@ class V1ControlEngine:
             escalations.append(
                 {
                     "task_id": er["task_id"],
-                    "code": ps.get("code", ""),
-                    "stage": ps.get("stage", ""),
-                    "reason": str(ps.get("reason") or "")[:160],
+                    "code": self._sanitize_public_brief_text(ps.get("code", ""), max_len=48),
+                    "stage": self._sanitize_public_brief_text(ps.get("stage", ""), max_len=32),
+                    "reason": self._sanitize_public_brief_text(ps.get("reason") or "", max_len=100),
                     "at": er["created_at"],
                 }
             )
@@ -5165,13 +5242,14 @@ class V1ControlEngine:
                     "event": dr["event_type"],
                     "source": dr["source"],
                     "task_id": dr["task_id"],
-                    "note": str(
+                    "note": self._sanitize_public_brief_text(
                         ps.get("objective")
                         or ps.get("handoff_note")
                         or ps.get("reason")
                         or ps.get("holder_model_id")
-                        or ""
-                    )[:100],
+                        or "",
+                        max_len=80,
+                    ),
                     "at": dr["created_at"],
                 }
             )
@@ -5192,15 +5270,15 @@ class V1ControlEngine:
                 }
             )
 
-        return {
+        brief = {
             "generated_at": _iso_from_ts(now),
-            "degraded_scheduler_only": not lease["active"],
+            "degraded_scheduler_only": bool(lease["epoch"] > 0 and not lease["active"]),
             "lease": lease,
             "summary": {
-                "open_or_active_tasks": len(task_rows),
-                "ready_for_merge": len(ready_for_merge),
-                "in_flight_attempts": in_flight_count,
-                "reconciling_attempts": reconciling_count,
+                "open_or_active_tasks": total_open_tasks,
+                "ready_for_merge": total_ready_for_merge,
+                "in_flight_attempts": total_in_flight,
+                "reconciling_attempts": total_reconciling,
                 "pending_outbox": pending_outbox_count,
                 "dead_letter_outbox": dead_letter_count,
             },
@@ -5210,31 +5288,51 @@ class V1ControlEngine:
             "recent_decisions": recent_decisions,
             "pools": pools_brief,
         }
+        # Enforce hard <1500 token (~4500 char) budget even under heavy task volume
+        max_chars = 4500
+        while len(json.dumps(brief, ensure_ascii=False)) > max_chars:
+            if brief["recent_decisions"]:
+                brief["recent_decisions"].pop()
+            elif brief["escalations"]:
+                brief["escalations"].pop()
+            elif brief["active_tasks"]:
+                brief["active_tasks"].pop()
+            elif brief["ready_for_merge"]:
+                brief["ready_for_merge"].pop()
+            else:
+                break
+        return brief
 
     def get_model_metrics(self, *, limit_attempts: int = 500) -> dict[str, Any]:
-        """Compute post-task performance metrics per model and (model, effort) from durable attempt history."""
+        """Compute accurate post-task metrics over the MOST RECENT N attempts per model and (model, effort)."""
         safe_limit = max(1, min(int(limit_attempts), 2000))
         with self._lock:
-            att_rows = self._conn.execute(
-                """
-                SELECT attempt_id, task_id, model_id, effort, status, failure_reason,
-                       commit_sha, created_at, updated_at
-                FROM attempts
-                ORDER BY created_at ASC
-                LIMIT ?
-                """,
-                (safe_limit,),
-            ).fetchall()
+            # Fetch MOST RECENT N attempts (DESC), then reverse to chronological order for task sequence analysis!
+            att_rows = list(
+                reversed(
+                    self._conn.execute(
+                        """
+                        SELECT attempt_id, task_id, model_id, effort, status, failure_reason,
+                               commit_sha, created_at, updated_at
+                        FROM attempts
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+                )
+            )
             qa_ids = {
                 str(r[0])
                 for r in self._conn.execute(
                     "SELECT DISTINCT attempt_id FROM events WHERE event_type='qa.dispatched' AND attempt_id IS NOT NULL"
                 ).fetchall()
             }
-            submitted_ids = {
+            structured_report_ids = {
                 str(r[0])
                 for r in self._conn.execute(
-                    "SELECT DISTINCT attempt_id FROM events WHERE event_type='client.submitted' AND attempt_id IS NOT NULL"
+                    "SELECT DISTINCT attempt_id FROM events "
+                    "WHERE event_type IN ('client.submitted', 'client.failed') AND attempt_id IS NOT NULL"
                 ).fetchall()
             }
 
@@ -5265,7 +5363,8 @@ class V1ControlEngine:
 
         by_model: dict[str, dict[str, Any]] = {}
         by_model_effort: dict[tuple[str, str], dict[str, Any]] = {}
-        seen_dev_task_model: dict[tuple[str, str], int] = {}
+        # Map (task_id, model_id) -> (attempt_count, initial_effort, counted_rework)
+        dev_seq: dict[tuple[str, str], dict[str, Any]] = {}
 
         for row in att_rows:
             aid = str(row["attempt_id"])
@@ -5284,12 +5383,6 @@ class V1ControlEngine:
             if t0 is not None and t1 is not None and t1 >= t0 and st in ("VERIFIED", "FAILED", "CANCELLED"):
                 dur = t1 - t0
 
-            dev_idx = 0
-            if not is_qa and not is_readonly_cancel:
-                key = (tid, mid)
-                dev_idx = seen_dev_task_model.get(key, 0) + 1
-                seen_dev_task_model[key] = dev_idx
-
             for b in (mb, eb):
                 b["total_attempts"] += 1
                 if is_qa:
@@ -5304,27 +5397,38 @@ class V1ControlEngine:
                     b["reconciling_count"] += 1
                 elif st == "CANCELLED":
                     b["cancelled_count"] += 1
-
-                if not is_qa and not is_readonly_cancel:
-                    if dev_idx == 1 and st in ("VERIFIED", "FAILED", "RECONCILING"):
-                        b["first_dev_tasks"] += 1
-                        if st == "VERIFIED":
-                            b["first_pass_tasks"] += 1
-                    elif dev_idx == 2:
-                        b["reworked_tasks"] += 1
-                    if st == "RECONCILING" or (st == "FAILED" and aid not in submitted_ids):
-                        b["silent_failures"] += 1
-
                 if dur is not None:
                     b["duration_sum"] += dur
                     b["duration_samples"] += 1
 
+            if not is_qa and not is_readonly_cancel:
+                # Silent failure: terminal FAILED without ANY structured client report (client.submitted / client.failed)
+                if st == "FAILED" and aid not in structured_report_ids:
+                    mb["silent_failures"] += 1
+                    eb["silent_failures"] += 1
+
+                key = (tid, mid)
+                if key not in dev_seq:
+                    if st in ("VERIFIED", "FAILED", "RECONCILING"):
+                        dev_seq[key] = {"initial_effort": eff, "reworked": False}
+                        mb["first_dev_tasks"] += 1
+                        eb["first_dev_tasks"] += 1
+                        if st == "VERIFIED":
+                            mb["first_pass_tasks"] += 1
+                            eb["first_pass_tasks"] += 1
+                elif not dev_seq[key]["reworked"]:
+                    # Attribute rework to the INITIAL (model, effort) that required rework so 0 <= rework_rate <= 1
+                    dev_seq[key]["reworked"] = True
+                    init_eff = dev_seq[key]["initial_effort"]
+                    mb["reworked_tasks"] += 1
+                    by_model_effort.setdefault((mid, init_eff), _bucket())["reworked_tasks"] += 1
+
         def _finalize(b: dict[str, Any]) -> dict[str, Any]:
             first_dev = b["first_dev_tasks"]
-            dev_n = max(1, b["dev_attempts"])
+            dev_n = b["dev_attempts"]
             return {
                 "total_attempts": b["total_attempts"],
-                "dev_attempts": b["dev_attempts"],
+                "dev_attempts": dev_n,
                 "qa_attempts": b["qa_attempts"],
                 "verified_count": b["verified_count"],
                 "failed_count": b["failed_count"],
@@ -5332,13 +5436,14 @@ class V1ControlEngine:
                 "cancelled_count": b["cancelled_count"],
                 "first_pass_rate": round(b["first_pass_tasks"] / first_dev, 4) if first_dev > 0 else None,
                 "rework_rate": round(b["reworked_tasks"] / first_dev, 4) if first_dev > 0 else None,
-                "silent_failure_rate": round(b["silent_failures"] / dev_n, 4) if b["dev_attempts"] > 0 else None,
+                "silent_failure_rate": round(b["silent_failures"] / dev_n, 4) if dev_n > 0 else None,
                 "avg_duration_seconds": (
                     round(b["duration_sum"] / b["duration_samples"], 2) if b["duration_samples"] > 0 else None
                 ),
             }
 
         return {
+            "window": "most_recent",
             "sample_attempts": len(att_rows),
             "by_model": {mid: _finalize(b) for mid, b in sorted(by_model.items())},
             "by_model_effort": [

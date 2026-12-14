@@ -145,6 +145,13 @@ def get_proposal(app, engine, task):
     proposal = latest(engine, task["task_id"], "team.proposed")
     if not proposal or proposal["expires"] <= engine._now() or proposal["revision"] != task["updated_at"]:
         return None
+    lease = engine.get_leader_lease()
+    if int(lease.get("epoch") or 0) > 0:
+        prop_epoch = proposal.get("leader_epoch")
+        if prop_epoch is None or int(prop_epoch) != int(lease["epoch"]):
+            return None
+        if lease.get("active") and lease.get("holder_binding_id") and proposal.get("binding") != lease["holder_binding_id"]:
+            return None
     bindings = app.state.cockpit.active_mcp_bindings(now=engine._now(), binding_id=proposal["binding"])
     if not any(leader_member(app, b) for b in bindings):
         return None
@@ -673,7 +680,6 @@ def routes(engine, control, resolve, orchestrator):
             if not raw_epoch.isdigit():
                 raise Problem(422, "X-Leader-Epoch 必须为非负整数")
             claimed_epoch = int(raw_epoch)
-        engine.verify_leader_fencing(binding_id=binding["binding_id"], claimed_epoch=claimed_epoch)
         body = await payload(r, Proposal)
         task = engine.get_task(body.task_id)
         if not body.reason.strip() or body.kind not in KINDS or body.model == body.reviewer:
@@ -687,8 +693,13 @@ def routes(engine, control, resolve, orchestrator):
             raise Problem(422, "模型不支持该任务类型")
         data = dict(body.model_dump(), revision=task["updated_at"], binding=binding["binding_id"],
                     expires=engine._now()+900)
-        event = record(engine, body.task_id, "team.proposed", "leader", data)
-        return JSONResponse({"event_id": event, "executed": False}, status_code=201)
+        event, cur_epoch = engine.record_team_proposal(
+            task_id=body.task_id,
+            binding_id=binding["binding_id"],
+            claimed_epoch=claimed_epoch,
+            proposal_data=data,
+        )
+        return JSONResponse({"event_id": event, "leader_epoch": cur_epoch, "executed": False}, status_code=201)
 
     return [Route("/api/v1/engine/team/" + action, handler, methods=["POST"])
             for action, handler in (("preview", preview), ("save", save), ("propose", propose))]
