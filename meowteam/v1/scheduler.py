@@ -87,7 +87,7 @@ def check_commit_scope(
 
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_path), "diff", "--name-status", "-z", base_sha, commit_sha],
+            ["git", "-C", str(repo_path), "diff", "--name-status", "-z", "-M", "-C", base_sha, commit_sha],
             capture_output=True,
             timeout=15.0,
             check=False,
@@ -414,16 +414,25 @@ class PipelineScheduler:
         else:
             evidence_ref = f"scope-violation://{task_id}/{attempt_id}"
 
-        recorded = self.engine.record_verification(
-            actor="verifier",
-            task_id=task_id,
-            attempt_id=attempt_id,
-            commit_sha=str(attempt.get("commit_sha") or "invalid"),
-            verify_cmd_id=str(task.get("verify_cmd_id") or "scope_guard"),
-            exit_code=2,
-            evidence_ref=evidence_ref,
-            log_summary=("SCOPE_VIOLATION: " + "; ".join(violations))[:500],
-        )
+        att_sha = str(attempt.get("commit_sha") or "").strip()
+        if att_sha:
+            recorded = self.engine.record_verification(
+                actor="verifier",
+                task_id=task_id,
+                attempt_id=attempt_id,
+                commit_sha=att_sha,
+                verify_cmd_id=str(task.get("verify_cmd_id") or "scope_guard"),
+                exit_code=2,
+                evidence_ref=evidence_ref,
+                log_summary=("SCOPE_VIOLATION: " + "; ".join(violations))[:500],
+            )
+        else:
+            recorded = self.engine.fail_attempt(
+                attempt_id=attempt_id,
+                dispatch_id=str(attempt.get("dispatch_id") or ""),
+                reason=("SCOPE_VIOLATION: " + "; ".join(violations))[:500],
+                source="verifier",
+            )
         self.engine.enqueue_pipeline_event(
             task_id=task_id,
             attempt_id=attempt_id,
@@ -641,7 +650,8 @@ class PipelineScheduler:
         reason_hint = str(payload.get("code") or payload.get("reason") or "")
         exit_code = payload.get("exit_code")
         if exit_code == 124 or (reason_hint and is_non_reasoning_failure(reason_hint)):
-            err_code = "VERIFIER_TIMEOUT" if exit_code == 124 else "INFRA_OR_POLICY_FAILURE"
+            is_ver_timeout = exit_code == 124 or "VERIFIER_EXIT_124" in reason_hint.upper()
+            err_code = "VERIFIER_TIMEOUT" if is_ver_timeout else "INFRA_OR_POLICY_FAILURE"
             await asyncio.to_thread(
                 self.engine.enqueue_pipeline_event,
                 task_id=task_id,
@@ -871,13 +881,6 @@ class PipelineScheduler:
             summary["settled_reason"] = "OUTBOX_PENDING"
             return False, "OUTBOX_PENDING", summary
 
-        if active_id is not None:
-            if active_attempt is not None and active_attempt["status"] == "RECONCILING":
-                summary["settled_reason"] = "RECONCILING"
-                return True, "RECONCILING", summary
-            summary["settled_reason"] = "IN_FLIGHT"
-            return False, "IN_FLIGHT", summary
-
         # Check for pipeline.escalated after the latest attempt.dispatched / qa.dispatched
         latest_dispatch_seq = 0
         latest_escalated: dict[str, Any] | None = None
@@ -887,7 +890,20 @@ class PipelineScheduler:
             if ev["event_type"] == "pipeline.escalated":
                 if latest_escalated is None or int(ev["seq"]) > int(latest_escalated["seq"]):
                     latest_escalated = ev
-        if latest_escalated is not None and int(latest_escalated["seq"]) > latest_dispatch_seq:
+        has_fresh_escalation = latest_escalated is not None and int(latest_escalated["seq"]) > latest_dispatch_seq
+        if has_fresh_escalation and (latest_escalated.get("payload_summary") or {}).get("code") == "OUTBOX_DEAD_LETTER":
+            summary["settled_reason"] = "PIPELINE_ESCALATED"
+            summary["escalation"] = latest_escalated.get("payload_summary") or {}
+            return True, "PIPELINE_ESCALATED", summary
+
+        if active_id is not None:
+            if active_attempt is not None and active_attempt["status"] == "RECONCILING":
+                summary["settled_reason"] = "RECONCILING"
+                return True, "RECONCILING", summary
+            summary["settled_reason"] = "IN_FLIGHT"
+            return False, "IN_FLIGHT", summary
+
+        if has_fresh_escalation and latest_escalated is not None:
             summary["settled_reason"] = "PIPELINE_ESCALATED"
             summary["escalation"] = latest_escalated.get("payload_summary") or {}
             return True, "PIPELINE_ESCALATED", summary

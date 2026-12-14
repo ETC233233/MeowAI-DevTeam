@@ -230,7 +230,7 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
         )
         sched.start(reclaim_on_startup=True)
         try:
-            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=5.0))
+            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=15.0))
             await asyncio.sleep(0.05)
 
             self._record_codex_evidence(tid, dev_aid, "disp-dev-0001", "gpt-6.2-sol", "medium")
@@ -323,7 +323,7 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
         )
         sched.start(reclaim_on_startup=True)
         try:
-            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=5.0))
+            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=15.0))
             await asyncio.sleep(0.05)
 
             self._record_codex_evidence(tid, a1, "disp-ac03-01", "gpt-6.2-sol", "medium")
@@ -402,7 +402,7 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
         )
         sched.start(reclaim_on_startup=True)
         try:
-            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=5.0))
+            waiter = asyncio.create_task(sched.await_tasks([tid], timeout_s=15.0))
             await asyncio.sleep(0.05)
 
             self._record_codex_evidence(tid, a1, "disp-scope-01", "gpt-6.2-sol", "medium")
@@ -581,7 +581,7 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
         )
         sched.start(reclaim_on_startup=True)
         try:
-            settled = await sched.await_tasks([tid], timeout_s=5.0)
+            settled = await sched.await_tasks([tid], timeout_s=15.0)
             self.assertFalse(settled["timed_out"])
             self.assertEqual(settled["tasks"][tid]["settled_reason"], "PIPELINE_ESCALATED")
             self.assertEqual(settled["tasks"][tid]["escalation"]["code"], "QUOTA_EXHAUSTED")

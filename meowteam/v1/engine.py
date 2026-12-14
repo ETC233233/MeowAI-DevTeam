@@ -4329,27 +4329,17 @@ class V1ControlEngine:
                     reclaimed.append(str(row["outbox_id"]))
         return reclaimed
 
-    def mark_outbox_done(self, outbox_id: str, *, claim_version: int | None = None) -> dict[str, Any] | None:
+    def mark_outbox_done(self, outbox_id: str, *, claim_version: int) -> dict[str, Any] | None:
         now_iso = self._now_iso()
         with self._tx() as conn:
-            if claim_version is not None:
-                cur = conn.execute(
-                    """
-                    UPDATE pipeline_outbox
-                    SET status='DONE', last_error=NULL, updated_at=?
-                    WHERE outbox_id=? AND status='PROCESSING' AND claim_version=?
-                    """,
-                    (now_iso, outbox_id, int(claim_version)),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE pipeline_outbox
-                    SET status='DONE', last_error=NULL, updated_at=?
-                    WHERE outbox_id=? AND status='PROCESSING'
-                    """,
-                    (now_iso, outbox_id),
-                )
+            cur = conn.execute(
+                """
+                UPDATE pipeline_outbox
+                SET status='DONE', last_error=NULL, updated_at=?
+                WHERE outbox_id=? AND status='PROCESSING' AND claim_version=?
+                """,
+                (now_iso, outbox_id, int(claim_version)),
+            )
             if cur.rowcount == 0:
                 return None
             row = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
@@ -4372,7 +4362,7 @@ class V1ControlEngine:
         error: str,
         delay_seconds: float = 3.0,
         max_retries: int = 5,
-        claim_version: int | None = None,
+        claim_version: int,
     ) -> dict[str, Any] | None:
         now_ts = self._now()
         now_iso = _iso_from_ts(now_ts)
@@ -4381,14 +4371,11 @@ class V1ControlEngine:
             row = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
             if row is None or row["status"] != "PROCESSING":
                 return None
-            if claim_version is not None and int(row["claim_version"]) != int(claim_version):
+            if int(row["claim_version"]) != int(claim_version):
                 return None
             new_retries = int(row["retry_count"]) + 1
-            where_clause = "WHERE outbox_id=? AND status='PROCESSING'"
-            where_args: list[Any] = [outbox_id]
-            if claim_version is not None:
-                where_clause += " AND claim_version=?"
-                where_args.append(int(claim_version))
+            where_clause = "WHERE outbox_id=? AND status='PROCESSING' AND claim_version=?"
+            where_args: list[Any] = [outbox_id, int(claim_version)]
             is_dead = new_retries >= max(1, int(max_retries))
             if is_dead:
                 cur = conn.execute(

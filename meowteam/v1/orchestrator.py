@@ -310,24 +310,37 @@ class V1Orchestrator:
                         json.dumps({"code": "SCOPE_VIOLATION", "detail": summary}, ensure_ascii=False, indent=2),
                         encoding="utf-8",
                     )
-                    recorded = self.engine.record_verification(
-                        actor="verifier",
-                        task_id=task_id,
-                        attempt_id=attempt_id,
-                        commit_sha=str(att.get("commit_sha") or "invalid"),
-                        verify_cmd_id=str(task.get("verify_cmd_id") or "scope_guard"),
-                        exit_code=2,
-                        evidence_ref=str(fail_ev),
-                        log_summary=summary,
-                    )
+                    att_sha = str(att.get("commit_sha") or "").strip()
+                    if att_sha:
+                        recorded = self.engine.record_verification(
+                            actor="verifier",
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            commit_sha=att_sha,
+                            verify_cmd_id=str(task.get("verify_cmd_id") or "scope_guard"),
+                            exit_code=2,
+                            evidence_ref=str(fail_ev),
+                            log_summary=summary,
+                        )
+                        t_status = recorded["task"]["status"]
+                        a_status = recorded["attempt"]["status"]
+                    else:
+                        failed_att = self.engine.fail_attempt(
+                            attempt_id=attempt_id,
+                            dispatch_id=str(att.get("dispatch_id") or ""),
+                            reason=summary,
+                            source="verifier",
+                        )
+                        t_status = self.engine.get_task(task_id)["status"]
+                        a_status = failed_att["status"]
                     return {
                         "exit_code": 2,
-                        "commit_sha": str(att.get("commit_sha") or ""),
+                        "commit_sha": att_sha,
                         "evidence_ref": str(fail_ev),
                         "log_path": str(fail_ev),
                         "log_summary": summary,
-                        "task_status": recorded["task"]["status"],
-                        "attempt_status": recorded["attempt"]["status"],
+                        "task_status": t_status,
+                        "attempt_status": a_status,
                     }
             return None
 
@@ -367,24 +380,37 @@ class V1Orchestrator:
                         encoding="utf-8",
                     )
                     summary = ("SCOPE_VIOLATION: " + "; ".join(violations))[:500]
-                    recorded = self.engine.record_verification(
-                        actor="verifier",
-                        task_id=task_id,
-                        attempt_id=attempt_id,
-                        commit_sha=str(att.get("commit_sha") or "invalid"),
-                        verify_cmd_id=str(task["verify_cmd_id"]),
-                        exit_code=2,
-                        evidence_ref=str(fail_ev),
-                        log_summary=summary,
-                    )
+                    att_sha = str(att.get("commit_sha") or "").strip()
+                    if att_sha:
+                        recorded = self.engine.record_verification(
+                            actor="verifier",
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            commit_sha=att_sha,
+                            verify_cmd_id=str(task["verify_cmd_id"]),
+                            exit_code=2,
+                            evidence_ref=str(fail_ev),
+                            log_summary=summary,
+                        )
+                        t_status = recorded["task"]["status"]
+                        a_status = recorded["attempt"]["status"]
+                    else:
+                        failed_att = self.engine.fail_attempt(
+                            attempt_id=attempt_id,
+                            dispatch_id=str(att.get("dispatch_id") or ""),
+                            reason=summary,
+                            source="verifier",
+                        )
+                        t_status = self.engine.get_task(task_id)["status"]
+                        a_status = failed_att["status"]
                     return {
                         "exit_code": 2,
-                        "commit_sha": str(att.get("commit_sha") or ""),
+                        "commit_sha": att_sha,
                         "evidence_ref": str(fail_ev),
                         "log_path": str(fail_ev),
                         "log_summary": summary,
-                        "task_status": recorded["task"]["status"],
-                        "attempt_status": recorded["attempt"]["status"],
+                        "task_status": t_status,
+                        "attempt_status": a_status,
                     }
 
             try:
