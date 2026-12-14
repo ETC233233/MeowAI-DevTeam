@@ -34,6 +34,8 @@ _NON_REASONING_MARKERS: tuple[str, ...] = (
     "QUOTA",
     "AUTH",
     "TIMEOUT",
+    "TIMED OUT",
+    "VERIFIER_EXIT_124",
     "OFFLINE",
     "WORKTREE",
     "SCOPE_VIOLATION",
@@ -85,11 +87,8 @@ def check_commit_scope(
 
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_path), "diff", "--name-only", base_sha, commit_sha],
+            ["git", "-C", str(repo_path), "diff", "--name-status", "-z", base_sha, commit_sha],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=15.0,
             check=False,
         )
@@ -97,10 +96,33 @@ def check_commit_scope(
         return False, [f"git diff scope check failed: {exc}"], []
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[:300]
+        err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()[:300]
         return False, [f"git diff returned {proc.returncode}: {err}"], []
 
-    changed = [_norm_rel_path(line) for line in proc.stdout.splitlines() if line.strip()]
+    tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in proc.stdout.split(b"\x00") if tok]
+    changed: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        idx += 1
+        if status and status[0] in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                return False, [f"malformed git diff -z rename/copy entry: {status}"], changed
+            src_path = _norm_rel_path(tokens[idx])
+            dst_path = _norm_rel_path(tokens[idx + 1])
+            idx += 2
+            if src_path:
+                changed.append(src_path)
+            if dst_path:
+                changed.append(dst_path)
+        else:
+            if idx >= len(tokens):
+                return False, [f"malformed git diff -z status entry: {status}"], changed
+            path_item = _norm_rel_path(tokens[idx])
+            idx += 1
+            if path_item:
+                changed.append(path_item)
+
     violations: list[str] = []
     for rel in changed:
         if clean_in and not any(_path_matches_rule(rel, rule) for rule in clean_in):
@@ -134,31 +156,38 @@ def is_non_reasoning_failure(code_or_reason: str | None) -> bool:
     return any(marker in text for marker in _NON_REASONING_MARKERS)
 
 
+_STATIC_TOAST_PS_SCRIPT = (
+    "$raw = [Console]::In.ReadToEnd(); "
+    "$data = $raw | ConvertFrom-Json; "
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+    "$t = [System.Security.SecurityElement]::Escape([string]$data.title); "
+    "$m = [System.Security.SecurityElement]::Escape([string]$data.message); "
+    "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+    "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">' + $t + '</text><text id=\"2\">' + $m + '</text></binding></visual></toast>'); "
+    "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; "
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('MeowAI DevTeam').Show($toast)"
+)
+
+
 def send_windows_toast_nonblocking(*, title: str, message: str, url: str = "") -> None:
-    """Best-effort, non-blocking Windows desktop notification (never raises or blocks)."""
+    """Best-effort, non-blocking Windows desktop notification using static script + JSON stdin."""
     if sys.platform != "win32":
         return
 
-    safe_title = str(title or "MeowAI DevTeam").replace("'", " ").replace("\r", " ").replace("\n", " ")[:120]
-    safe_msg = str(message or "").replace("'", " ").replace("\r", " ").replace("\n", " ")[:220]
+    safe_title = str(title or "MeowAI DevTeam").replace("\r", " ").replace("\n", " ")[:120]
+    safe_msg = str(message or "").replace("\r", " ").replace("\n", " ")[:220]
     if url:
         safe_msg = f"{safe_msg} ({url})"[:240]
-
-    ps_script = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
-        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
-        f"$t = [System.Security.SecurityElement]::Escape('{safe_title}'); "
-        f"$m = [System.Security.SecurityElement]::Escape('{safe_msg}'); "
-        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
-        "$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">' + $t + '</text><text id=\"2\">' + $m + '</text></binding></visual></toast>'); "
-        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; "
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('MeowAI DevTeam').Show($toast)"
-    )
+    stdin_payload = json.dumps({"title": safe_title, "message": safe_msg}, ensure_ascii=False)
 
     def _fire() -> None:
         try:
             subprocess.run(
-                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", _STATIC_TOAST_PS_SCRIPT],
+                input=stdin_payload,
+                text=True,
+                encoding="utf-8",
                 capture_output=True,
                 timeout=8.0,
                 check=False,
@@ -327,6 +356,7 @@ class PipelineScheduler:
     async def _handle_outbox_item(self, item: dict[str, Any]) -> None:
         outbox_id = str(item["outbox_id"])
         event_type = str(item["event_type"])
+        claim_version = int(item.get("claim_version") or 0)
         try:
             if event_type == "ATTEMPT_SUBMITTED":
                 await self._handle_attempt_submitted(item)
@@ -338,7 +368,7 @@ class PipelineScheduler:
                 await self._handle_terminal_notification(item)
             else:
                 logger.warning("Unknown outbox event_type=%s id=%s; marking done", event_type, outbox_id)
-            await asyncio.to_thread(self.engine.mark_outbox_done, outbox_id)
+            await asyncio.to_thread(self.engine.mark_outbox_done, outbox_id, claim_version=claim_version)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -349,6 +379,7 @@ class PipelineScheduler:
                 error=f"{type(exc).__name__}: {exc}",
                 delay_seconds=min(self.fallback_poll_seconds, 3.0),
                 max_retries=5,
+                claim_version=claim_version,
             )
 
     def _record_scope_violation(
@@ -423,26 +454,38 @@ class PipelineScheduler:
         out_scope = list(task.get("out_of_scope_paths") or [])
         commit_sha = str(attempt.get("commit_sha") or "")
         base_sha = str(task.get("base_sha") or "")
-        if (in_scope or out_scope) and self.orchestrator is not None and commit_sha and base_sha:
-            repo_path = self.orchestrator.resolve_repo_path(str(task.get("repo_ref") or ""))
-            if repo_path is not None:
-                ok, violations, changed = await asyncio.to_thread(
-                    check_commit_scope,
-                    repo_path=repo_path,
-                    base_sha=base_sha,
-                    commit_sha=commit_sha,
-                    in_scope_paths=in_scope,
-                    out_of_scope_paths=out_scope,
+        if in_scope or out_scope:
+            repo_path = (
+                self.orchestrator.resolve_repo_path(str(task.get("repo_ref") or ""))
+                if self.orchestrator is not None
+                else None
+            )
+            if repo_path is None or not commit_sha or not base_sha:
+                await asyncio.to_thread(
+                    self._record_scope_violation,
+                    task=task,
+                    attempt=attempt,
+                    violations=["missing repo_path, base_sha, or commit_sha required for scope guard"],
+                    changed_files=[],
                 )
-                if not ok:
-                    await asyncio.to_thread(
-                        self._record_scope_violation,
-                        task=task,
-                        attempt=attempt,
-                        violations=violations,
-                        changed_files=changed,
-                    )
-                    return
+                return
+            ok, violations, changed = await asyncio.to_thread(
+                check_commit_scope,
+                repo_path=repo_path,
+                base_sha=base_sha,
+                commit_sha=commit_sha,
+                in_scope_paths=in_scope,
+                out_of_scope_paths=out_scope,
+            )
+            if not ok:
+                await asyncio.to_thread(
+                    self._record_scope_violation,
+                    task=task,
+                    attempt=attempt,
+                    violations=violations,
+                    changed_files=changed,
+                )
+                return
 
         if self.orchestrator is not None:
             await asyncio.to_thread(
@@ -549,8 +592,8 @@ class PipelineScheduler:
             for att in attempts:
                 if att["attempt_id"] == reviewed_id:
                     return att
-        # Fallback: latest attempt that isn't the failed QA attempt and isn't QA_FAILED/QA_PASSED
-        for att in reversed(attempts):
+        # list_attempts returns newest-first (DESC); pick newest non-QA dev attempt
+        for att in attempts:
             if att["attempt_id"] != failed_attempt_id and att["status"] not in ("QA_PASSED", "QA_FAILED", "QA_PAUSED"):
                 return att
         return None
@@ -596,7 +639,9 @@ class PipelineScheduler:
             return
 
         reason_hint = str(payload.get("code") or payload.get("reason") or "")
-        if reason_hint and is_non_reasoning_failure(reason_hint):
+        exit_code = payload.get("exit_code")
+        if exit_code == 124 or (reason_hint and is_non_reasoning_failure(reason_hint)):
+            err_code = "VERIFIER_TIMEOUT" if exit_code == 124 else "INFRA_OR_POLICY_FAILURE"
             await asyncio.to_thread(
                 self.engine.enqueue_pipeline_event,
                 task_id=task_id,
@@ -604,9 +649,9 @@ class PipelineScheduler:
                 event_type="PIPELINE_ESCALATED",
                 idempotency_key=f"escalate-infra-{failed_attempt_id}",
                 payload={
-                    "code": "INFRA_OR_POLICY_FAILURE",
+                    "code": err_code,
                     "stage": event_type.lower(),
-                    "reason": f"非推理类错误不触发自动升档返工: {reason_hint[:240]}",
+                    "reason": f"非推理类错误不触发自动升档返工: {(reason_hint or f'exit_code={exit_code}')[:240]}",
                 },
             )
             return
@@ -627,24 +672,6 @@ class PipelineScheduler:
                         "reason": f"{event_type} 发生且任务未开启自动返工，等待 Leader/Owner 裁决",
                     },
                 )
-            return
-
-        allowed, new_count, max_count = await asyncio.to_thread(self.engine.increment_auto_rework, task_id)
-        if not allowed:
-            await asyncio.to_thread(
-                self.engine.enqueue_pipeline_event,
-                task_id=task_id,
-                attempt_id=failed_attempt_id or None,
-                event_type="PIPELINE_ESCALATED",
-                idempotency_key=f"escalate-fuse-{failed_attempt_id}",
-                payload={
-                    "code": "REWORK_FUSE_TRIPPED",
-                    "stage": event_type.lower(),
-                    "auto_rework_count": new_count,
-                    "max_auto_reworks": max_count,
-                    "reason": f"自动返工已达上限 ({new_count}/{max_count})，熔断挂起等待 Leader/Owner 裁决",
-                },
-            )
             return
 
         dev_attempt = await asyncio.to_thread(
@@ -687,9 +714,29 @@ class PipelineScheduler:
         dev_model = str(dev_attempt["model_id"])
         profile = self.engine.profiles.get(dev_model)
         next_effort = escalate_effort(str(dev_attempt.get("effort") or "medium"), profile)
-        dispatch_id = f"auto-rework-{failed_attempt_id or task_id}-r{new_count}"
+        dispatch_id = f"auto-rework-{failed_attempt_id or task_id}"
 
         await self.engine.refresh_for_dispatch(dev_model)
+
+        allowed, new_count, max_count = await asyncio.to_thread(
+            self.engine.reserve_auto_rework, task_id, failed_attempt_id
+        )
+        if not allowed:
+            await asyncio.to_thread(
+                self.engine.enqueue_pipeline_event,
+                task_id=task_id,
+                attempt_id=failed_attempt_id or None,
+                event_type="PIPELINE_ESCALATED",
+                idempotency_key=f"escalate-fuse-{failed_attempt_id}",
+                payload={
+                    "code": "REWORK_FUSE_TRIPPED",
+                    "stage": event_type.lower(),
+                    "auto_rework_count": new_count,
+                    "max_auto_reworks": max_count,
+                    "reason": f"自动返工已达上限 ({new_count}/{max_count})，熔断挂起等待 Leader/Owner 裁决",
+                },
+            )
+            return
 
         try:
             rw_res = await self.auto_rework_dispatcher(
@@ -775,7 +822,20 @@ class PipelineScheduler:
         task = self.engine.get_task(task_id)
         pending_outbox = self.engine.has_pending_outbox(task_id)
         attempts = self.engine.list_attempts(task_id=task_id)
-        latest_attempt = attempts[-1] if attempts else None
+        # list_attempts() is ordered DESC (newest first)
+        latest_attempt = attempts[0] if attempts else None
+        active_id = task.get("active_attempt_id")
+        active_attempt = None
+        if active_id:
+            for att in attempts:
+                if att["attempt_id"] == active_id:
+                    active_attempt = att
+                    break
+            if active_attempt is None:
+                try:
+                    active_attempt = self.engine.get_attempt(str(active_id))
+                except EngineError:
+                    active_attempt = None
         review = self.engine.review_constraints(task)
         events = self.engine.list_events(task_id=task_id, limit=30, latest=True)
 
@@ -784,7 +844,7 @@ class PipelineScheduler:
             "objective": task["objective"],
             "task_status": task["status"],
             "lane": task.get("lane", "L1_STANDARD"),
-            "active_attempt_id": task.get("active_attempt_id"),
+            "active_attempt_id": active_id,
             "verified_commit_sha": task.get("verified_commit_sha"),
             "verified_evidence_ref": task.get("verified_evidence_ref"),
             "auto_rework_count": task.get("auto_rework_count", 0),
@@ -811,18 +871,18 @@ class PipelineScheduler:
             summary["settled_reason"] = "OUTBOX_PENDING"
             return False, "OUTBOX_PENDING", summary
 
-        if task.get("active_attempt_id") is not None:
-            if latest_attempt is not None and latest_attempt["status"] == "RECONCILING":
+        if active_id is not None:
+            if active_attempt is not None and active_attempt["status"] == "RECONCILING":
                 summary["settled_reason"] = "RECONCILING"
                 return True, "RECONCILING", summary
             summary["settled_reason"] = "IN_FLIGHT"
             return False, "IN_FLIGHT", summary
 
-        # Check for pipeline.escalated after the latest attempt.dispatched
+        # Check for pipeline.escalated after the latest attempt.dispatched / qa.dispatched
         latest_dispatch_seq = 0
         latest_escalated: dict[str, Any] | None = None
         for ev in events:
-            if ev["event_type"] == "attempt.dispatched" and ev["seq"] > latest_dispatch_seq:
+            if ev["event_type"] in ("attempt.dispatched", "qa.dispatched") and int(ev["seq"]) > latest_dispatch_seq:
                 latest_dispatch_seq = int(ev["seq"])
             if ev["event_type"] == "pipeline.escalated":
                 if latest_escalated is None or int(ev["seq"]) > int(latest_escalated["seq"]):
@@ -854,6 +914,7 @@ class PipelineScheduler:
         *,
         timeout_s: float = 300.0,
         wait_all: bool = False,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> dict[str, Any]:
         """Suspend with zero polling until one (or all) tasks reach a settled state."""
         clean_ids = [t.strip() for t in task_ids if isinstance(t, str) and t.strip()]
@@ -878,6 +939,13 @@ class PipelineScheduler:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         try:
             while True:
+                if is_disconnected is not None and await is_disconnected():
+                    return {
+                        "timed_out": True,
+                        "disconnected": True,
+                        "settled_task_ids": [],
+                        "tasks": {},
+                    }
                 wait_ev.clear()
                 results: dict[str, dict[str, Any]] = {}
                 settled_ids: list[str] = []
@@ -902,8 +970,9 @@ class PipelineScheduler:
                         "settled_task_ids": settled_ids,
                         "tasks": results,
                     }
+                step_wait = min(remaining, 1.0 if is_disconnected is not None else 5.0)
                 try:
-                    await asyncio.wait_for(wait_ev.wait(), timeout=min(remaining, 5.0))
+                    await asyncio.wait_for(wait_ev.wait(), timeout=step_wait)
                 except asyncio.TimeoutError:
                     pass
         finally:

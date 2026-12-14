@@ -343,7 +343,7 @@ _MIGRATION_V8_SQL = """
 ALTER TABLE tasks ADD COLUMN lane TEXT NOT NULL DEFAULT 'L1_STANDARD';
 ALTER TABLE tasks ADD COLUMN preapproved_reviewer_model TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN preapproved_reviewer_effort TEXT NOT NULL DEFAULT '';
-ALTER TABLE tasks ADD COLUMN max_auto_reworks INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE tasks ADD COLUMN max_auto_reworks INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN auto_rework_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN in_scope_paths_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE tasks ADD COLUMN out_of_scope_paths_json TEXT NOT NULL DEFAULT '[]';
@@ -365,6 +365,7 @@ CREATE TABLE IF NOT EXISTS pipeline_outbox (
     idempotency_key TEXT NOT NULL UNIQUE,
     payload_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL CHECK (status IN ('PENDING', 'PROCESSING', 'DONE', 'DEAD_LETTER')),
+    claim_version INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     available_at REAL NOT NULL,

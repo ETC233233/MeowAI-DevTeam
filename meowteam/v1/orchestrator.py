@@ -295,97 +295,132 @@ class V1Orchestrator:
 
         task = self.engine.get_task(task_id)
         repo_path = self.resolve_repo_path(str(task.get("repo_ref") or ""))
-        if repo_path is None or not task.get("base_sha") or not task.get("verify_cmd_id"):
-            return None
-
-        att = self.engine.get_attempt(attempt_id)
-        if att["status"] != "SUBMITTED":
-            return None
-
         in_scope = list(task.get("in_scope_paths") or [])
         out_scope = list(task.get("out_of_scope_paths") or [])
-        if (in_scope or out_scope) and att.get("commit_sha"):
-            from .scheduler import check_commit_scope
+        if repo_path is None or not task.get("base_sha") or not task.get("verify_cmd_id"):
+            if in_scope or out_scope:
+                with self.engine._attempt_lock(attempt_id):
+                    att = self.engine.get_attempt(attempt_id)
+                    if att["status"] != "SUBMITTED":
+                        return None
+                    fail_ev = self.evidence_root / task_id / attempt_id / "scope-violation.json"
+                    fail_ev.parent.mkdir(parents=True, exist_ok=True)
+                    summary = "SCOPE_VIOLATION: missing repo_path, base_sha, or verify_cmd_id required for scope guard"
+                    fail_ev.write_text(
+                        json.dumps({"code": "SCOPE_VIOLATION", "detail": summary}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    recorded = self.engine.record_verification(
+                        actor="verifier",
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        commit_sha=str(att.get("commit_sha") or "invalid"),
+                        verify_cmd_id=str(task.get("verify_cmd_id") or "scope_guard"),
+                        exit_code=2,
+                        evidence_ref=str(fail_ev),
+                        log_summary=summary,
+                    )
+                    return {
+                        "exit_code": 2,
+                        "commit_sha": str(att.get("commit_sha") or ""),
+                        "evidence_ref": str(fail_ev),
+                        "log_path": str(fail_ev),
+                        "log_summary": summary,
+                        "task_status": recorded["task"]["status"],
+                        "attempt_status": recorded["attempt"]["status"],
+                    }
+            return None
 
-            ok, violations, changed = check_commit_scope(
-                repo_path=repo_path,
-                base_sha=str(task["base_sha"]),
-                commit_sha=str(att["commit_sha"]),
-                in_scope_paths=in_scope,
-                out_of_scope_paths=out_scope,
-            )
-            if not ok:
-                fail_ev = self.evidence_root / task_id / attempt_id / "scope-violation.json"
+        with self.engine._attempt_lock(attempt_id):
+            att = self.engine.get_attempt(attempt_id)
+            if att["status"] != "SUBMITTED":
+                return None
+
+            if in_scope or out_scope:
+                from .scheduler import check_commit_scope
+
+                if not att.get("commit_sha"):
+                    ok, violations, changed = False, ["missing commit_sha required for scope guard"], []
+                else:
+                    ok, violations, changed = check_commit_scope(
+                        repo_path=repo_path,
+                        base_sha=str(task["base_sha"]),
+                        commit_sha=str(att["commit_sha"]),
+                        in_scope_paths=in_scope,
+                        out_of_scope_paths=out_scope,
+                    )
+                if not ok:
+                    fail_ev = self.evidence_root / task_id / attempt_id / "scope-violation.json"
+                    fail_ev.parent.mkdir(parents=True, exist_ok=True)
+                    fail_ev.write_text(
+                        json.dumps(
+                            {
+                                "code": "SCOPE_VIOLATION",
+                                "violations": violations,
+                                "changed_files": changed,
+                                "in_scope_paths": in_scope,
+                                "out_of_scope_paths": out_scope,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    summary = ("SCOPE_VIOLATION: " + "; ".join(violations))[:500]
+                    recorded = self.engine.record_verification(
+                        actor="verifier",
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        commit_sha=str(att.get("commit_sha") or "invalid"),
+                        verify_cmd_id=str(task["verify_cmd_id"]),
+                        exit_code=2,
+                        evidence_ref=str(fail_ev),
+                        log_summary=summary,
+                    )
+                    return {
+                        "exit_code": 2,
+                        "commit_sha": str(att.get("commit_sha") or ""),
+                        "evidence_ref": str(fail_ev),
+                        "log_path": str(fail_ev),
+                        "log_summary": summary,
+                        "task_status": recorded["task"]["status"],
+                        "attempt_status": recorded["attempt"]["status"],
+                    }
+
+            try:
+                recorded = self.verifier.verify_and_record(
+                    engine=self.engine,
+                    repo_path=repo_path,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                )
+            except WorktreeError as exc:
+                att = self.engine.get_attempt(attempt_id)
+                fail_ev = self.evidence_root / task_id / attempt_id / "worktree-error.json"
                 fail_ev.parent.mkdir(parents=True, exist_ok=True)
                 fail_ev.write_text(
-                    json.dumps(
-                        {
-                            "code": "SCOPE_VIOLATION",
-                            "violations": violations,
-                            "changed_files": changed,
-                            "in_scope_paths": in_scope,
-                            "out_of_scope_paths": out_scope,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
+                    json.dumps({"code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
-                summary = ("SCOPE_VIOLATION: " + "; ".join(violations))[:500]
                 recorded = self.engine.record_verification(
                     actor="verifier",
                     task_id=task_id,
                     attempt_id=attempt_id,
-                    commit_sha=str(att["commit_sha"]),
+                    commit_sha=str(att.get("commit_sha") or "invalid"),
                     verify_cmd_id=str(task["verify_cmd_id"]),
                     exit_code=2,
                     evidence_ref=str(fail_ev),
-                    log_summary=summary,
+                    log_summary=f"{exc.code}: {exc.detail}",
                 )
                 return {
                     "exit_code": 2,
-                    "commit_sha": str(att["commit_sha"]),
+                    "commit_sha": str(att.get("commit_sha") or ""),
                     "evidence_ref": str(fail_ev),
                     "log_path": str(fail_ev),
-                    "log_summary": summary,
+                    "log_summary": f"{exc.code}: {exc.detail}",
                     "task_status": recorded["task"]["status"],
                     "attempt_status": recorded["attempt"]["status"],
                 }
-
-        try:
-            recorded = self.verifier.verify_and_record(
-                engine=self.engine,
-                repo_path=repo_path,
-                task_id=task_id,
-                attempt_id=attempt_id,
-            )
-        except WorktreeError as exc:
-            att = self.engine.get_attempt(attempt_id)
-            fail_ev = self.evidence_root / task_id / attempt_id / "worktree-error.json"
-            fail_ev.parent.mkdir(parents=True, exist_ok=True)
-            fail_ev.write_text(
-                json.dumps({"code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            recorded = self.engine.record_verification(
-                actor="verifier",
-                task_id=task_id,
-                attempt_id=attempt_id,
-                commit_sha=str(att.get("commit_sha") or "invalid"),
-                verify_cmd_id=str(task["verify_cmd_id"]),
-                exit_code=2,
-                evidence_ref=str(fail_ev),
-                log_summary=f"{exc.code}: {exc.detail}",
-            )
-            return {
-                "exit_code": 2,
-                "commit_sha": str(att.get("commit_sha") or ""),
-                "evidence_ref": str(fail_ev),
-                "log_path": str(fail_ev),
-                "log_summary": f"{exc.code}: {exc.detail}",
-                "task_status": recorded["task"]["status"],
-                "attempt_status": recorded["attempt"]["status"],
-            }
 
         ver = recorded["verification"]
         return {

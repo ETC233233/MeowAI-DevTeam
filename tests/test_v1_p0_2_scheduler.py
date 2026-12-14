@@ -56,7 +56,7 @@ def _init_git_repo(repo: Path) -> str:
 
 class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.repo = self.root / "repo"
         self.base_sha = _init_git_repo(self.repo)
@@ -588,10 +588,146 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
         finally:
             await sched.stop()
 
+    async def test_sol_review_b1_to_b6_regressions(self) -> None:
+        from unittest.mock import patch
+        from meowteam.v1.hub_routes import build_scheduler_dispatchers
+        from meowteam.v1.scheduler import _STATIC_TOAST_PS_SCRIPT, send_windows_toast_nonblocking
+
+        # B1: Toast uses static PS script + JSON stdin (immune to Unicode smart quotes)
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["input"] = kwargs.get("input")
+
+        with patch("meowteam.v1.scheduler.sys.platform", "win32"), patch(
+            "meowteam.v1.scheduler.subprocess.run", side_effect=_fake_run
+        ), patch("meowteam.v1.scheduler.threading.Thread") as mock_thread:
+            mock_thread.side_effect = lambda target, **kw: type("T", (), {"start": lambda self: target()})()
+            send_windows_toast_nonblocking(title="T’$(calc)", message="M‘;whoami")
+        self.assertEqual(captured["cmd"][-1], _STATIC_TOAST_PS_SCRIPT)
+        parsed = json.loads(captured["input"])
+        self.assertIn("T’$(calc)", parsed["title"])
+        self.assertIn("M‘;whoami", parsed["message"])
+
+        # B2: Rename of forbidden file + non-ASCII path caught by --name-status -z
+        wt = self.root / "wt-rename"
+        _git(self.repo, "worktree", "add", "--detach", str(wt), self.base_sha)
+        try:
+            _git(wt, "mv", "secrets.txt", "app_moved.py")
+            (wt / "中文.py").write_text("x = 1\n", encoding="utf-8")
+            _git(wt, "add", ".")
+            _git(wt, "commit", "-m", "rename secret and add non-ascii")
+            rename_sha = _git(wt, "rev-parse", "HEAD")
+        finally:
+            _git(self.repo, "worktree", "remove", "--force", str(wt))
+        ok, violations, changed = check_commit_scope(
+            repo_path=self.repo,
+            base_sha=self.base_sha,
+            commit_sha=rename_sha,
+            in_scope_paths=["app_moved.py"],
+            out_of_scope_paths=["secrets.txt"],
+        )
+        self.assertFalse(ok)
+        self.assertIn("secrets.txt", changed)
+        self.assertIn("中文.py", changed)
+
+        # B3 + N1: Outbox claim_version fencing prevents stale worker overwriting DONE + idempotent escalation event
+        task = self.engine.create_task(actor="leader", objective="Fencing & B6 check", max_auto_reworks=1)
+        tid = task["task_id"]
+        ob1 = self.engine.enqueue_pipeline_event(
+            task_id=tid, attempt_id=None, event_type="PIPELINE_ESCALATED",
+            idempotency_key=f"dup-esc-{tid}", payload={"code": "TEST_ESC", "reason": "once"},
+        )
+        self.engine.enqueue_pipeline_event(
+            task_id=tid, attempt_id=None, event_type="PIPELINE_ESCALATED",
+            idempotency_key=f"dup-esc-{tid}", payload={"code": "TEST_ESC", "reason": "twice"},
+        )
+        esc_events = [e for e in self.engine.list_events(task_id=tid) if e["event_type"] == "pipeline.escalated"]
+        self.assertEqual(len(esc_events), 1)
+
+        claimed1 = self.engine.claim_pending_outbox(limit=5)
+        self.assertEqual(claimed1[0]["claim_version"], 1)
+        self.engine.reclaim_stale_processing_outbox(stale_after_seconds=0.0)
+        claimed2 = self.engine.claim_pending_outbox(limit=5)
+        self.assertEqual(claimed2[0]["claim_version"], 2)
+        self.assertIsNotNone(self.engine.mark_outbox_done(ob1["outbox_id"], claim_version=2))
+        # Stale worker from claim_version=1 MUST NOT overwrite DONE back to PENDING
+        self.assertIsNone(self.engine.mark_outbox_retry(ob1["outbox_id"], error="stale", claim_version=1))
+        rows = self.engine.list_pipeline_outbox(task_id=tid)
+        self.assertEqual(rows[0]["status"], "DONE")
+
+        # B4: Idempotent reserve_auto_rework on replay for same failed_attempt_id
+        d_rw = self.engine.dispatch_attempt(
+            actor="leader", task_id=tid, dispatch_id="b4-rw-01",
+            model="gpt-6.2-sol", effort="medium", client_entrypoint="codex_cli_exec",
+        )
+        real_failed_aid = d_rw["attempt"]["attempt_id"]
+        self.engine.fail_attempt(
+            attempt_id=real_failed_aid, dispatch_id="b4-rw-01", reason="test fail", source="scheduler",
+        )
+        ok1, c1, _ = self.engine.reserve_auto_rework(tid, real_failed_aid)
+        ok2, c2, _ = self.engine.reserve_auto_rework(tid, real_failed_aid)
+        ok3, c3, _ = self.engine.reserve_auto_rework(tid, "")
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual((c1, c2), (1, 1))
+        self.assertFalse(ok3)
+        self.assertEqual(c3, 1)
+
+        # B5: Non-Codex auto_qa_dispatcher escalates WITHOUT occupying any slot
+        dummy_state = type("S", (), {"codex_adapter": None})()
+        auto_qa_cb, _ = build_scheduler_dispatchers(
+            app_state_getter=lambda: dummy_state, engine=self.engine, orchestrator=self.orchestrator,
+        )
+        non_codex_res = await auto_qa_cb(
+            task=task, attempt_id="a1", commit_sha=self.base_sha,
+            reviewer_model="gemini-hydrogen", reviewer_effort="medium", dispatch_id="auto-qa-noncodex",
+        )
+        self.assertTrue(non_codex_res.get("escalated"))
+        self.assertEqual(non_codex_res.get("code"), "INTERACTIVE_DISPATCH_REQUIRED")
+        self.assertIsNone(self.engine.get_task(tid)["active_attempt_id"])
+
+        # B5: Verifier timeout exit_code=124 escalates immediately as VERIFIER_TIMEOUT
+        t_to = self.engine.create_task(actor="leader", objective="Timeout no rework", max_auto_reworks=1)
+        self.engine.enqueue_pipeline_event(
+            task_id=t_to["task_id"], attempt_id=None, event_type="VERIFY_FAILED",
+            idempotency_key=f"vf-124-{t_to['task_id']}",
+            payload={"exit_code": 124, "reason": "verifier_exit_124"},
+        )
+        sched = PipelineScheduler(self.engine, orchestrator=self.orchestrator, enable_toast=False)
+        await sched.process_once(limit=10)
+        settled_to, reason_to, info_to = sched.inspect_task_settlement(t_to["task_id"])
+        self.assertTrue(settled_to)
+        self.assertEqual(reason_to, "PIPELINE_ESCALATED")
+        self.assertEqual(info_to["escalation"]["code"], "VERIFIER_TIMEOUT")
+        self.assertEqual(self.engine.get_task(t_to["task_id"])["auto_rework_count"], 0)
+
+        # B6: inspect_task_settlement checks active_attempt_id (newest) rather than attempts[-1] (oldest)
+        t_rec = self.engine.create_task(actor="leader", objective="Active reconciling check")
+        d_old = self.engine.dispatch_attempt(
+            actor="leader", task_id=t_rec["task_id"], dispatch_id="b6-old-01",
+            model="gpt-6.2-sol", effort="medium", client_entrypoint="codex_cli_exec",
+        )
+        self.engine.fail_attempt(
+            attempt_id=d_old["attempt"]["attempt_id"], dispatch_id="b6-old-01", reason="old fail", source="scheduler",
+        )
+        d_new = self.engine.dispatch_attempt(
+            actor="leader", task_id=t_rec["task_id"], dispatch_id="b6-new-02",
+            model="gpt-6.2-sol", effort="medium", client_entrypoint="codex_cli_exec",
+        )
+        self.engine.hold_uncertain_dispatch(
+            attempt_id=d_new["attempt"]["attempt_id"], dispatch_id="b6-new-02", source="codex_cli_adapter",
+        )
+        settled_rec, reason_rec, info_rec = sched.inspect_task_settlement(t_rec["task_id"])
+        self.assertTrue(settled_rec)
+        self.assertEqual(reason_rec, "RECONCILING")
+        self.assertEqual(info_rec["latest_attempt"]["attempt_id"], d_new["attempt"]["attempt_id"])
+
 
 class TestP02HttpSseAndCli(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.state = Path(self._tmp.name) / "state"
         self.token = "owner-p0-2-secret-token-1234567890abcdef"
         self.app = build_hub(

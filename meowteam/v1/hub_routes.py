@@ -83,7 +83,7 @@ class V1TaskCreateInput(StrictModel):
     lane: str = Field(default="L1_STANDARD", max_length=32)
     preapproved_reviewer_model: str = Field(default="", max_length=64)
     preapproved_reviewer_effort: str = Field(default="", max_length=32)
-    max_auto_reworks: int | None = Field(default=None, ge=0, le=2)
+    max_auto_reworks: int | None = Field(default=None, ge=0, le=1)
     in_scope_paths: list[ShortText] = Field(default_factory=list, max_length=64)
     out_of_scope_paths: list[ShortText] = Field(default_factory=list, max_length=64)
 
@@ -382,6 +382,20 @@ def build_scheduler_dispatchers(
         reviewer_effort: str | None,
         dispatch_id: str,
     ) -> dict[str, Any]:
+        # Pre-check unattended background capability BEFORE occupying any concurrency slot!
+        qa_profile = engine.profiles.get(reviewer_model)
+        is_codex_qa = qa_profile is not None and qa_profile.pool == "work_codex"
+        if not is_codex_qa:
+            return {
+                "escalated": True,
+                "code": "INTERACTIVE_DISPATCH_REQUIRED",
+                "detail": f"复核模型 {reviewer_model} 不支持无人值守后台拉起，需由活跃会话或 Owner 手动派发（未占槽）",
+            }
+        state = app_state_getter()
+        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
+        if active_codex_adapter is None:
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+
         result = engine.dispatch_qa_review(
             actor="scheduler",
             task_id=task["task_id"],
@@ -389,27 +403,12 @@ def build_scheduler_dispatchers(
             target_commit_sha=commit_sha or None,
             model=reviewer_model,
             effort=reviewer_effort,
-            lease_seconds=600.0,
+            lease_seconds=900.0,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return result
 
         attempt = result["attempt"]
-        qa_profile = engine.profiles.get(str(attempt.get("model_id") or reviewer_model))
-        is_codex_qa = qa_profile is not None and qa_profile.pool == "work_codex"
-        if not is_codex_qa:
-            return {"outcome": "AWAITING_SESSION_CLAIM", "attempt": attempt}
-
-        state = app_state_getter()
-        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
-        if active_codex_adapter is None:
-            engine.pause_qa_review(
-                attempt_id=attempt["attempt_id"],
-                dispatch_id=attempt["dispatch_id"],
-                reason="managed Codex CLI adapter unavailable for auto-QA",
-                source="scheduler",
-            )
-            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用"}
 
         target_sha = str(result.get("target_commit_sha") or commit_sha or "")
         prepared_wt_path: str | None = None
@@ -597,31 +596,31 @@ def build_scheduler_dispatchers(
         model_id = str(dev_attempt["model_id"])
         prof = engine.profiles.get(model_id)
         is_codex = prof is not None and prof.pool == "work_codex"
-        entrypoint = str(dev_attempt.get("client_entrypoint") or ("codex_cli_exec" if is_codex else ""))
+        if not is_codex:
+            return {
+                "escalated": True,
+                "code": "INTERACTIVE_DISPATCH_REQUIRED",
+                "detail": f"执行模型 {model_id} 不支持无人值守后台返工，需人工或活跃会话介入（未占槽）",
+            }
+        state = app_state_getter()
+        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
+        if active_codex_adapter is None:
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+
+        entrypoint = str(dev_attempt.get("client_entrypoint") or "codex_cli_exec")
         result = engine.dispatch_attempt(
             actor="scheduler",
             task_id=task["task_id"],
             dispatch_id=dispatch_id,
             model=model_id,
             effort=next_effort,
-            lease_seconds=1200.0 if is_codex else 600.0,
+            lease_seconds=1200.0,
             client_entrypoint=entrypoint,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
             return result
 
         attempt = result["attempt"]
-        if not is_codex:
-            return {"outcome": "AWAITING_SESSION_CLAIM", "attempt": attempt}
-
-        state = app_state_getter()
-        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
-        if active_codex_adapter is None:
-            engine.fail_attempt(
-                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
-                reason="managed Codex CLI adapter unavailable for auto-rework", source="scheduler",
-            )
-            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用"}
 
         prepared_wt_path: str | None = None
         wt_info: dict[str, Any] | None = None
@@ -777,15 +776,32 @@ def build_scheduler_dispatchers(
                     elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
                         engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
                     else:
+                        if outcome == "FAILED_NOT_STARTED" and wt_bg and orchestrator is not None:
+                            await asyncio.to_thread(
+                                orchestrator.cleanup_attempt_worktree,
+                                repo_ref=repo_bg, worktree_path=wt_bg,
+                            )
                         fail_detail = str(
                             (codex_res.get("launch") or {}).get("detail")
                             or f"codex auto-rework outcome={outcome} exit_code={codex_res.get('exit_code')}"
                         )
-                        engine.receive_client_report(
-                            task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
-                            event_type="FAILED",
-                            payload={"entrypoint": entrypoint, "outcome": outcome, "reason": fail_detail},
-                            source="codex_cli_adapter",
+                        if outcome == "FAILED_NOT_STARTED":
+                            engine.fail_attempt(
+                                attempt_id=aid_bg, dispatch_id=did_bg,
+                                reason=fail_detail[:500], source="codex_cli_adapter",
+                            )
+                        else:
+                            engine.receive_client_report(
+                                task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                                event_type="FAILED",
+                                payload={"entrypoint": entrypoint, "outcome": outcome, "reason": fail_detail},
+                                source="codex_cli_adapter",
+                            )
+                        engine.enqueue_pipeline_event(
+                            task_id=tid_bg, attempt_id=aid_bg,
+                            event_type="PIPELINE_ESCALATED",
+                            idempotency_key=f"escalate-rework-failed-{aid_bg}",
+                            payload={"code": outcome or "REWORK_FAILED", "stage": "auto_rework", "reason": fail_detail[:300]},
                         )
                 except (Exception, asyncio.CancelledError):
                     try:
@@ -2796,25 +2812,28 @@ def build_v1_engine_routes(
             raise Problem(422, "timeout_s 必须在 0.05 到 600 之间")
         wait_all = (r.query_params.get("wait_all") or "").strip().lower() in ("1", "true", "yes")
         active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler or PipelineScheduler(engine)
-        res = await active_sched.await_tasks(task_ids, timeout_s=timeout_s, wait_all=wait_all)
+        res = await active_sched.await_tasks(
+            task_ids, timeout_s=timeout_s, wait_all=wait_all, is_disconnected=r.is_disconnected,
+        )
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
     async def pipeline_events_stream_endpoint(r: Request):
         require_verified_read_auth(r)
         task_filter = (r.query_params.get("task_id") or "").strip() or None
         once = (r.query_params.get("once") or "").strip().lower() in ("1", "true", "yes")
-        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
-        ephemeral = active_sched is None
-        if active_sched is None:
-            active_sched = PipelineScheduler(engine)
-            active_sched._loop = asyncio.get_running_loop()
-            engine.add_state_listener(active_sched._on_engine_notification)
-            active_sched._listener_registered = True
-
-        queue = active_sched.subscribe_sse()
+        configured_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
 
         async def _event_gen():
+            active_sched = configured_sched
+            ephemeral = active_sched is None
+            queue = None
             try:
+                if active_sched is None:
+                    active_sched = PipelineScheduler(engine)
+                    active_sched._loop = asyncio.get_running_loop()
+                    engine.add_state_listener(active_sched._on_engine_notification)
+                    active_sched._listener_registered = True
+                queue = active_sched.subscribe_sse()
                 yield f"event: connected\ndata: {json.dumps({'ok': True, 'task_id': task_filter}, ensure_ascii=False)}\n\n"
                 if once:
                     return
@@ -2834,8 +2853,9 @@ def build_v1_engine_routes(
             except asyncio.CancelledError:
                 return
             finally:
-                active_sched.unsubscribe_sse(queue)
-                if ephemeral:
+                if active_sched is not None and queue is not None:
+                    active_sched.unsubscribe_sse(queue)
+                if ephemeral and active_sched is not None:
                     engine.remove_state_listener(active_sched._on_engine_notification)
                     active_sched._listener_registered = False
 
