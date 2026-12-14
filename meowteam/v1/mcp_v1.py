@@ -216,16 +216,72 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         """Get full V1 task detail, attempts, sessions, and verification audit events."""
         return await hub.request(f"engine/tasks/{task_id}")
 
+    @mcp.tool(annotations=READ)
+    async def v1_get_leader_brief() -> dict[str, Any]:
+        """Get a compact (<1500 Token) structured battle snapshot for instant Leader takeover (lease, active tasks, ready_for_merge, escalations, pools)."""
+        return await hub.request("engine/leader/brief")
+
+    @mcp.tool(annotations=READ)
+    async def v1_get_metrics(limit: int = 500) -> dict[str, Any]:
+        """Get durable post-task performance metrics per model and (model, effort): first_pass_rate, rework_rate, silent_failure_rate, avg_duration_seconds."""
+        clamped = max(1, min(int(limit), 2000))
+        return await hub.request(f"engine/metrics?limit={clamped}")
+
     @mcp.tool(annotations=WRITE)
-    async def v1_propose_team(task_id: str, kind: str, model: str, reviewer: str, reason: str) -> dict[str, Any]:
+    async def v1_leader_lease(
+        action: str = "status",
+        epoch: int | None = None,
+        ttl_seconds: float = 120.0,
+        handoff_note: str = "",
+    ) -> dict[str, Any]:
+        """Manage the single active leader lease: action in ('status', 'acquire', 'heartbeat', 'release')."""
+        clean = (action or "status").strip().lower()
+        if clean == "status":
+            return await hub.request("engine/leader/lease")
+        if clean == "acquire":
+            body: dict[str, Any] = {
+                "holder_model_id": hub.default_model,
+                "holder_client_app": hub.client_app,
+                "holder_session_id": hub.session_id,
+                "ttl_seconds": ttl_seconds,
+                "handoff_note": handoff_note,
+            }
+            if epoch is not None:
+                body["expected_epoch"] = epoch
+            return await hub.request("engine/leader/lease/acquire", method="POST", body=body)
+        if clean == "heartbeat":
+            if epoch is None:
+                return {"ok": False, "error": "heartbeat requires current epoch"}
+            return await hub.request(
+                "engine/leader/lease/heartbeat",
+                method="POST",
+                body={"epoch": epoch, "ttl_seconds": ttl_seconds},
+            )
+        if clean == "release":
+            body = {"handoff_note": handoff_note}
+            if epoch is not None:
+                body["epoch"] = epoch
+            return await hub.request("engine/leader/lease/release", method="POST", body=body)
+        return {"ok": False, "error": f"unsupported action: {action}"}
+
+    @mcp.tool(annotations=WRITE)
+    async def v1_propose_team(
+        task_id: str,
+        kind: str,
+        model: str,
+        reviewer: str,
+        reason: str,
+        leader_epoch: int | None = None,
+    ) -> dict[str, Any]:
         """Call v1_get_subscriptions before choosing models. Propose a team for 15 minutes
         as an Owner-bound leader. No dispatch or quota override.
         kind: core_engine, bridge, integration, bugfix, regression_test, unit_test, repo_scan.
         Use canonical model IDs and a short public rationale. Never include credentials.
         """
+        extra = {"X-Leader-Epoch": str(leader_epoch)} if leader_epoch is not None else None
         return await hub.request("engine/team/propose", method="POST", body={
             "task_id": task_id, "kind": kind, "model": model, "reviewer": reviewer, "reason": reason,
-        })
+        }, extra_headers=extra)
 
     @mcp.tool(annotations=WRITE)
     async def v1_create_task(
@@ -241,6 +297,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         max_auto_reworks: int | None = None,
         in_scope_paths: list[str] | None = None,
         out_of_scope_paths: list[str] | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Create a V1 engineering task on 8770 (requires Owner-registered Leader MCP binding)."""
         body: dict[str, Any] = {
@@ -261,7 +318,8 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             body["in_scope_paths"] = in_scope_paths
         if out_of_scope_paths is not None:
             body["out_of_scope_paths"] = out_of_scope_paths
-        return await hub.request("engine/tasks", method="POST", body=body)
+        extra = {"X-Leader-Epoch": str(leader_epoch)} if leader_epoch is not None else None
+        return await hub.request("engine/tasks", method="POST", body=body, extra_headers=extra)
 
     @mcp.tool(annotations=READ)
     async def v1_await_pipeline(
@@ -295,6 +353,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         session_id: str | None = None,
         conversation_id: str | None = None,
         client_entrypoint: str = "",
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Dispatch a V1 task attempt with an explicit Idempotency-Key (requires Owner-registered Leader MCP binding)."""
         body: dict[str, Any] = {
@@ -311,11 +370,14 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             body["session_id"] = session_id
         if conversation_id is not None:
             body["conversation_id"] = conversation_id
+        extra = {"Idempotency-Key": idempotency_key}
+        if leader_epoch is not None:
+            extra["X-Leader-Epoch"] = str(leader_epoch)
         return await hub.request(
             "engine/dispatch",
             method="POST",
             body=body,
-            extra_headers={"Idempotency-Key": idempotency_key},
+            extra_headers=extra,
             timeout=180.0,
         )
 
@@ -330,6 +392,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         lease_seconds: float = 300.0,
         session_id: str | None = None,
         conversation_id: str | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Dispatch an independent QA review attempt with an explicit Idempotency-Key (requires Owner-registered Leader MCP binding)."""
         body: dict[str, Any] = {
@@ -347,11 +410,14 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             body["session_id"] = session_id
         if conversation_id is not None:
             body["conversation_id"] = conversation_id
+        extra = {"Idempotency-Key": idempotency_key}
+        if leader_epoch is not None:
+            extra["X-Leader-Epoch"] = str(leader_epoch)
         return await hub.request(
             "engine/qa/dispatch",
             method="POST",
             body=body,
-            extra_headers={"Idempotency-Key": idempotency_key},
+            extra_headers=extra,
             timeout=180.0,
         )
 

@@ -425,6 +425,8 @@ class V1ControlEngine:
         max_auto_reworks: int | None = None,
         in_scope_paths: list[str] | None = None,
         out_of_scope_paths: list[str] | None = None,
+        leader_binding_id: str | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader"):
             self._audit_rejection(code="AUTH_FAILED", detail="only owner or leader can create tasks", source=actor)
@@ -460,6 +462,10 @@ class V1ControlEngine:
         tid = _clean_text(task_id, "task_id", required=False, max_len=64) or uuid4().hex
         now_iso = self._now_iso()
         with self._tx() as conn:
+            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+                self._verify_leader_fencing_tx(
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=self._now()
+                )
             conn.execute(
                 """
                 INSERT INTO tasks(
@@ -1108,6 +1114,8 @@ class V1ControlEngine:
         client_entrypoint: str = "",
         rework_from: str | None = None,
         task_kind: str | None = None,
+        leader_binding_id: str | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader", "scheduler"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
@@ -1169,6 +1177,10 @@ class V1ControlEngine:
         now = self._now()
         now_iso = _iso_from_ts(now)
         with self._tx() as conn:
+            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+                self._verify_leader_fencing_tx(
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
+                )
             # 1. Dispatch idempotency check (persisted before external side-effects)
             existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_dispatch_id,)).fetchone()
             if existing is not None:
@@ -1350,6 +1362,8 @@ class V1ControlEngine:
         override_id: str | None = None,
         session_id: str | None = None,
         conversation_id: str | None = None,
+        leader_binding_id: str | None = None,
+        leader_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Dispatch a dedicated independent reviewer without falling back to the executor."""
         if actor not in ("owner", "leader", "scheduler"):
@@ -1409,6 +1423,10 @@ class V1ControlEngine:
 
         resolved_target_sha = _clean_text(target_commit_sha, "target_commit_sha", required=False, max_len=64)
         with self._tx() as conn:
+            if actor == "leader" and (leader_binding_id is not None or leader_epoch is not None):
+                self._verify_leader_fencing_tx(
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
+                )
             existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_dispatch_id,)).fetchone()
             task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task_row is None:
@@ -4707,3 +4725,624 @@ class V1ControlEngine:
     def increment_auto_rework(self, task_id: str) -> tuple[bool, int, int]:
         """Backwards-compatible wrapper for atomic auto-rework reservation."""
         return self.reserve_auto_rework(task_id, "")
+
+    # ---------------------------------------- P2: Single Active Leader Lease, Brief & Metrics
+
+    DEFAULT_STANDBY_ORDER: tuple[str, ...] = (
+        "gemini-neon",
+        "gpt-6.2-sol",
+        "deepseek-v4.1-flash-1017",
+        "claude-sonnet-5.5",
+    )
+
+    def _ensure_leader_lease_row(self, conn: sqlite3.Connection) -> sqlite3.Row:
+        now_iso = self._now_iso()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO leader_lease(
+                singleton_id, holder_binding_id, holder_model_id, holder_client_app,
+                holder_session_id, epoch, heartbeat_at, expires_at,
+                standby_order_json, handoff_note, updated_at
+            ) VALUES (1, '', '', '', '', 0, 0, 0, ?, '', ?)
+            """,
+            (json.dumps(list(self.DEFAULT_STANDBY_ORDER), ensure_ascii=False), now_iso),
+        )
+        row = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+        assert row is not None
+        return row
+
+    @staticmethod
+    def _lease_dict(row: sqlite3.Row, now: float) -> dict[str, Any]:
+        holder = str(row["holder_binding_id"] or "")
+        expires_at = float(row["expires_at"] or 0.0)
+        epoch = int(row["epoch"] or 0)
+        active = bool(holder and expires_at > now)
+        expired = bool(holder and expires_at <= now)
+        try:
+            standby = json.loads(row["standby_order_json"] or "[]")
+            if not isinstance(standby, list):
+                standby = []
+        except ValueError:
+            standby = []
+        return {
+            "epoch": epoch,
+            "holder_binding_id": holder,
+            "holder_model_id": str(row["holder_model_id"] or ""),
+            "holder_client_app": str(row["holder_client_app"] or ""),
+            "holder_session_id": str(row["holder_session_id"] or ""),
+            "heartbeat_at": float(row["heartbeat_at"] or 0.0),
+            "expires_at": expires_at,
+            "active": active,
+            "expired": expired,
+            "ttl_remaining_seconds": max(0.0, round(expires_at - now, 1)) if active else 0.0,
+            "standby_order": standby,
+            "handoff_note": str(row["handoff_note"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def _verify_leader_fencing_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        binding_id: str | None,
+        claimed_epoch: int | None,
+        now: float,
+    ) -> None:
+        """Enforce single active leader fencing atomically inside BEGIN IMMEDIATE transaction."""
+        row = self._ensure_leader_lease_row(conn)
+        cur_epoch = int(row["epoch"] or 0)
+        cur_holder = str(row["holder_binding_id"] or "")
+        cur_expires = float(row["expires_at"] or 0.0)
+        active = bool(cur_holder and cur_expires > now)
+
+        if claimed_epoch is not None and int(claimed_epoch) != cur_epoch:
+            raise EngineError(
+                409,
+                "STALE_LEADER_EPOCH",
+                f"领队任期已过期（请求 epoch={claimed_epoch}，当前 epoch={cur_epoch}），请先获取最新租约或交接简报",
+            )
+        # Backwards compatible when lease system has never been activated (epoch == 0).
+        if cur_epoch == 0:
+            return
+        clean_bid = str(binding_id or "").strip()
+        if not active:
+            raise EngineError(
+                409,
+                "STALE_LEADER_EPOCH",
+                f"当前无活跃值班领队租约（epoch={cur_epoch} 已过期或已释放），请先重新申领领队租约",
+            )
+        if not clean_bid or clean_bid != cur_holder:
+            raise EngineError(
+                409,
+                "STALE_LEADER_EPOCH",
+                f"指挥权已移交至另一值班领队（epoch={cur_epoch}），旧领队请求已拦截",
+            )
+
+    def verify_leader_fencing(
+        self,
+        *,
+        binding_id: str | None = None,
+        claimed_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate a Leader MCP binding against the active leader_lease epoch."""
+        now = self._now()
+        with self._tx() as conn:
+            self._verify_leader_fencing_tx(conn, binding_id=binding_id, claimed_epoch=claimed_epoch, now=now)
+            row = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+            assert row is not None
+            return self._lease_dict(row, now)
+
+    def get_leader_lease(self) -> dict[str, Any]:
+        now = self._now()
+        with self._tx() as conn:
+            row = self._ensure_leader_lease_row(conn)
+            return self._lease_dict(row, now)
+
+    def acquire_leader_lease(
+        self,
+        *,
+        actor: str,
+        holder_binding_id: str,
+        holder_model_id: str = "",
+        holder_client_app: str = "",
+        holder_session_id: str = "",
+        ttl_seconds: float = 120.0,
+        force: bool = False,
+        expected_epoch: int | None = None,
+        handoff_note: str = "",
+    ) -> dict[str, Any]:
+        """Atomically acquire, renew, or Owner-preempt the singleton active leader lease."""
+        if actor not in ("owner", "leader"):
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 或 Leader 可操作领队租约")
+        if force and actor != "owner":
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可强制切换值班领队")
+        clean_bid = _clean_text(holder_binding_id, "holder_binding_id", max_len=128)
+        clean_model = _clean_text(holder_model_id, "holder_model_id", required=False, max_len=64)
+        clean_client = _clean_text(holder_client_app, "holder_client_app", required=False, max_len=64)
+        clean_sess = _clean_text(holder_session_id, "holder_session_id", required=False, max_len=128)
+        clean_note = _clean_text(handoff_note, "handoff_note", required=False, max_len=600)
+        ttl = float(ttl_seconds)
+        if not (10.0 <= ttl <= 3600.0):
+            raise EngineError(422, "INVALID_REQUEST", "ttl_seconds 必须在 10 到 3600 之间")
+
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            row = self._ensure_leader_lease_row(conn)
+            cur_epoch = int(row["epoch"] or 0)
+            cur_holder = str(row["holder_binding_id"] or "")
+            cur_expires = float(row["expires_at"] or 0.0)
+            cur_active = bool(cur_holder and cur_expires > now)
+
+            if force:
+                new_epoch = cur_epoch + 1
+                outcome = "TAKEN_OVER"
+                ev_type = "leader.lease_taken_over"
+            else:
+                if expected_epoch is not None and int(expected_epoch) != cur_epoch:
+                    raise EngineError(
+                        409,
+                        "STALE_LEADER_EPOCH",
+                        f"expected_epoch={expected_epoch} 与当前 epoch={cur_epoch} 不一致",
+                    )
+                if cur_active and cur_holder != clean_bid:
+                    raise EngineError(
+                        409,
+                        "LEADER_LEASE_HELD",
+                        f"当前值班领队租约有效（holder={row['holder_model_id'] or cur_holder}, epoch={cur_epoch}），需等待过期或由 Owner 强制交棒",
+                    )
+                if cur_active and cur_holder == clean_bid:
+                    new_epoch = cur_epoch
+                    outcome = "RENEWED"
+                    ev_type = "leader.lease_renewed"
+                else:
+                    new_epoch = cur_epoch + 1
+                    outcome = "ACQUIRED"
+                    ev_type = "leader.lease_acquired"
+
+            next_note = clean_note if clean_note else str(row["handoff_note"] or "")
+            conn.execute(
+                """
+                UPDATE leader_lease
+                SET holder_binding_id=?, holder_model_id=?, holder_client_app=?,
+                    holder_session_id=?, epoch=?, heartbeat_at=?, expires_at=?,
+                    handoff_note=?, updated_at=?
+                WHERE singleton_id=1
+                """,
+                (
+                    clean_bid,
+                    clean_model or str(row["holder_model_id"] or ""),
+                    clean_client or str(row["holder_client_app"] or ""),
+                    clean_sess,
+                    new_epoch,
+                    now,
+                    now + ttl,
+                    next_note,
+                    now_iso,
+                ),
+            )
+            if outcome != "RENEWED":
+                self._append_event(
+                    conn,
+                    event_type=ev_type,
+                    source=actor,
+                    payload_summary={
+                        "previous_holder": cur_holder,
+                        "previous_epoch": cur_epoch,
+                        "holder_binding_id": clean_bid,
+                        "holder_model_id": clean_model,
+                        "holder_client_app": clean_client,
+                        "epoch": new_epoch,
+                        "expires_at": now + ttl,
+                        "handoff_note": clean_note,
+                    },
+                )
+            updated = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+            assert updated is not None
+            return {"outcome": outcome, "lease": self._lease_dict(updated, now)}
+
+    def heartbeat_leader_lease(
+        self,
+        *,
+        holder_binding_id: str,
+        epoch: int,
+        ttl_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Renew active leader lease; rejects stale epoch or non-holder."""
+        clean_bid = _clean_text(holder_binding_id, "holder_binding_id", max_len=128)
+        ttl = float(ttl_seconds)
+        if not (10.0 <= ttl <= 3600.0):
+            raise EngineError(422, "INVALID_REQUEST", "ttl_seconds 必须在 10 到 3600 之间")
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            row = self._ensure_leader_lease_row(conn)
+            cur_epoch = int(row["epoch"] or 0)
+            cur_holder = str(row["holder_binding_id"] or "")
+            cur_expires = float(row["expires_at"] or 0.0)
+            if cur_epoch != int(epoch) or cur_holder != clean_bid or cur_expires <= now:
+                raise EngineError(
+                    409,
+                    "STALE_LEADER_EPOCH",
+                    f"领队心跳续约被拒绝（请求 epoch={epoch}，当前 epoch={cur_epoch}，租约已失效或已易主）",
+                )
+            conn.execute(
+                """
+                UPDATE leader_lease
+                SET heartbeat_at=?, expires_at=?, updated_at=?
+                WHERE singleton_id=1 AND epoch=? AND holder_binding_id=?
+                """,
+                (now, now + ttl, now_iso, cur_epoch, clean_bid),
+            )
+            updated = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+            assert updated is not None
+            return {"outcome": "RENEWED", "lease": self._lease_dict(updated, now)}
+
+    def release_leader_lease(
+        self,
+        *,
+        actor: str,
+        holder_binding_id: str = "",
+        epoch: int | None = None,
+        handoff_note: str = "",
+    ) -> dict[str, Any]:
+        """Vacate the active leader lease and advance epoch so stale holders cannot write."""
+        if actor not in ("owner", "leader"):
+            raise EngineError(403, "AUTH_FAILED", "无权释放领队租约")
+        clean_note = _clean_text(handoff_note, "handoff_note", required=False, max_len=600)
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            row = self._ensure_leader_lease_row(conn)
+            cur_epoch = int(row["epoch"] or 0)
+            cur_holder = str(row["holder_binding_id"] or "")
+            if actor != "owner":
+                if not holder_binding_id or holder_binding_id != cur_holder:
+                    raise EngineError(409, "STALE_LEADER_EPOCH", "非当前值班领队，无法释放租约")
+                if epoch is not None and int(epoch) != cur_epoch:
+                    raise EngineError(409, "STALE_LEADER_EPOCH", "任期不匹配，无法释放租约")
+            new_epoch = cur_epoch + 1
+            conn.execute(
+                """
+                UPDATE leader_lease
+                SET holder_binding_id='', holder_model_id='', holder_client_app='',
+                    holder_session_id='', epoch=?, expires_at=0, handoff_note=?, updated_at=?
+                WHERE singleton_id=1
+                """,
+                (new_epoch, clean_note, now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="leader.lease_released",
+                source=actor,
+                payload_summary={
+                    "previous_holder": cur_holder,
+                    "previous_epoch": cur_epoch,
+                    "epoch": new_epoch,
+                    "handoff_note": clean_note,
+                },
+            )
+            updated = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+            assert updated is not None
+            return {"outcome": "RELEASED", "lease": self._lease_dict(updated, now)}
+
+    def set_leader_standby_order(self, *, actor: str, standby_order: list[str]) -> dict[str, Any]:
+        """Persist Owner-configured leader succession order."""
+        if actor != "owner":
+            raise EngineError(403, "AUTH_FAILED", "仅 Owner 可设置领队候补顺位")
+        if not isinstance(standby_order, list) or not standby_order or len(standby_order) > 10:
+            raise EngineError(422, "INVALID_REQUEST", "standby_order 须为 1-10 个有效模型 ID")
+        canonical: list[str] = []
+        for raw_m in standby_order:
+            prof = self.profiles.get(str(raw_m or ""))
+            if prof is None:
+                raise EngineError(422, "MODEL_UNKNOWN", f"候补队列包含未知模型：{raw_m}")
+            if prof.model_id not in canonical:
+                canonical.append(prof.model_id)
+        now = self._now()
+        now_iso = _iso_from_ts(now)
+        with self._tx() as conn:
+            self._ensure_leader_lease_row(conn)
+            conn.execute(
+                "UPDATE leader_lease SET standby_order_json=?, updated_at=? WHERE singleton_id=1",
+                (json.dumps(canonical, ensure_ascii=False), now_iso),
+            )
+            self._append_event(
+                conn,
+                event_type="leader.standby_updated",
+                source=actor,
+                payload_summary={"standby_order": canonical},
+            )
+            updated = conn.execute("SELECT * FROM leader_lease WHERE singleton_id=1").fetchone()
+            assert updated is not None
+            return self._lease_dict(updated, now)
+
+    def get_leader_brief(self, *, readings: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Assemble a compact (<1500 Token) structured battle snapshot directly from SQLite for instant takeover."""
+        from ..subscriptions import pool_pacing
+
+        now = self._now()
+        lease = self.get_leader_lease()
+        with self._lock:
+            task_rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE status NOT IN ('MERGED', 'CLOSED') ORDER BY updated_at DESC LIMIT 20"
+            ).fetchall()
+            pending_outbox_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM pipeline_outbox WHERE status IN ('PENDING', 'PROCESSING')"
+                ).fetchone()[0]
+            )
+            dead_letter_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM pipeline_outbox WHERE status='DEAD_LETTER'"
+                ).fetchone()[0]
+            )
+            esc_rows = self._conn.execute(
+                """
+                SELECT task_id, attempt_id, payload_summary, created_at
+                FROM events
+                WHERE event_type='pipeline.escalated'
+                ORDER BY seq DESC LIMIT 8
+                """
+            ).fetchall()
+            dec_rows = self._conn.execute(
+                """
+                SELECT event_type, source, task_id, payload_summary, created_at
+                FROM events
+                WHERE event_type IN (
+                    'task.created', 'qa.passed', 'qa.failed', 'merge.approved',
+                    'leader.lease_acquired', 'leader.lease_taken_over', 'leader.lease_released'
+                )
+                ORDER BY seq DESC LIMIT 10
+                """
+            ).fetchall()
+            pools_raw = self.list_pool_states()
+
+        active_tasks: list[dict[str, Any]] = []
+        ready_for_merge: list[dict[str, Any]] = []
+        in_flight_count = 0
+        reconciling_count = 0
+        for row in task_rows:
+            t = self._task_dict(row)
+            rev = self.review_constraints(t)
+            active_att = None
+            if t.get("active_attempt_id"):
+                try:
+                    a = self.get_attempt(t["active_attempt_id"])
+                    if a["status"] == "RECONCILING":
+                        reconciling_count += 1
+                    else:
+                        in_flight_count += 1
+                    active_att = {
+                        "attempt_id": a["attempt_id"],
+                        "model_id": a["model_id"],
+                        "effort": a["effort"],
+                        "status": a["status"],
+                        "workspace_path": a.get("workspace_path") or "",
+                    }
+                except EngineError:
+                    active_att = None
+            item = {
+                "task_id": t["task_id"],
+                "objective": str(t["objective"])[:100],
+                "status": t["status"],
+                "lane": t.get("lane", "L1_STANDARD"),
+                "preapproved_reviewer": t.get("preapproved_reviewer_model", ""),
+                "reworks": f"{t.get('auto_rework_count', 0)}/{t.get('max_auto_reworks', 0)}",
+                "review_passed": bool(rev.get("passed")),
+                "review_rejected": bool(rev.get("rejected")),
+                "active_attempt": active_att,
+            }
+            if len(active_tasks) < 12:
+                active_tasks.append(item)
+            if t["status"] == "VERIFIED" and rev.get("passed"):
+                ready_for_merge.append(
+                    {
+                        "task_id": t["task_id"],
+                        "objective": str(t["objective"])[:100],
+                        "verified_commit_sha": t.get("verified_commit_sha") or "",
+                    }
+                )
+
+        escalations = []
+        for er in esc_rows:
+            ps = json.loads(er["payload_summary"] or "{}")
+            escalations.append(
+                {
+                    "task_id": er["task_id"],
+                    "code": ps.get("code", ""),
+                    "stage": ps.get("stage", ""),
+                    "reason": str(ps.get("reason") or "")[:160],
+                    "at": er["created_at"],
+                }
+            )
+
+        recent_decisions = []
+        for dr in dec_rows:
+            ps = json.loads(dr["payload_summary"] or "{}")
+            recent_decisions.append(
+                {
+                    "event": dr["event_type"],
+                    "source": dr["source"],
+                    "task_id": dr["task_id"],
+                    "note": str(
+                        ps.get("objective")
+                        or ps.get("handoff_note")
+                        or ps.get("reason")
+                        or ps.get("holder_model_id")
+                        or ""
+                    )[:100],
+                    "at": dr["created_at"],
+                }
+            )
+
+        pools_brief = []
+        for p in pools_raw:
+            pid = p["pool_id"]
+            p_key = "antigravity_claude_gpt" if pid == "claude" else pid
+            pacing = pool_pacing(p_key, readings[p_key]) if isinstance(readings, dict) and p_key in readings else None
+            pools_brief.append(
+                {
+                    "pool_id": pid,
+                    "availability": p["effective_availability"],
+                    "slots": f"{p['in_use_slots']}/{p['effective_max_slots']}",
+                    "pacing_tag": pacing["pacing_tag"] if pacing else None,
+                    "remaining_pct": pacing["remaining_pct"] if pacing else None,
+                    "balance_cny": pacing["balance_cny"] if pacing else None,
+                }
+            )
+
+        return {
+            "generated_at": _iso_from_ts(now),
+            "degraded_scheduler_only": not lease["active"],
+            "lease": lease,
+            "summary": {
+                "open_or_active_tasks": len(task_rows),
+                "ready_for_merge": len(ready_for_merge),
+                "in_flight_attempts": in_flight_count,
+                "reconciling_attempts": reconciling_count,
+                "pending_outbox": pending_outbox_count,
+                "dead_letter_outbox": dead_letter_count,
+            },
+            "ready_for_merge": ready_for_merge,
+            "active_tasks": active_tasks,
+            "escalations": escalations,
+            "recent_decisions": recent_decisions,
+            "pools": pools_brief,
+        }
+
+    def get_model_metrics(self, *, limit_attempts: int = 500) -> dict[str, Any]:
+        """Compute post-task performance metrics per model and (model, effort) from durable attempt history."""
+        safe_limit = max(1, min(int(limit_attempts), 2000))
+        with self._lock:
+            att_rows = self._conn.execute(
+                """
+                SELECT attempt_id, task_id, model_id, effort, status, failure_reason,
+                       commit_sha, created_at, updated_at
+                FROM attempts
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            qa_ids = {
+                str(r[0])
+                for r in self._conn.execute(
+                    "SELECT DISTINCT attempt_id FROM events WHERE event_type='qa.dispatched' AND attempt_id IS NOT NULL"
+                ).fetchall()
+            }
+            submitted_ids = {
+                str(r[0])
+                for r in self._conn.execute(
+                    "SELECT DISTINCT attempt_id FROM events WHERE event_type='client.submitted' AND attempt_id IS NOT NULL"
+                ).fetchall()
+            }
+
+        def _parse_ts(raw: str | None) -> float | None:
+            if not raw:
+                return None
+            try:
+                return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+
+        def _bucket() -> dict[str, Any]:
+            return {
+                "total_attempts": 0,
+                "dev_attempts": 0,
+                "qa_attempts": 0,
+                "verified_count": 0,
+                "failed_count": 0,
+                "reconciling_count": 0,
+                "cancelled_count": 0,
+                "first_dev_tasks": 0,
+                "first_pass_tasks": 0,
+                "reworked_tasks": 0,
+                "silent_failures": 0,
+                "duration_sum": 0.0,
+                "duration_samples": 0,
+            }
+
+        by_model: dict[str, dict[str, Any]] = {}
+        by_model_effort: dict[tuple[str, str], dict[str, Any]] = {}
+        seen_dev_task_model: dict[tuple[str, str], int] = {}
+
+        for row in att_rows:
+            aid = str(row["attempt_id"])
+            tid = str(row["task_id"])
+            mid = str(row["model_id"] or "unknown")
+            eff = str(row["effort"] or "unknown")
+            st = str(row["status"] or "")
+            is_qa = aid in qa_ids
+            is_readonly_cancel = st == "CANCELLED" and str(row["failure_reason"] or "") == "readonly_completed_slot_released"
+
+            mb = by_model.setdefault(mid, _bucket())
+            eb = by_model_effort.setdefault((mid, eff), _bucket())
+
+            dur = None
+            t0, t1 = _parse_ts(row["created_at"]), _parse_ts(row["updated_at"])
+            if t0 is not None and t1 is not None and t1 >= t0 and st in ("VERIFIED", "FAILED", "CANCELLED"):
+                dur = t1 - t0
+
+            dev_idx = 0
+            if not is_qa and not is_readonly_cancel:
+                key = (tid, mid)
+                dev_idx = seen_dev_task_model.get(key, 0) + 1
+                seen_dev_task_model[key] = dev_idx
+
+            for b in (mb, eb):
+                b["total_attempts"] += 1
+                if is_qa:
+                    b["qa_attempts"] += 1
+                else:
+                    b["dev_attempts"] += 1
+                if st == "VERIFIED":
+                    b["verified_count"] += 1
+                elif st == "FAILED":
+                    b["failed_count"] += 1
+                elif st == "RECONCILING":
+                    b["reconciling_count"] += 1
+                elif st == "CANCELLED":
+                    b["cancelled_count"] += 1
+
+                if not is_qa and not is_readonly_cancel:
+                    if dev_idx == 1 and st in ("VERIFIED", "FAILED", "RECONCILING"):
+                        b["first_dev_tasks"] += 1
+                        if st == "VERIFIED":
+                            b["first_pass_tasks"] += 1
+                    elif dev_idx == 2:
+                        b["reworked_tasks"] += 1
+                    if st == "RECONCILING" or (st == "FAILED" and aid not in submitted_ids):
+                        b["silent_failures"] += 1
+
+                if dur is not None:
+                    b["duration_sum"] += dur
+                    b["duration_samples"] += 1
+
+        def _finalize(b: dict[str, Any]) -> dict[str, Any]:
+            first_dev = b["first_dev_tasks"]
+            dev_n = max(1, b["dev_attempts"])
+            return {
+                "total_attempts": b["total_attempts"],
+                "dev_attempts": b["dev_attempts"],
+                "qa_attempts": b["qa_attempts"],
+                "verified_count": b["verified_count"],
+                "failed_count": b["failed_count"],
+                "reconciling_count": b["reconciling_count"],
+                "cancelled_count": b["cancelled_count"],
+                "first_pass_rate": round(b["first_pass_tasks"] / first_dev, 4) if first_dev > 0 else None,
+                "rework_rate": round(b["reworked_tasks"] / first_dev, 4) if first_dev > 0 else None,
+                "silent_failure_rate": round(b["silent_failures"] / dev_n, 4) if b["dev_attempts"] > 0 else None,
+                "avg_duration_seconds": (
+                    round(b["duration_sum"] / b["duration_samples"], 2) if b["duration_samples"] > 0 else None
+                ),
+            }
+
+        return {
+            "sample_attempts": len(att_rows),
+            "by_model": {mid: _finalize(b) for mid, b in sorted(by_model.items())},
+            "by_model_effort": [
+                {"model_id": mid, "effort": eff, **_finalize(b)}
+                for (mid, eff), b in sorted(by_model_effort.items())
+            ],
+        }

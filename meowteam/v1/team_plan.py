@@ -667,6 +667,13 @@ def routes(engine, control, resolve, orchestrator):
         binding = r.app.state.cockpit.verify_mcp_binding(bearer.partition(" ")[2])
         if not leader_member(r.app, binding):
             raise Problem(403, "仅 Owner 绑定的 Leader 能提出建议")
+        raw_epoch = (r.headers.get("x-leader-epoch") or "").strip()
+        claimed_epoch = None
+        if raw_epoch:
+            if not raw_epoch.isdigit():
+                raise Problem(422, "X-Leader-Epoch 必须为非负整数")
+            claimed_epoch = int(raw_epoch)
+        engine.verify_leader_fencing(binding_id=binding["binding_id"], claimed_epoch=claimed_epoch)
         body = await payload(r, Proposal)
         task = engine.get_task(body.task_id)
         if not body.reason.strip() or body.kind not in KINDS or body.model == body.reviewer:

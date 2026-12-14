@@ -35,6 +35,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "antigravity_agentapi",
         "client_app": "antigravity",
         "label": "Antigravity (agentapi)",
+        "execution_mode": "interactive_session",
+        "can_background_spawn": False,
+        "needs_active_session": True,
+        "badge_label": "💬 会话接单",
         "supported_models": ("gemini-neon", "gemini-hydrogen", "gemini-carbon"),
         "capabilities": {
             "active_wake": {"supported": True, "verification": "verified_live", "note": "agentapi send-message / new-conversation 已实机验证"},
@@ -51,6 +55,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "chatgpt_desktop_session",
         "client_app": "chatgpt",
         "label": "当前 ChatGPT/Codex 桌面主会话",
+        "execution_mode": "interactive_session",
+        "can_background_spawn": False,
+        "needs_active_session": True,
+        "badge_label": "💬 会话接单",
         "supported_models": OPENAI_CLIENT_MODELS,
         "capabilities": {
             "active_wake": {
@@ -71,6 +79,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "codex_cli_exec",
         "client_app": "chatgpt",
         "label": "本地 Codex CLI (codex.exe exec)",
+        "execution_mode": "background_headless",
+        "can_background_spawn": True,
+        "needs_active_session": False,
+        "badge_label": "⚡ 后台直跑",
         "supported_models": OPENAI_CLIENT_MODELS,
         "model_efforts": {
             "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
@@ -92,6 +104,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "deepseek_harness_webhook",
         "client_app": "deepseek_harness",
         "label": "DeepSeek Harness (Webhook / dsh --profile wake)",
+        "execution_mode": "background_webhook",
+        "can_background_spawn": True,
+        "needs_active_session": False,
+        "badge_label": "⚡ 后台触发",
         "supported_models": ("deepseek-v4.1-flash-1017",),
         "capabilities": {
             "active_wake": {"supported": True, "verification": "source_confirmed", "note": "@deepseek-ai/dsh-webhook webhookRuntime.dispatch"},
@@ -108,6 +124,10 @@ CLIENT_ENTRYPOINTS: dict[str, dict[str, Any]] = {
         "entrypoint_id": "deepseek_harness_headless",
         "client_app": "deepseek_harness",
         "label": "DeepSeek Harness (Headless CLI / dsh --profile headless)",
+        "execution_mode": "background_headless",
+        "can_background_spawn": True,
+        "needs_active_session": False,
+        "badge_label": "⚡ 后台直跑",
         "supported_models": ("deepseek-v4.1-flash-1017",),
         "model_efforts": {
             "deepseek-v4.1-flash-1017": ("low", "medium", "high"),

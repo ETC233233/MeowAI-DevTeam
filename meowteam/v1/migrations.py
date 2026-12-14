@@ -378,6 +378,22 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_outbox_task
     ON pipeline_outbox(task_id, created_at);
 """
 
+_MIGRATION_V9_SQL = """
+CREATE TABLE IF NOT EXISTS leader_lease (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    holder_binding_id TEXT NOT NULL DEFAULT '',
+    holder_model_id TEXT NOT NULL DEFAULT '',
+    holder_client_app TEXT NOT NULL DEFAULT '',
+    holder_session_id TEXT NOT NULL DEFAULT '',
+    epoch INTEGER NOT NULL DEFAULT 0,
+    heartbeat_at REAL NOT NULL DEFAULT 0,
+    expires_at REAL NOT NULL DEFAULT 0,
+    standby_order_json TEXT NOT NULL DEFAULT '["gemini-neon","gpt-6.2-sol","deepseek-v4.1-flash-1017","claude-sonnet-5.5"]',
+    handoff_note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
@@ -387,6 +403,7 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (6, "v1_client_handoff_and_param_audit", _MIGRATION_V6_SQL),
     (7, "v1_cockpit_reply_delivery_link", _MIGRATION_V7_SQL),
     (8, "v1_1_pipeline_outbox_and_preapproval", _MIGRATION_V8_SQL),
+    (9, "v1_1_p2_leader_lease", _MIGRATION_V9_SQL),
 )
 
 
