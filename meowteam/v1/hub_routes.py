@@ -398,8 +398,15 @@ def build_scheduler_dispatchers(
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
-        if is_codex_qa and active_codex_adapter is None:
-            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+        def _codex_ready(adapter) -> bool:
+            return (
+                adapter is not None
+                and getattr(adapter, "_runner", None) is not None
+                and bool(getattr(adapter, "codex_exe", ""))
+            )
+
+        if is_codex_qa and not _codex_ready(active_codex_adapter):
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex CLI 执行器未就绪（未占槽）"}
         if is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
             return {
                 "escalated": True,
@@ -650,8 +657,12 @@ def build_scheduler_dispatchers(
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
-        if is_codex and active_codex_adapter is None:
-            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+        if is_codex and (
+            active_codex_adapter is None
+            or getattr(active_codex_adapter, "_runner", None) is None
+            or not getattr(active_codex_adapter, "codex_exe", "")
+        ):
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex CLI 执行器未就绪（未占槽）"}
         if is_deepseek and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
             return {
                 "escalated": True,
@@ -1847,8 +1858,12 @@ def build_v1_engine_routes(
         ) or (body.client_entrypoint or "").strip() == "deepseek_harness_headless"
         active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
-        if pre_is_codex_qa and active_codex_adapter is None:
-            raise Problem(503, "Codex 独立复核需要启用受额度门禁管理的 CodexCliAdapter")
+        if pre_is_codex_qa and (
+            active_codex_adapter is None
+            or getattr(active_codex_adapter, "_runner", None) is None
+            or not getattr(active_codex_adapter, "codex_exe", "")
+        ):
+            raise Problem(503, "Codex 独立复核需要启用已就绪的 CodexCliAdapter 与本机 codex 可执行文件")
         if pre_is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
             raise Problem(503, "DeepSeek 独立复核需要启用已核验账户的 DeepSeek Headless 执行器")
 

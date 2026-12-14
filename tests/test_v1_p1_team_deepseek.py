@@ -898,6 +898,46 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
         )
         self.assertTrue(plan_b4["blockers"], f"Expected feasibility blocker, got {plan_b4}")
 
+        # Blocker 4 (weighted mode): Gemini at 13% (same-pool unsafe) while Codex is healthy (80%).
+        # Weighted mode must skip same-pool gemini-hydrogen and fall through to cross-pool gpt-6.2-sol!
+        weighted_cross_readings = {
+            "gemini": {
+                "metrics": [
+                    {"minutes": 300, "value": 13.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(hours=3)).isoformat()},
+                    {"minutes": 10080, "value": 13.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(days=3)).isoformat()},
+                ]
+            },
+            "work_codex": {
+                "metrics": [
+                    {"minutes": 300, "value": 80.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(hours=3)).isoformat()},
+                    {"minutes": 10080, "value": 80.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(days=4)).isoformat()},
+                ]
+            },
+        }
+        plan_b4_w = plan(
+            eng_b4,
+            t_b4,
+            PlanInput(
+                task_id=t_b4["task_id"],
+                kind="bugfix",
+                mode="weighted",
+                weights={
+                    "gemini-neon": dict(leader=100, execute=100, qa=0),
+                    "gemini-hydrogen": dict(leader=50, execute=0, qa=100),
+                    "gpt-6.2-sol": dict(leader=80, execute=70, qa=80),
+                },
+            ),
+            readings=weighted_cross_readings,
+            now=now,
+        )
+        self.assertFalse(plan_b4_w["blockers"], plan_b4_w)
+        self.assertEqual(plan_b4_w["model"], "gemini-neon")
+        self.assertEqual(plan_b4_w["reviewer"], "gpt-6.2-sol")
+
         # Blocker 5: escalate_effort MUST clamp historical xhigh/max down to max_effort_ceiling!
         eng_b4.toggle_model_enabled(actor="owner", model_id="gpt-6.3-astra", max_effort_ceiling="high")
         astra_prof = eng_b4.profiles.get("gpt-6.3-astra")
@@ -973,6 +1013,17 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
             self.assertEqual(qa_resp.status_code, 503, qa_resp.text)
             self.assertEqual(app_closed.state.v1_engine.list_attempts(task_id=t_qa["task_id"]), [])
             self.assertEqual(app_closed.state.v1_engine.get_pool_state("deepseek")["in_use_slots"], 0)
+
+            # B3 residual: Manual Codex QA when codex_exe is missing -> 503 with ZERO attempts created / slots occupied!
+            app_closed.state.codex_adapter.codex_exe = ""
+            codex_qa_resp = client.post(
+                "/api/v1/engine/qa/dispatch",
+                headers={"Idempotency-Key": "manual-codex-qa-noexe-01"},
+                json={"task_id": t_qa["task_id"], "model": "gpt-6.2-sol", "target_commit_sha": self.base_sha},
+            )
+            self.assertEqual(codex_qa_resp.status_code, 503, codex_qa_resp.text)
+            self.assertEqual(app_closed.state.v1_engine.list_attempts(task_id=t_qa["task_id"]), [])
+            self.assertEqual(app_closed.state.v1_engine.get_pool_state("work_codex")["in_use_slots"], 0)
 
             # Now attach a fake DeepSeek runner returning NO file changes + observed_model="deepseek-v4.1-flash-1214"
             def noop_runner(cmd, **_kw):

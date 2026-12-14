@@ -161,7 +161,10 @@ def bound_leaders(app, engine):
             if leader_member(app, b)}
 
 
-def weighted_plan(rows, qa, leaders, original):
+def weighted_plan(rows, qa, leaders, original, *, pacing_by_pool=None, pools=None, verified=False):
+    pacing_by_pool = pacing_by_pool or {}
+    pools = pools or {}
+    by_id = {c["id"]: c for c in rows}
     queues = {}
     for role in ("leader", "execute", "qa"):
         queue = []
@@ -188,16 +191,32 @@ def weighted_plan(rows, qa, leaders, original):
     def ready(role):
         return [r["id"] for r in queues[role] if not r["skip"]]
 
+    def _pair_budget_ok(exec_id: str, rev_id: str) -> bool:
+        if verified:
+            return True
+        ec = by_id.get(exec_id)
+        rc = by_id.get(rev_id)
+        if not ec or not rc or ec["pool_key"] != rc["pool_key"]:
+            return True
+        in_flight = int(pools.get(ec["pool"], {}).get("in_use_slots", 0) or 0)
+        return not _whole_task_same_pool_unsafe(pacing_by_pool.get(ec["pool_key"]), in_flight_slots=in_flight)
+
     reviewers = ready("qa")
     for item in queues["execute"]:
-        if not item["skip"] and not any(q != item["id"] for q in reviewers):
-            item["skip"].append("缺少可用独立复核者")
+        if not item["skip"]:
+            if not any(q != item["id"] for q in reviewers):
+                item["skip"].append("缺少可用独立复核者")
+            elif not any(q != item["id"] and _pair_budget_ok(item["id"], q) for q in reviewers):
+                item["skip"].append("同池整单预算低于 10% 底线且无可用跨池复核者")
     executor = original or next(iter(ready("execute")), "")
-    reviewer = next((q for q in reviewers if q != executor), "") if executor else ""
+    reviewer = ""
     if executor:
         for item in queues["qa"]:
             if item["id"] == executor and not item["skip"]:
                 item["skip"].append("不能自审")
+            elif not item["skip"] and not _pair_budget_ok(executor, item["id"]):
+                item["skip"].append("同池整单预算低于 10% 底线")
+        reviewer = next((q for q in ready("qa") if q != executor), "")
     return dict(queues=queues, leader=next(iter(ready("leader")), ""), model=executor, reviewer=reviewer)
 
 
@@ -446,7 +465,15 @@ def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
         blockers.append("独立复核未通过，请由 Owner 退回原执行者修改")
     roster = {}
     if req.mode == "weighted":
-        roster = weighted_plan(candidates, qa, leaders, requested if verified else returned or "")
+        roster = weighted_plan(
+            candidates,
+            qa,
+            leaders,
+            requested if verified else returned or "",
+            pacing_by_pool=pacing_by_pool,
+            pools=pools,
+            verified=bool(verified),
+        )
         unavailable = returned and not any(
             row["id"] == returned and not row["skip"] for row in roster["queues"]["execute"]
         )
