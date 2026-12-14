@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -339,6 +339,44 @@ ALTER TABLE cockpit_messages
     ADD COLUMN target_message_id TEXT REFERENCES cockpit_messages(message_id);
 """
 
+_MIGRATION_V8_SQL = """
+ALTER TABLE tasks ADD COLUMN lane TEXT NOT NULL DEFAULT 'L1_STANDARD';
+ALTER TABLE tasks ADD COLUMN preapproved_reviewer_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN preapproved_reviewer_effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN max_auto_reworks INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE tasks ADD COLUMN auto_rework_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN in_scope_paths_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN out_of_scope_paths_json TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS pipeline_outbox (
+    outbox_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT REFERENCES attempts(attempt_id),
+    event_type TEXT NOT NULL CHECK (
+        event_type IN (
+            'ATTEMPT_SUBMITTED',
+            'VERIFY_PASSED',
+            'VERIFY_FAILED',
+            'QA_PASSED',
+            'QA_FAILED',
+            'PIPELINE_ESCALATED'
+        )
+    ),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'PROCESSING', 'DONE', 'DEAD_LETTER')),
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    available_at REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_outbox_status_avail
+    ON pipeline_outbox(status, available_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_outbox_task
+    ON pipeline_outbox(task_id, created_at);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
@@ -347,6 +385,7 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (5, "p2_reply_to_source_columns", _MIGRATION_V5_SQL),
     (6, "v1_client_handoff_and_param_audit", _MIGRATION_V6_SQL),
     (7, "v1_cockpit_reply_delivery_link", _MIGRATION_V7_SQL),
+    (8, "v1_1_pipeline_outbox_and_preapproval", _MIGRATION_V8_SQL),
 )
 
 

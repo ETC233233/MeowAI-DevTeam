@@ -235,6 +235,12 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         repo_ref: str = "",
         base_sha: str = "",
         verify_cmd_id: str = "",
+        lane: str = "L1_STANDARD",
+        preapproved_reviewer_model: str = "",
+        preapproved_reviewer_effort: str = "",
+        max_auto_reworks: int | None = None,
+        in_scope_paths: list[str] | None = None,
+        out_of_scope_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create a V1 engineering task on 8770 (requires Owner-registered Leader MCP binding)."""
         body: dict[str, Any] = {
@@ -243,10 +249,40 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             "repo_ref": repo_ref,
             "base_sha": base_sha,
             "verify_cmd_id": verify_cmd_id,
+            "lane": lane,
+            "preapproved_reviewer_model": preapproved_reviewer_model,
+            "preapproved_reviewer_effort": preapproved_reviewer_effort,
         }
         if acceptance_criteria is not None:
             body["acceptance_criteria"] = acceptance_criteria
+        if max_auto_reworks is not None:
+            body["max_auto_reworks"] = max_auto_reworks
+        if in_scope_paths is not None:
+            body["in_scope_paths"] = in_scope_paths
+        if out_of_scope_paths is not None:
+            body["out_of_scope_paths"] = out_of_scope_paths
         return await hub.request("engine/tasks", method="POST", body=body)
+
+    @mcp.tool(annotations=READ)
+    async def v1_await_pipeline(
+        task_ids: list[str],
+        timeout_s: float = 300.0,
+        wait_all: bool = False,
+    ) -> dict[str, Any]:
+        """Suspend without polling until one (or all) tasks reach a settled pipeline state (QA_PASSED / PIPELINE_ESCALATED / VERIFIED / COMPLETED_READONLY / FAILED / RECONCILING)."""
+        clean_ids = [t.strip() for t in task_ids if isinstance(t, str) and t.strip()]
+        if not clean_ids:
+            return {"ok": False, "error": "task_ids must be a non-empty list"}
+        clamped_timeout = max(0.5, min(float(timeout_s), 600.0))
+        qs = (
+            f"task_ids={','.join(clean_ids)}"
+            f"&timeout_s={clamped_timeout}"
+            f"&wait_all={'true' if wait_all else 'false'}"
+        )
+        return await hub.request(
+            f"engine/pipeline/await?{qs}",
+            timeout=clamped_timeout + 15.0,
+        )
 
     @mcp.tool(annotations=WRITE)
     async def v1_dispatch_task(

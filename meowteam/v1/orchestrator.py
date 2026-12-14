@@ -298,6 +298,60 @@ class V1Orchestrator:
         if repo_path is None or not task.get("base_sha") or not task.get("verify_cmd_id"):
             return None
 
+        att = self.engine.get_attempt(attempt_id)
+        if att["status"] != "SUBMITTED":
+            return None
+
+        in_scope = list(task.get("in_scope_paths") or [])
+        out_scope = list(task.get("out_of_scope_paths") or [])
+        if (in_scope or out_scope) and att.get("commit_sha"):
+            from .scheduler import check_commit_scope
+
+            ok, violations, changed = check_commit_scope(
+                repo_path=repo_path,
+                base_sha=str(task["base_sha"]),
+                commit_sha=str(att["commit_sha"]),
+                in_scope_paths=in_scope,
+                out_of_scope_paths=out_scope,
+            )
+            if not ok:
+                fail_ev = self.evidence_root / task_id / attempt_id / "scope-violation.json"
+                fail_ev.parent.mkdir(parents=True, exist_ok=True)
+                fail_ev.write_text(
+                    json.dumps(
+                        {
+                            "code": "SCOPE_VIOLATION",
+                            "violations": violations,
+                            "changed_files": changed,
+                            "in_scope_paths": in_scope,
+                            "out_of_scope_paths": out_scope,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                summary = ("SCOPE_VIOLATION: " + "; ".join(violations))[:500]
+                recorded = self.engine.record_verification(
+                    actor="verifier",
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    commit_sha=str(att["commit_sha"]),
+                    verify_cmd_id=str(task["verify_cmd_id"]),
+                    exit_code=2,
+                    evidence_ref=str(fail_ev),
+                    log_summary=summary,
+                )
+                return {
+                    "exit_code": 2,
+                    "commit_sha": str(att["commit_sha"]),
+                    "evidence_ref": str(fail_ev),
+                    "log_path": str(fail_ev),
+                    "log_summary": summary,
+                    "task_status": recorded["task"]["status"],
+                    "attempt_status": recorded["attempt"]["status"],
+                }
+
         try:
             recorded = self.verifier.verify_and_record(
                 engine=self.engine,

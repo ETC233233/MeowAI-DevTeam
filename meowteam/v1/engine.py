@@ -147,6 +147,8 @@ class V1ControlEngine:
         self.low_threshold_pct = float(low_threshold_pct)
         self._lock = threading.RLock()
         self._attempt_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+        self._state_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._pending_notifications: list[dict[str, Any]] = []
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
@@ -178,16 +180,39 @@ class V1ControlEngine:
                 lock = self._attempt_locks[attempt_id] = threading.Lock()
             return lock
 
+    def add_state_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if callback not in self._state_listeners:
+                self._state_listeners.append(callback)
+
+    def remove_state_listener(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            if callback in self._state_listeners:
+                self._state_listeners.remove(callback)
+
     @contextmanager
     def _tx(self):
+        notifications: list[dict[str, Any]] = []
+        listeners: list[Callable[[dict[str, Any]], None]] = []
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
                 self._conn.commit()
+                if self._pending_notifications:
+                    notifications = list(self._pending_notifications)
+                    self._pending_notifications.clear()
+                    listeners = list(self._state_listeners)
             except BaseException:
+                self._pending_notifications.clear()
                 self._conn.rollback()
                 raise
+        for note in notifications:
+            for cb in listeners:
+                try:
+                    cb(note)
+                except Exception:
+                    pass
 
     def _append_event(
         self,
@@ -228,7 +253,72 @@ class V1ControlEngine:
                 evidence_ref,
             ),
         )
+        self._pending_notifications.append(
+            {
+                "kind": "event",
+                "event_type": event_type,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "source": source,
+                "payload": payload_summary,
+            }
+        )
         return event_id
+
+    def _enqueue_outbox(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        task_id: str,
+        attempt_id: str | None,
+        event_type: str,
+        idempotency_key: str,
+        payload: dict[str, Any] | None = None,
+        available_at: float | None = None,
+    ) -> str:
+        outbox_id = f"ob-{uuid4().hex[:24]}"
+        now_ts = self._now()
+        now_iso = _iso_from_ts(now_ts)
+        avail = float(available_at if available_at is not None else now_ts)
+        body = payload or {}
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO pipeline_outbox(
+                outbox_id, task_id, attempt_id, event_type, idempotency_key,
+                payload_json, status, retry_count, last_error,
+                available_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, ?, ?)
+            """,
+            (
+                outbox_id,
+                task_id,
+                attempt_id,
+                event_type,
+                idempotency_key,
+                json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+                avail,
+                now_iso,
+                now_iso,
+            ),
+        )
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT outbox_id FROM pipeline_outbox WHERE idempotency_key=?",
+                (idempotency_key,),
+            ).fetchone()
+            return str(existing["outbox_id"]) if existing is not None else outbox_id
+        self._pending_notifications.append(
+            {
+                "kind": "outbox",
+                "outbox_id": outbox_id,
+                "event_type": event_type,
+                "task_id": task_id,
+                "attempt_id": attempt_id,
+                "idempotency_key": idempotency_key,
+                "payload": body,
+            }
+        )
+        return outbox_id
 
     def _audit_rejection(
         self,
@@ -267,6 +357,10 @@ class V1ControlEngine:
         d = dict(row)
         d["acceptance_criteria"] = json.loads(d.pop("acceptance_criteria_json") or "[]")
         d["dispatch_frozen"] = bool(d["dispatch_frozen"])
+        if "in_scope_paths_json" in d:
+            d["in_scope_paths"] = json.loads(d.pop("in_scope_paths_json") or "[]")
+        if "out_of_scope_paths_json" in d:
+            d["out_of_scope_paths"] = json.loads(d.pop("out_of_scope_paths_json") or "[]")
         return d
 
     @staticmethod
@@ -297,6 +391,12 @@ class V1ControlEngine:
         base_sha: str = "",
         verify_cmd_id: str = "",
         task_id: str | None = None,
+        lane: str = "L1_STANDARD",
+        preapproved_reviewer_model: str = "",
+        preapproved_reviewer_effort: str = "",
+        max_auto_reworks: int | None = None,
+        in_scope_paths: list[str] | None = None,
+        out_of_scope_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader"):
             self._audit_rejection(code="AUTH_FAILED", detail="only owner or leader can create tasks", source=actor)
@@ -306,6 +406,29 @@ class V1ControlEngine:
         criteria = acceptance_criteria if acceptance_criteria is not None else ["完成任务并通过确定性验证"]
         if not isinstance(criteria, list) or not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
             raise EngineError(422, "INVALID_REQUEST", "acceptance_criteria must be a non-empty list of strings")
+        clean_lane = str(lane or "L1_STANDARD").strip().upper()
+        if clean_lane not in ("L0_READONLY", "L1_STANDARD", "L2_HIGH_RISK"):
+            raise EngineError(422, "INVALID_REQUEST", f"invalid lane: {lane}")
+        clean_reviewer = _clean_text(preapproved_reviewer_model, "preapproved_reviewer_model", required=False, max_len=64)
+        clean_rev_effort = _clean_text(preapproved_reviewer_effort, "preapproved_reviewer_effort", required=False, max_len=32).lower()
+        effective_max_reworks = (1 if clean_reviewer else 0) if max_auto_reworks is None else max_auto_reworks
+        if (
+            not isinstance(effective_max_reworks, int)
+            or isinstance(effective_max_reworks, bool)
+            or not 0 <= effective_max_reworks <= 2
+        ):
+            raise EngineError(422, "INVALID_REQUEST", "max_auto_reworks must be an integer between 0 and 2")
+        def _clean_scope_list(raw_list: list[str] | None, field_name: str) -> list[str]:
+            out: list[str] = []
+            for p in (raw_list or []):
+                norm = _clean_text(p, field_name, max_len=300).replace("\\", "/").strip("/")
+                if not norm or ":" in norm or ".." in norm.split("/"):
+                    raise EngineError(422, "INVALID_REQUEST", f"invalid relative scope path in {field_name}: {p}")
+                out.append(norm)
+            return out
+
+        clean_in_scope = _clean_scope_list(in_scope_paths, "in_scope_paths")
+        clean_out_scope = _clean_scope_list(out_of_scope_paths, "out_of_scope_paths")
         tid = _clean_text(task_id, "task_id", required=False, max_len=64) or uuid4().hex
         now_iso = self._now_iso()
         with self._tx() as conn:
@@ -314,8 +437,12 @@ class V1ControlEngine:
                 INSERT INTO tasks(
                     task_id, objective, context, acceptance_criteria_json,
                     repo_ref, base_sha, verify_cmd_id, status,
-                    active_attempt_id, dispatch_frozen, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, 0, ?, ?)
+                    active_attempt_id, dispatch_frozen,
+                    lane, preapproved_reviewer_model, preapproved_reviewer_effort,
+                    max_auto_reworks, auto_rework_count,
+                    in_scope_paths_json, out_of_scope_paths_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                 """,
                 (
                     tid,
@@ -325,6 +452,12 @@ class V1ControlEngine:
                     _clean_text(repo_ref, "repo_ref", required=False, max_len=500),
                     _clean_text(base_sha, "base_sha", required=False, max_len=64),
                     _clean_text(verify_cmd_id, "verify_cmd_id", required=False, max_len=128),
+                    clean_lane,
+                    clean_reviewer,
+                    clean_rev_effort,
+                    effective_max_reworks,
+                    json.dumps(clean_in_scope, ensure_ascii=False),
+                    json.dumps(clean_out_scope, ensure_ascii=False),
                     now_iso,
                     now_iso,
                 ),
@@ -334,7 +467,15 @@ class V1ControlEngine:
                 event_type="task.created",
                 source=actor,
                 task_id=tid,
-                payload_summary={"objective": obj, "repo_ref": repo_ref, "base_sha": base_sha, "verify_cmd_id": verify_cmd_id},
+                payload_summary={
+                    "objective": obj,
+                    "repo_ref": repo_ref,
+                    "base_sha": base_sha,
+                    "verify_cmd_id": verify_cmd_id,
+                    "lane": clean_lane,
+                    "preapproved_reviewer_model": clean_reviewer,
+                    "max_auto_reworks": effective_max_reworks,
+                },
             )
             row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (tid,)).fetchone()
         return self._task_dict(row)
@@ -2313,12 +2454,48 @@ class V1ControlEngine:
                     )
                     updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
                     out_res: dict[str, Any] = {"outcome": "RECORDED", "attempt": self._attempt_dict(updated)}
+                    if ev_type == "SUBMITTED":
+                        self._enqueue_outbox(
+                            conn,
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            event_type="ATTEMPT_SUBMITTED",
+                            idempotency_key=f"submitted:{attempt_id}",
+                            payload={"commit_sha": commit_sha or att["commit_sha"]},
+                        )
                     if qa_model_verification is not None:
                         out_res["model_verification"] = qa_model_verification
-                        if ev_type == "QA_FAILED" and qa_model_verification.get("reviewed_attempt_id"):
+                        if ev_type == "QA_PASSED":
+                            self._enqueue_outbox(
+                                conn,
+                                task_id=task_id,
+                                attempt_id=attempt_id,
+                                event_type="QA_PASSED",
+                                idempotency_key=f"qa_passed:{attempt_id}",
+                                payload={
+                                    "commit_sha": commit_sha or att["commit_sha"],
+                                    "reviewer_model": att["model_id"],
+                                    "reviewed_attempt_id": qa_model_verification.get("reviewed_attempt_id"),
+                                },
+                            )
+                        elif ev_type == "QA_FAILED" and qa_model_verification.get("reviewed_attempt_id"):
                             task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                             out_res["returned"] = self._return_candidate(
                                 conn, task, "independent_qa", "QA_FAILED", candidate["model_id"], attempt_id,
+                            )
+                            self._enqueue_outbox(
+                                conn,
+                                task_id=task_id,
+                                attempt_id=attempt_id,
+                                event_type="QA_FAILED",
+                                idempotency_key=f"qa_failed:{attempt_id}",
+                                payload={
+                                    "commit_sha": commit_sha or att["commit_sha"],
+                                    "reviewer_model": att["model_id"],
+                                    "reviewed_attempt_id": qa_model_verification.get("reviewed_attempt_id"),
+                                    "reason": str(body.get("summary") or body.get("reason") or "qa_review_failed")[:500],
+                                    "findings": body.get("findings") or [],
+                                },
                             )
                     return out_res
 
@@ -2624,6 +2801,19 @@ class V1ControlEngine:
                         payload_summary={"commit_sha": sha, "verify_cmd_id": cmd_id, "exit_code": 0, "log_summary": log_summary},
                         evidence_ref=ev_ref,
                     )
+                    self._enqueue_outbox(
+                        conn,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        event_type="VERIFY_PASSED",
+                        idempotency_key=f"verify_passed:{attempt_id}",
+                        payload={
+                            "commit_sha": sha,
+                            "verify_cmd_id": cmd_id,
+                            "executor_model": att["model_id"],
+                            "evidence_ref": ev_ref,
+                        },
+                    )
                 else:
                     conn.execute(
                         """
@@ -2647,6 +2837,22 @@ class V1ControlEngine:
                         dispatch_id=att["dispatch_id"],
                         payload_summary={"commit_sha": sha, "verify_cmd_id": cmd_id, "exit_code": int(exit_code), "log_summary": log_summary},
                         evidence_ref=ev_ref,
+                    )
+                    self._enqueue_outbox(
+                        conn,
+                        task_id=task_id,
+                        attempt_id=attempt_id,
+                        event_type="VERIFY_FAILED",
+                        idempotency_key=f"verify_failed:{attempt_id}",
+                        payload={
+                            "commit_sha": sha,
+                            "verify_cmd_id": cmd_id,
+                            "exit_code": int(exit_code),
+                            "executor_model": att["model_id"],
+                            "evidence_ref": ev_ref,
+                            "reason": f"verifier_exit_{int(exit_code)}",
+                            "log_summary": log_summary[:1000],
+                        },
                     )
                 t_out = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 a_out = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -3987,3 +4193,247 @@ class V1ControlEngine:
             )
             updated = conn.execute("SELECT * FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
         return self._handoff_dict(updated)
+
+    # -------------------------------------------------------- Pipeline Outbox
+
+    @staticmethod
+    def _outbox_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_payload = d.pop("payload_json", "{}")
+        try:
+            d["payload"] = json.loads(raw_payload) if raw_payload else {}
+        except json.JSONDecodeError:
+            d["payload"] = {}
+        return d
+
+    def enqueue_pipeline_event(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str | None,
+        event_type: str,
+        idempotency_key: str,
+        payload: dict[str, Any] | None = None,
+        available_at: float | None = None,
+        source: str = "scheduler",
+    ) -> dict[str, Any]:
+        clean_type = _clean_text(event_type, "event_type", max_len=64)
+        clean_idem = _clean_text(idempotency_key, "idempotency_key", max_len=160)
+        body = dict(payload or {})
+        with self._tx() as conn:
+            outbox_id = self._enqueue_outbox(
+                conn,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                event_type=clean_type,
+                idempotency_key=clean_idem,
+                payload=body,
+                available_at=available_at,
+            )
+            if clean_type == "PIPELINE_ESCALATED":
+                self._append_event(
+                    conn,
+                    event_type="pipeline.escalated",
+                    source=source,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    payload_summary={
+                        "reason": str(body.get("reason") or ""),
+                        "code": str(body.get("code") or "ESCALATED"),
+                        "stage": str(body.get("stage") or ""),
+                    },
+                )
+            row = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
+        return self._outbox_dict(row)
+
+    def claim_pending_outbox(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        now_ts = self._now()
+        now_iso = _iso_from_ts(now_ts)
+        safe_limit = max(1, min(int(limit), 100))
+        claimed: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM pipeline_outbox
+                WHERE status='PENDING' AND available_at <= ?
+                ORDER BY available_at ASC, created_at ASC
+                LIMIT ?
+                """,
+                (now_ts, safe_limit),
+            ).fetchall()
+            for row in rows:
+                cur = conn.execute(
+                    """
+                    UPDATE pipeline_outbox
+                    SET status='PROCESSING', updated_at=?
+                    WHERE outbox_id=? AND status='PENDING'
+                    """,
+                    (now_iso, row["outbox_id"]),
+                )
+                if cur.rowcount == 1:
+                    updated = conn.execute(
+                        "SELECT * FROM pipeline_outbox WHERE outbox_id=?",
+                        (row["outbox_id"],),
+                    ).fetchone()
+                    if updated is not None:
+                        claimed.append(self._outbox_dict(updated))
+        return claimed
+
+    def reclaim_stale_processing_outbox(self, *, stale_after_seconds: float = 60.0) -> list[str]:
+        now_ts = self._now()
+        now_iso = _iso_from_ts(now_ts)
+        reclaimed: list[str] = []
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT outbox_id, updated_at FROM pipeline_outbox WHERE status='PROCESSING'"
+            ).fetchall()
+            for row in rows:
+                is_stale = stale_after_seconds <= 0.0
+                if not is_stale:
+                    try:
+                        updated_dt = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
+                        is_stale = (now_ts - updated_dt.timestamp()) >= stale_after_seconds
+                    except ValueError:
+                        is_stale = True
+                if is_stale:
+                    conn.execute(
+                        """
+                        UPDATE pipeline_outbox
+                        SET status='PENDING', available_at=?, updated_at=?
+                        WHERE outbox_id=? AND status='PROCESSING'
+                        """,
+                        (now_ts, now_iso, row["outbox_id"]),
+                    )
+                    reclaimed.append(str(row["outbox_id"]))
+        return reclaimed
+
+    def mark_outbox_done(self, outbox_id: str) -> dict[str, Any] | None:
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE pipeline_outbox SET status='DONE', last_error=NULL, updated_at=? WHERE outbox_id=?",
+                (now_iso, outbox_id),
+            )
+            row = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
+            if row is not None:
+                self._pending_notifications.append(
+                    {
+                        "kind": "outbox_done",
+                        "outbox_id": outbox_id,
+                        "event_type": row["event_type"],
+                        "task_id": row["task_id"],
+                        "attempt_id": row["attempt_id"],
+                    }
+                )
+        return self._outbox_dict(row) if row is not None else None
+
+    def mark_outbox_retry(
+        self,
+        outbox_id: str,
+        *,
+        error: str,
+        delay_seconds: float = 3.0,
+        max_retries: int = 5,
+    ) -> dict[str, Any] | None:
+        now_ts = self._now()
+        now_iso = _iso_from_ts(now_ts)
+        clean_err = str(error or "unknown error")[:500]
+        with self._tx() as conn:
+            row = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
+            if row is None:
+                return None
+            new_retries = int(row["retry_count"]) + 1
+            if new_retries >= max(1, int(max_retries)):
+                conn.execute(
+                    """
+                    UPDATE pipeline_outbox
+                    SET status='DEAD_LETTER', retry_count=?, last_error=?, updated_at=?
+                    WHERE outbox_id=?
+                    """,
+                    (new_retries, clean_err, now_iso, outbox_id),
+                )
+            else:
+                backoff = max(0.2, float(delay_seconds)) * (2 ** min(new_retries - 1, 4))
+                conn.execute(
+                    """
+                    UPDATE pipeline_outbox
+                    SET status='PENDING', retry_count=?, last_error=?, available_at=?, updated_at=?
+                    WHERE outbox_id=?
+                    """,
+                    (new_retries, clean_err, now_ts + backoff, now_iso, outbox_id),
+                )
+            updated = conn.execute("SELECT * FROM pipeline_outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
+            if updated is not None:
+                self._pending_notifications.append(
+                    {
+                        "kind": "outbox_retry",
+                        "outbox_id": outbox_id,
+                        "status": updated["status"],
+                        "task_id": updated["task_id"],
+                        "attempt_id": updated["attempt_id"],
+                    }
+                )
+        return self._outbox_dict(updated) if updated is not None else None
+
+    def list_pipeline_outbox(
+        self,
+        *,
+        task_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task_id:
+            clauses.append("task_id=?")
+            params.append(task_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM pipeline_outbox {where} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._outbox_dict(r) for r in rows]
+
+    def has_pending_outbox(self, task_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM pipeline_outbox WHERE task_id=? AND status IN ('PENDING', 'PROCESSING') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return row is not None
+
+    def increment_auto_rework(self, task_id: str) -> tuple[bool, int, int]:
+        """Atomically reserve one auto-rework slot for a task if under max_auto_reworks."""
+        now_iso = self._now_iso()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT auto_rework_count, max_auto_reworks FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
+            cur_count = int(row["auto_rework_count"] or 0)
+            max_count = int(row["max_auto_reworks"] or 0)
+            if cur_count >= max_count:
+                return False, cur_count, max_count
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET auto_rework_count = auto_rework_count + 1, updated_at = ?
+                WHERE task_id = ? AND auto_rework_count < max_auto_reworks
+                """,
+                (now_iso, task_id),
+            )
+            if cur.rowcount == 0:
+                refreshed = conn.execute(
+                    "SELECT auto_rework_count, max_auto_reworks FROM tasks WHERE task_id=?",
+                    (task_id,),
+                ).fetchone()
+                return False, int(refreshed["auto_rework_count"]), int(refreshed["max_auto_reworks"])
+            return True, cur_count + 1, max_count

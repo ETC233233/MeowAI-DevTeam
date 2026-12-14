@@ -15,13 +15,14 @@ from typing import Any, Callable
 
 from pydantic import Field
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
 from .engine import ACTIVE_ATTEMPT_STATUSES, EngineError, V1ControlEngine
+from .scheduler import PipelineScheduler
 from .worktree import WorktreeError
 from . import team_plan
 from .quota_collector import (
@@ -79,6 +80,12 @@ class V1TaskCreateInput(StrictModel):
     repo_ref: str = Field(default="", max_length=500)
     base_sha: str = Field(default="", max_length=64)
     verify_cmd_id: str = Field(default="", max_length=128)
+    lane: str = Field(default="L1_STANDARD", max_length=32)
+    preapproved_reviewer_model: str = Field(default="", max_length=64)
+    preapproved_reviewer_effort: str = Field(default="", max_length=32)
+    max_auto_reworks: int | None = Field(default=None, ge=0, le=2)
+    in_scope_paths: list[ShortText] = Field(default_factory=list, max_length=64)
+    out_of_scope_paths: list[ShortText] = Field(default_factory=list, max_length=64)
 
 
 class V1TaskPatchInput(StrictModel):
@@ -330,6 +337,483 @@ def _summarize_deepseek_collect(res: dict[str, Any], raw_key: str) -> dict[str, 
     }
 
 
+def build_scheduler_dispatchers(
+    *,
+    app_state_getter: Callable[[], Any],
+    engine: V1ControlEngine,
+    orchestrator=None,
+    codex_adapter=None,
+) -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Build auto-QA and auto-rework callbacks for PipelineScheduler reusing managed Codex gates."""
+
+    def _resolve_workspace(task: dict[str, Any], attempt: dict[str, Any]) -> str:
+        resolved = str(attempt.get("workspace_path") or task.get("workspace_path") or "").strip()
+        if not resolved and task.get("repo_ref"):
+            repo_ref_str = str(task.get("repo_ref") or "").strip()
+            if orchestrator is not None:
+                mapped_repo = orchestrator.resolve_repo_path(repo_ref_str)
+                if mapped_repo:
+                    resolved = str(mapped_repo)
+            if not resolved:
+                try:
+                    repo_path = Path(repo_ref_str)
+                    if repo_path.is_absolute() and repo_path.is_dir():
+                        resolved = str(repo_path)
+                except OSError:
+                    pass
+        return resolved
+
+    def _track_bg_task(coro) -> None:
+        state = app_state_getter()
+        bg_tasks = getattr(state, "codex_bg_tasks", None)
+        if bg_tasks is None:
+            bg_tasks = set()
+            setattr(state, "codex_bg_tasks", bg_tasks)
+        bg_task = asyncio.create_task(coro)
+        bg_tasks.add(bg_task)
+        bg_task.add_done_callback(bg_tasks.discard)
+
+    async def auto_qa_dispatcher(
+        *,
+        task: dict[str, Any],
+        attempt_id: str,
+        commit_sha: str,
+        reviewer_model: str,
+        reviewer_effort: str | None,
+        dispatch_id: str,
+    ) -> dict[str, Any]:
+        result = engine.dispatch_qa_review(
+            actor="scheduler",
+            task_id=task["task_id"],
+            dispatch_id=dispatch_id,
+            target_commit_sha=commit_sha or None,
+            model=reviewer_model,
+            effort=reviewer_effort,
+            lease_seconds=600.0,
+        )
+        if result["outcome"] == "ALREADY_ACCEPTED":
+            return result
+
+        attempt = result["attempt"]
+        qa_profile = engine.profiles.get(str(attempt.get("model_id") or reviewer_model))
+        is_codex_qa = qa_profile is not None and qa_profile.pool == "work_codex"
+        if not is_codex_qa:
+            return {"outcome": "AWAITING_SESSION_CLAIM", "attempt": attempt}
+
+        state = app_state_getter()
+        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
+        if active_codex_adapter is None:
+            engine.pause_qa_review(
+                attempt_id=attempt["attempt_id"],
+                dispatch_id=attempt["dispatch_id"],
+                reason="managed Codex CLI adapter unavailable for auto-QA",
+                source="scheduler",
+            )
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用"}
+
+        target_sha = str(result.get("target_commit_sha") or commit_sha or "")
+        prepared_wt_path: str | None = None
+        launch_started = False
+        try:
+            if orchestrator is not None:
+                wt_info = await asyncio.to_thread(
+                    orchestrator.prepare_worktree_for_attempt,
+                    task=task,
+                    attempt=attempt,
+                    checkout_sha=target_sha,
+                )
+                if wt_info is not None:
+                    attempt = wt_info["attempt"]
+                    prepared_wt_path = wt_info["worktree_path"]
+
+            resolved_workspace = _resolve_workspace(task, attempt)
+            if not resolved_workspace:
+                engine.pause_qa_review(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason="codex auto-QA requires authorized workspace_path or isolated worktree",
+                    source="scheduler",
+                )
+                return {"escalated": True, "code": "WORKSPACE_REQUIRED", "detail": "缺少授权工作区"}
+
+            resolved_effort = str(attempt.get("effort") or reviewer_effort or "medium").strip().lower()
+            pre_gate = await asyncio.to_thread(
+                active_codex_adapter.check_quota_gate,
+                task_id=task["task_id"],
+                attempt_id=attempt["attempt_id"],
+                dispatch_id=attempt["dispatch_id"],
+                allow_v1_override_id=None,
+                require_attempt=True,
+                requested_model=attempt["model_id"],
+                requested_effort=resolved_effort,
+            )
+            if not pre_gate.get("allowed"):
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
+                gate_reason = str(pre_gate.get("reason") or "Codex QA gate blocked launch")
+                engine.pause_qa_review(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"codex auto-QA gate blocked: {gate_code}: {gate_reason}",
+                    source="scheduler",
+                )
+                return {"escalated": True, "code": gate_code, "detail": gate_reason}
+
+            criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
+            prompt = (
+                f"[QA_READONLY {task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] "
+                f"请对目标提交 {target_sha or '(未指定)'} 执行只读独立复核：{task.get('objective') or ''}\n"
+                f"上下文：{task.get('context') or ''}\n"
+                f"验收标准：\n{criteria_lines}"
+            ).strip()
+            tid_bg = task["task_id"]
+            aid_bg = attempt["attempt_id"]
+            did_bg = attempt["dispatch_id"]
+            model_bg = attempt["model_id"]
+            wt_bg = prepared_wt_path
+            repo_bg = str(task.get("repo_ref") or "")
+
+            async def _run_auto_qa_bg() -> None:
+                try:
+                    verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
+                    codex_res = await asyncio.to_thread(
+                        active_codex_adapter.trigger_attempt,
+                        task_id=tid_bg,
+                        attempt_id=aid_bg,
+                        dispatch_id=did_bg,
+                        prompt=(
+                            f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                            "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                            "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                            "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                            "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                            f"```json\n{verdict_example}\n```"
+                        ),
+                        workspace_path=resolved_workspace,
+                        entrypoint="codex_cli_exec",
+                        model_id=model_bg,
+                        effort=resolved_effort,
+                        override_id=None,
+                        sandbox_mode="read-only",
+                        timeout_seconds=300.0,
+                    )
+                    outcome = str(codex_res.get("outcome") or "")
+                    report_id = f"codex-qa-{aid_bg}"
+                    if outcome == "COMPLETED":
+                        stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                        try:
+                            if codex_res.get("final_message_truncated"):
+                                raise ValueError("Codex QA final message was truncated")
+                            verdict = parse_codex_qa_verdict(str(codex_res.get("final_message") or ""), target_sha)
+                            passed = verdict["verdict"] == "PASS"
+                            engine.receive_client_report(
+                                task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                                event_type="QA_PASSED" if passed else "QA_FAILED",
+                                payload={
+                                    **verdict,
+                                    "verdict": "PASSED" if passed else "FAILED",
+                                    **({} if passed else {"failure_kind": "candidate"}),
+                                    "thread_id": codex_res.get("thread_id") or "",
+                                },
+                                commit_sha=verdict["checked_sha"],
+                                evidence_ref=str(stop_ev),
+                                source="codex_cli_adapter",
+                                worktree_manager=orchestrator.worktree_manager if orchestrator else None,
+                            )
+                        except (ValueError, RecursionError, EngineError) as exc:
+                            reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
+                            engine.pause_qa_review(
+                                attempt_id=aid_bg, dispatch_id=did_bg,
+                                reason=reason[:500], source="codex_cli_adapter",
+                            )
+                            engine.enqueue_pipeline_event(
+                                task_id=tid_bg, attempt_id=aid_bg,
+                                event_type="PIPELINE_ESCALATED",
+                                idempotency_key=f"escalate-qa-verdict-{aid_bg}",
+                                payload={"code": "QA_VERDICT_INVALID", "stage": "auto_qa", "reason": reason[:300]},
+                            )
+                    elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                    else:
+                        if wt_bg and orchestrator is not None:
+                            await asyncio.to_thread(
+                                orchestrator.cleanup_attempt_worktree,
+                                repo_ref=repo_bg, worktree_path=wt_bg,
+                            )
+                        fail_detail = str(
+                            (codex_res.get("launch") or {}).get("detail")
+                            or f"codex auto-QA outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                        )
+                        engine.pause_qa_review(
+                            attempt_id=aid_bg, dispatch_id=did_bg,
+                            reason=fail_detail, source="codex_cli_adapter",
+                        )
+                        engine.enqueue_pipeline_event(
+                            task_id=tid_bg, attempt_id=aid_bg,
+                            event_type="PIPELINE_ESCALATED",
+                            idempotency_key=f"escalate-qa-failedlaunch-{aid_bg}",
+                            payload={"code": "QA_LAUNCH_FAILED", "stage": "auto_qa", "reason": fail_detail[:300]},
+                        )
+                except (Exception, asyncio.CancelledError):
+                    try:
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                    except Exception:
+                        pass
+
+            launch_started = True
+            _track_bg_task(_run_auto_qa_bg())
+            return {"outcome": "ACCEPTED_ASYNC", "attempt": engine.get_attempt(aid_bg)}
+        except (Exception, asyncio.CancelledError) as exc:
+            if launch_started:
+                engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"], source="scheduler")
+                raise
+            if prepared_wt_path and orchestrator is not None:
+                await asyncio.to_thread(
+                    orchestrator.cleanup_attempt_worktree,
+                    repo_ref=str(task.get("repo_ref") or ""), worktree_path=prepared_wt_path,
+                )
+            engine.pause_qa_review(
+                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                reason=f"auto-QA failed: {exc}", source="scheduler",
+            )
+            return {"escalated": True, "code": "QA_LAUNCH_ERROR", "detail": str(exc)[:300]}
+
+    async def auto_rework_dispatcher(
+        *,
+        task: dict[str, Any],
+        failed_attempt_id: str,
+        dev_attempt: dict[str, Any],
+        trigger_event: str,
+        trigger_payload: dict[str, Any],
+        next_effort: str,
+        rework_index: int,
+        dispatch_id: str,
+    ) -> dict[str, Any]:
+        model_id = str(dev_attempt["model_id"])
+        prof = engine.profiles.get(model_id)
+        is_codex = prof is not None and prof.pool == "work_codex"
+        entrypoint = str(dev_attempt.get("client_entrypoint") or ("codex_cli_exec" if is_codex else ""))
+        result = engine.dispatch_attempt(
+            actor="scheduler",
+            task_id=task["task_id"],
+            dispatch_id=dispatch_id,
+            model=model_id,
+            effort=next_effort,
+            lease_seconds=1200.0 if is_codex else 600.0,
+            client_entrypoint=entrypoint,
+        )
+        if result["outcome"] == "ALREADY_ACCEPTED":
+            return result
+
+        attempt = result["attempt"]
+        if not is_codex:
+            return {"outcome": "AWAITING_SESSION_CLAIM", "attempt": attempt}
+
+        state = app_state_getter()
+        active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
+        if active_codex_adapter is None:
+            engine.fail_attempt(
+                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                reason="managed Codex CLI adapter unavailable for auto-rework", source="scheduler",
+            )
+            return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用"}
+
+        prepared_wt_path: str | None = None
+        wt_info: dict[str, Any] | None = None
+        launch_started = False
+        try:
+            checkout_sha = str(dev_attempt.get("commit_sha") or "").strip() or None
+            if orchestrator is not None:
+                wt_info = await asyncio.to_thread(
+                    orchestrator.prepare_worktree_for_attempt,
+                    task=task, attempt=attempt, checkout_sha=checkout_sha,
+                )
+                if wt_info is not None:
+                    attempt = wt_info["attempt"]
+                    prepared_wt_path = wt_info["worktree_path"]
+
+            resolved_workspace = _resolve_workspace(task, attempt)
+            if not resolved_workspace:
+                engine.fail_attempt(
+                    attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                    reason="codex auto-rework requires authorized workspace", source="scheduler",
+                )
+                return {"escalated": True, "code": "WORKSPACE_REQUIRED", "detail": "缺少授权工作区"}
+
+            pre_gate = await asyncio.to_thread(
+                active_codex_adapter.check_quota_gate,
+                task_id=task["task_id"],
+                attempt_id=attempt["attempt_id"],
+                dispatch_id=attempt["dispatch_id"],
+                allow_v1_override_id=None,
+                require_attempt=True,
+                requested_model=attempt["model_id"],
+                requested_effort=next_effort,
+            )
+            if not pre_gate.get("allowed"):
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""), worktree_path=prepared_wt_path,
+                    )
+                gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
+                gate_reason = str(pre_gate.get("reason") or "Codex auto-rework gate blocked launch")
+                engine.fail_attempt(
+                    attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                    reason=f"codex auto-rework gate blocked: {gate_code}: {gate_reason}", source="scheduler",
+                )
+                return {"escalated": True, "code": gate_code, "detail": gate_reason}
+
+            criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
+            failure_context = json.dumps(
+                {
+                    "rework_index": rework_index,
+                    "trigger_event": trigger_event,
+                    "failed_attempt_id": failed_attempt_id,
+                    "previous_commit_sha": dev_attempt.get("commit_sha"),
+                    "details": trigger_payload,
+                },
+                ensure_ascii=False,
+            )
+            prompt = (
+                f"[{task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] "
+                f"[AUTO-REWORK #{rework_index}] {task.get('objective') or ''}\n"
+                f"上下文：{task.get('context') or ''}\n"
+                f"验收标准：\n{criteria_lines}\n\n"
+                f"上一次验证/复核失败原因（请针对性修复后确保测试通过）：\n{failure_context}"
+            ).strip()
+
+            tid_bg = task["task_id"]
+            aid_bg = attempt["attempt_id"]
+            did_bg = attempt["dispatch_id"]
+            model_bg = attempt["model_id"]
+            wt_bg = prepared_wt_path
+            repo_bg = str(task.get("repo_ref") or "")
+            is_readonly_task = not str(task.get("verify_cmd_id") or "").strip()
+            has_isolated_write_ws = bool(
+                not is_readonly_task and wt_bg and wt_info is not None and str(task.get("base_sha") or "").strip()
+            )
+            sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
+            timeout_bg = 900.0 if has_isolated_write_ws else 300.0
+            if has_isolated_write_ws:
+                engine.ensure_codex_write_lease(
+                    task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
+                )
+
+            def _submit_codex_worktree() -> str:
+                if not has_isolated_write_ws or wt_info is None or wt_bg is None:
+                    raise WorktreeError("WORKTREE_REQUIRED", "Codex auto-rework requires a managed worktree")
+                return orchestrator.worktree_manager.submit_attempt_worktree(
+                    repo_path=wt_info["repo_path"], worktree_path=wt_bg, base_sha=wt_info["base_sha"],
+                )
+
+            async def _run_rework_bg() -> None:
+                try:
+                    codex_res = await asyncio.to_thread(
+                        active_codex_adapter.trigger_attempt,
+                        task_id=tid_bg,
+                        attempt_id=aid_bg,
+                        dispatch_id=did_bg,
+                        prompt=prompt,
+                        workspace_path=resolved_workspace,
+                        entrypoint=entrypoint or "codex_cli_exec",
+                        model_id=model_bg,
+                        effort=next_effort,
+                        override_id=None,
+                        sandbox_mode=sandbox_bg,
+                        timeout_seconds=timeout_bg,
+                    )
+                    outcome = str(codex_res.get("outcome") or "")
+                    report_id = f"codex-{aid_bg}"
+                    if outcome == "GATE_BLOCKED":
+                        if wt_bg and orchestrator is not None:
+                            await asyncio.to_thread(
+                                orchestrator.cleanup_attempt_worktree,
+                                repo_ref=repo_bg, worktree_path=wt_bg,
+                            )
+                        gate_info = codex_res.get("gate") or {}
+                        gate_code = str(gate_info.get("code") or "QUOTA_UNKNOWN")
+                        gate_reason = str(gate_info.get("reason") or "Codex auto-rework gate blocked")
+                        engine.fail_attempt(
+                            attempt_id=aid_bg, dispatch_id=did_bg,
+                            reason=f"codex auto-rework gate blocked: {gate_code}: {gate_reason}",
+                            source="codex_cli_adapter",
+                        )
+                        engine.enqueue_pipeline_event(
+                            task_id=tid_bg, attempt_id=aid_bg,
+                            event_type="PIPELINE_ESCALATED",
+                            idempotency_key=f"escalate-rework-gate-{aid_bg}",
+                            payload={"code": gate_code, "stage": "auto_rework", "reason": gate_reason[:300]},
+                        )
+                    elif outcome == "COMPLETED":
+                        stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                        completion = {
+                            "entrypoint": entrypoint or "codex_cli_exec",
+                            "thread_id": codex_res.get("thread_id") or "",
+                            "exit_code": codex_res.get("exit_code", 0),
+                            "final_message": codex_res.get("final_message") or "",
+                        }
+                        report_scope = dict(
+                            task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                            evidence_ref=str(stop_ev),
+                        )
+                        try:
+                            await asyncio.to_thread(
+                                engine.submit_codex_worktree,
+                                **report_scope, submit_fn=_submit_codex_worktree, payload=completion,
+                            )
+                        except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+                            if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
+                                return
+                            engine.receive_client_report(
+                                **report_scope, event_type="FAILED", source="codex_cli_adapter",
+                                payload={**completion, "reason": str(exc)[:500]},
+                            )
+                    elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                    else:
+                        fail_detail = str(
+                            (codex_res.get("launch") or {}).get("detail")
+                            or f"codex auto-rework outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                        )
+                        engine.receive_client_report(
+                            task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                            event_type="FAILED",
+                            payload={"entrypoint": entrypoint, "outcome": outcome, "reason": fail_detail},
+                            source="codex_cli_adapter",
+                        )
+                except (Exception, asyncio.CancelledError):
+                    try:
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                    except Exception:
+                        pass
+
+            launch_started = True
+            _track_bg_task(_run_rework_bg())
+            return {"outcome": "ACCEPTED_ASYNC", "attempt": engine.get_attempt(aid_bg)}
+        except (Exception, asyncio.CancelledError) as exc:
+            if launch_started:
+                engine.hold_uncertain_dispatch(attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"], source="scheduler")
+                raise
+            if prepared_wt_path and orchestrator is not None:
+                await asyncio.to_thread(
+                    orchestrator.cleanup_attempt_worktree,
+                    repo_ref=str(task.get("repo_ref") or ""), worktree_path=prepared_wt_path,
+                )
+            engine.fail_attempt(
+                attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+                reason=f"auto-rework failed: {exc}", source="scheduler",
+            )
+            return {"escalated": True, "code": "REWORK_LAUNCH_ERROR", "detail": str(exc)[:300]}
+
+    return auto_qa_dispatcher, auto_rework_dispatcher
+
+
 def build_v1_engine_routes(
     engine: V1ControlEngine,
     *,
@@ -342,6 +826,7 @@ def build_v1_engine_routes(
     subscription_view=None,
     deepseek_adapter=None,
     codex_adapter=None,
+    scheduler: PipelineScheduler | None = None,
 ) -> list[Route]:
     def require_owner(r: Request) -> None:
         if confirm_owner is not None:
@@ -489,6 +974,12 @@ def build_v1_engine_routes(
             repo_ref=body.repo_ref,
             base_sha=body.base_sha,
             verify_cmd_id=body.verify_cmd_id,
+            lane=body.lane,
+            preapproved_reviewer_model=body.preapproved_reviewer_model,
+            preapproved_reviewer_effort=body.preapproved_reviewer_effort,
+            max_auto_reworks=body.max_auto_reworks,
+            in_scope_paths=body.in_scope_paths,
+            out_of_scope_paths=body.out_of_scope_paths,
         )
         return JSONResponse(task, status_code=201)
 
@@ -935,7 +1426,7 @@ def build_v1_engine_routes(
                             feedback, ensure_ascii=False,
                         )
                 sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
-                timeout_bg = 600.0 if has_isolated_write_ws else 300.0
+                timeout_bg = 900.0 if has_isolated_write_ws else 300.0
                 if has_isolated_write_ws:
                     engine.ensure_codex_write_lease(
                         task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
@@ -1019,7 +1510,10 @@ def build_v1_engine_routes(
                                         payload={**completion, "reason": str(exc)[:500]},
                                     )
                                 else:
-                                    if submitted["outcome"] == "RECORDED":
+                                    active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
+                                    if submitted["outcome"] == "RECORDED" and (
+                                        active_sched is None or not active_sched.is_running
+                                    ):
                                         await asyncio.to_thread(
                                             orchestrator.auto_verify_on_submitted,
                                             task_id=tid_bg, attempt_id=aid_bg,
@@ -2278,10 +2772,86 @@ def build_v1_engine_routes(
             out["collect"] = collect_summary
         return JSONResponse(out, status_code=200)
 
+    async def pipeline_outbox_endpoint(r: Request):
+        require_verified_read_auth(r)
+        task_id = (r.query_params.get("task_id") or "").strip() or None
+        status = (r.query_params.get("status") or "").strip().upper() or None
+        limit = integer(r, "limit", 50, 1, 200)
+        return JSONResponse({"items": engine.list_pipeline_outbox(task_id=task_id, status=status, limit=limit)})
+
+    async def pipeline_await_endpoint(r: Request):
+        require_verified_read_auth(r)
+        raw_ids = (r.query_params.get("task_ids") or "").strip()
+        task_ids = [item.strip() for item in raw_ids.split(",") if item.strip()]
+        if not task_ids:
+            raise Problem(422, "必须提供 task_ids 查询参数（逗号分隔）")
+        if len(task_ids) > 20:
+            raise Problem(422, "单次最多等待 20 个任务")
+        raw_timeout = (r.query_params.get("timeout_s") or "300").strip()
+        try:
+            timeout_s = float(raw_timeout)
+        except ValueError:
+            raise Problem(422, "timeout_s 必须为数字")
+        if not (0.05 <= timeout_s <= 600.0):
+            raise Problem(422, "timeout_s 必须在 0.05 到 600 之间")
+        wait_all = (r.query_params.get("wait_all") or "").strip().lower() in ("1", "true", "yes")
+        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler or PipelineScheduler(engine)
+        res = await active_sched.await_tasks(task_ids, timeout_s=timeout_s, wait_all=wait_all)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    async def pipeline_events_stream_endpoint(r: Request):
+        require_verified_read_auth(r)
+        task_filter = (r.query_params.get("task_id") or "").strip() or None
+        once = (r.query_params.get("once") or "").strip().lower() in ("1", "true", "yes")
+        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
+        ephemeral = active_sched is None
+        if active_sched is None:
+            active_sched = PipelineScheduler(engine)
+            active_sched._loop = asyncio.get_running_loop()
+            engine.add_state_listener(active_sched._on_engine_notification)
+            active_sched._listener_registered = True
+
+        queue = active_sched.subscribe_sse()
+
+        async def _event_gen():
+            try:
+                yield f"event: connected\ndata: {json.dumps({'ok': True, 'task_id': task_filter}, ensure_ascii=False)}\n\n"
+                if once:
+                    return
+                while True:
+                    if await r.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if ev.get("kind") == "shutdown":
+                        break
+                    if task_filter and ev.get("task_id") != task_filter:
+                        continue
+                    yield f"event: pipeline\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            except asyncio.CancelledError:
+                return
+            finally:
+                active_sched.unsubscribe_sse(queue)
+                if ephemeral:
+                    engine.remove_state_listener(active_sched._on_engine_notification)
+                    active_sched._listener_registered = False
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
         Route("/api/v1/engine/subscriptions", subscriptions_endpoint, methods=["GET"]),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/pipeline/outbox", pipeline_outbox_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/pipeline/await", pipeline_await_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/events/stream", pipeline_events_stream_endpoint, methods=["GET"]),
         Route("/api/v1/engine/settings/deepseek-quota/confirmation", wallet_confirmation,
               methods=["GET", "POST", "DELETE"]),
         Route("/api/v1/engine/settings/deepseek-quota", deepseek_quota_settings_get, methods=["GET"]),

@@ -404,8 +404,9 @@ def build_hub(
     from .v1.cockpit_routes import build_cockpit_routes
     from .v1.deepseek_adapter import DeepSeekHarnessAdapter, DeepSeekWakeStore
     from .v1.engine import EngineError as V1EngineError, V1ControlEngine
-    from .v1.hub_routes import build_v1_engine_routes
+    from .v1.hub_routes import build_scheduler_dispatchers, build_v1_engine_routes
     from .v1.orchestrator import V1Orchestrator
+    from .v1.scheduler import PipelineScheduler
 
     if enable_deepseek_dispatch is None:
         resolved_enable_dsh = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_DISPATCH", "0").strip().lower() in ("1", "true", "yes")
@@ -1094,6 +1095,28 @@ def build_hub(
 
     from contextlib import asynccontextmanager
 
+    app_holder: dict[str, Any] = {}
+    auto_qa_cb, auto_rework_cb = build_scheduler_dispatchers(
+        app_state_getter=lambda: app_holder["app"].state,
+        engine=v1_engine,
+        orchestrator=v1_orchestrator,
+        codex_adapter=resolved_codex_adapter,
+    )
+    import sys as _sys
+    toast_enabled = (
+        _sys.platform == "win32"
+        and "unittest" not in _sys.modules
+        and os.environ.get("MEOW_ENABLE_TOAST", "1").strip().lower() not in ("0", "false", "no")
+    )
+    v1_scheduler = PipelineScheduler(
+        v1_engine,
+        orchestrator=v1_orchestrator,
+        auto_qa_dispatcher=auto_qa_cb,
+        auto_rework_dispatcher=auto_rework_cb,
+        enable_toast=toast_enabled,
+        hub_port=port,
+    )
+
     @asynccontextmanager
     async def lifespan(_app):
         if v1_engine is not None:
@@ -1110,10 +1133,12 @@ def build_hub(
                     logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
             except Exception:
                 logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
+        v1_scheduler.start(reclaim_on_startup=True)
         worker = asyncio.create_task(quota_reader.refresh_loop()) if v1_engine.direct_reader else None
         try:
             yield
         finally:
+            await v1_scheduler.stop()
             if worker is not None:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -1133,6 +1158,7 @@ def build_hub(
         orchestrator=v1_orchestrator,
         deepseek_adapter=resolved_dsh_adapter,
         codex_adapter=resolved_codex_adapter,
+        scheduler=v1_scheduler,
     )
     cockpit_routes = build_cockpit_routes(
         cockpit,
@@ -1198,10 +1224,12 @@ def build_hub(
         )
         return res
 
+    app_holder["app"] = app
     app.state.gate = gate
     app.state.org = org
     app.state.v1_engine = v1_engine
     app.state.v1_orchestrator = v1_orchestrator
+    app.state.v1_scheduler = v1_scheduler
     app.state.cockpit = cockpit
     app.state.deepseek_key_file = hub_state_dir / "deepseek_api_key.local.txt"
     app.state.deepseek_balance_url = None
