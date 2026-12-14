@@ -336,12 +336,38 @@ class V1WorkbenchTests(unittest.TestCase):
             too_long = post(reason="r" * 501)
             self.assertEqual(too_long.status_code, 422)
             self.assertEqual(self._git("rev-parse", "HEAD"), base)
-            # B3: if DB approve_merge fails unexpectedly after ff-only, Git HEAD rolls back cleanly.
+            # B3: if DB approve_merge fails unexpectedly after ff-only, Git HEAD rolls back cleanly when unmodified.
             with patch.object(engine, "approve_merge", side_effect=RuntimeError("db write failed")):
                 with self.assertRaises(RuntimeError):
                     post()
             self.assertEqual(self._git("rev-parse", "HEAD"), base)
             self.assertEqual(engine.get_task(tid)["status"], "VERIFIED")
+            # B3: if concurrent worktree edit happens before rollback, never wipe it; report MERGE_ROLLBACK_REQUIRED.
+            concurrent_file = self.repo / "concurrent.txt"
+            def fail_with_concurrent_edit(*_args, **_kwargs):
+                concurrent_file.write_text("keep user edit", encoding="utf-8")
+                raise RuntimeError("db write failed")
+            with patch.object(engine, "approve_merge", side_effect=fail_with_concurrent_edit):
+                conflict = post()
+            self.assertEqual((conflict.status_code, conflict.json()["code"]), (409, "MERGE_ROLLBACK_REQUIRED"))
+            self.assertEqual(self._git("rev-parse", "HEAD"), sha)
+            self.assertEqual(concurrent_file.read_text(encoding="utf-8"), "keep user edit")
+            concurrent_file.unlink()
+            self._git("reset", "--hard", "--quiet", base)
+            # B3: if git reset itself fails during rollback, report MERGE_ROLLBACK_REQUIRED instead of hiding split state.
+            orig_run_git = self.hub_app.state.v1_orchestrator.worktree_manager._run_git
+            def fail_reset(directory, *args, **kwargs):
+                if "reset" in args:
+                    raise OSError("reset failed")
+                return orig_run_git(directory, *args, **kwargs)
+            with (
+                patch.object(engine, "approve_merge", side_effect=RuntimeError("db write failed")),
+                patch.object(self.hub_app.state.v1_orchestrator.worktree_manager, "_run_git", side_effect=fail_reset),
+            ):
+                failed_rb = post()
+            self.assertEqual((failed_rb.status_code, failed_rb.json()["code"]), (409, "MERGE_ROLLBACK_REQUIRED"))
+            self.assertEqual(self._git("rev-parse", "HEAD"), sha)
+            self._git("reset", "--hard", "--quiet", base)
             merged = post()
         self.assertEqual(merged.status_code, 200, merged.text)
         self.assertEqual(self._git("rev-parse", "HEAD"), sha)

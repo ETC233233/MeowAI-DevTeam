@@ -1683,6 +1683,7 @@ def build_v1_engine_routes(
                 top = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
                 if Path(top).resolve() != repo.resolve():
                     raise EngineError(409, "REPO_NOT_MAPPED", "映射路径不是仓库根目录")
+                previous_branch = git(repo, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.strip()
                 previous_head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
                 sha = manager.resolve_commit(repo, body.commit_sha)
                 if git(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
@@ -1704,10 +1705,24 @@ def build_v1_engine_routes(
                     merged_sha=merged_sha, reason=clean_reason,
                 )
             except Exception:
+                rolled_back = False
                 try:
-                    git(repo, "-c", "core.fsmonitor=false", "reset", "--hard", "--quiet", previous_head)
+                    cur_branch = git(repo, "symbolic-ref", "--quiet", "HEAD", check=False).stdout.strip()
+                    cur_head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+                    cur_dirty = git(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                                    "--porcelain", "--untracked-files=all", "--ignore-submodules=none").stdout
+                    if cur_branch == previous_branch and cur_head == merged_sha and not cur_dirty:
+                        git(repo, "-c", "core.fsmonitor=false", "reset", "--hard", "--quiet", previous_head)
+                        restored = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+                        rolled_back = restored == previous_head
                 except (WorktreeError, OSError, subprocess.SubprocessError):
-                    pass
+                    rolled_back = False
+                if not rolled_back:
+                    raise EngineError(
+                        409,
+                        "MERGE_ROLLBACK_REQUIRED",
+                        f"本地仓库已快进至 {merged_sha}，但审批落库失败且无法安全自动回滚，请人工核对仓库与任务状态",
+                    ) from None
                 raise
 
     async def approve_merge_endpoint(r: Request):
