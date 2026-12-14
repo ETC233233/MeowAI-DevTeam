@@ -450,10 +450,23 @@ def build_hub(
             gate.direct_rows = quota_reader.signed
     resolved_dsh_adapter = deepseek_adapter
     if v1_engine is not None and resolved_dsh_adapter is None:
+        import subprocess as _dsh_subproc
+
+        enable_dsh_runner = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_HEADLESS_RUNNER", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        dsh_pinned_harness = str((v1_expected_pool_accounts or {}).get("deepseek") or "").strip().startswith("harness:")
+        use_dsh_runner = bool(
+            resolved_enable_dsh and enable_dsh_runner and (not require_attested_quota or dsh_pinned_harness)
+        )
         resolved_dsh_adapter = DeepSeekHarnessAdapter(
             engine=v1_engine,
             state_store=DeepSeekWakeStore(hub_state_dir / "deepseek_wake.sqlite3"),
             budget_gate=gate,
+            runner=_dsh_subproc.run if use_dsh_runner else None,
+            attested_harness_runner=bool(use_dsh_runner and dsh_pinned_harness),
         )
     resolved_codex_adapter = codex_adapter
     if v1_engine is not None and resolved_codex_adapter is None:
@@ -1101,6 +1114,7 @@ def build_hub(
         engine=v1_engine,
         orchestrator=v1_orchestrator,
         codex_adapter=resolved_codex_adapter,
+        deepseek_adapter=resolved_dsh_adapter,
     )
     import sys as _sys
     toast_enabled = (

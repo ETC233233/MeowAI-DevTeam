@@ -1063,13 +1063,15 @@ class V1ControlEngine:
                     "AND b.session_id=e.session_id AND b.event_type='bridge.writer_bound' "
                     "AND b.source=e.source AND e.source='antigravity-8766') AS trusted, "
                     "(e.source='codex_cli_adapter' AND a.pool_id='work_codex' "
-                    "AND a.client_entrypoint='codex_cli_exec') AS managed_codex FROM events e "
+                    "AND a.client_entrypoint='codex_cli_exec') AS managed_codex, "
+                    "(e.source='deepseek_adapter' AND a.pool_id='deepseek' "
+                    "AND a.client_entrypoint='deepseek_harness_headless') AS managed_deepseek FROM events e "
                     "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
                     "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
                     "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
                     (task["task_id"], task["verified_commit_sha"]),
                 ).fetchall()
-                for event, payload, trusted, managed_codex in rows:
+                for event, payload, trusted, managed_codex, managed_deepseek in rows:
                     if event == "qa.dispatched":
                         started, passed = True, False
                         continue
@@ -1081,6 +1083,7 @@ class V1ControlEngine:
                         passed |= event == "qa.passed" and (
                             (bool(trusted) and bool(data.get("writer")))
                             or (bool(managed_codex) and verification.get("managed_adapter") == "codex_cli_adapter")
+                            or (bool(managed_deepseek) and verification.get("managed_adapter") == "deepseek_adapter")
                         )
         return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
 
@@ -1112,7 +1115,7 @@ class V1ControlEngine:
         except ValueError as exc:
             msg = str(exc)
             code = msg.split(":", 1)[0]
-            status = 403 if code in ("MODEL_PAUSED", "ROUTE_NOT_ENABLED_IN_STAGE_1") else 422
+            status = 403 if code in ("MODEL_PAUSED", "ROUTE_NOT_ENABLED_IN_STAGE_1", "EFFORT_ABOVE_CEILING") else 422
             self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
             raise EngineError(status, code, msg) from exc
 
@@ -1371,7 +1374,7 @@ class V1ControlEngine:
             if code == "QA_REVIEWER_UNAVAILABLE":
                 self._audit_rejection(code="QA_PAUSED", detail=f"{msg} (no fallback to executor)", source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
                 raise EngineError(503, "QA_PAUSED", f"独立 QA 成员不可用，已暂停复核（禁止回退给原执行者）：{msg}") from exc
-            status = 403 if code in ("MODEL_PAUSED", "QA_ROUTE_ONLY", "SELF_REVIEW_FORBIDDEN") else 422
+            status = 403 if code in ("MODEL_PAUSED", "QA_ROUTE_ONLY", "SELF_REVIEW_FORBIDDEN", "EFFORT_ABOVE_CEILING") else 422
             self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, dispatch_id=clean_dispatch_id)
             raise EngineError(status, code, msg) from exc
 
@@ -1500,7 +1503,9 @@ class V1ControlEngine:
                                 used_override_id,
                                 now_iso,
                                 now_iso,
-                                "codex_cli_exec" if profile.pool == "work_codex" else "",
+                                "codex_cli_exec"
+                                if profile.pool == "work_codex"
+                                else ("deepseek_harness_headless" if profile.pool == "deepseek" else ""),
                             ),
                         )
                         conn.execute(
@@ -1763,11 +1768,16 @@ class V1ControlEngine:
         model_id: str,
         enabled: bool | None = None,
         effort: str | None = None,
+        tier: str | None = None,
+        max_effort_ceiling: str | None = None,
     ) -> dict[str, Any]:
-        """Enable/pause a model or switch its default_effort at runtime, persisting and auditing the change."""
+        """Enable/pause a model or update default_effort, tier, or max_effort_ceiling at runtime."""
         clean_actor = _clean_text(actor, "actor", max_len=64)
-        if enabled is None and not (effort and effort.strip()):
-            raise EngineError(422, "INVALID_REQUEST", "至少需要提供 enabled 或 effort 其中一项")
+        has_effort = effort is not None and bool(effort.strip())
+        has_tier = tier is not None and bool(tier.strip())
+        has_ceiling = max_effort_ceiling is not None
+        if enabled is None and not has_effort and not has_tier and not has_ceiling:
+            raise EngineError(422, "INVALID_REQUEST", "至少需要提供 enabled、effort、tier 或 max_effort_ceiling 其中一项")
         with self._lock:
             prof = self.profiles.get(model_id)
             if prof is None:
@@ -1775,12 +1785,27 @@ class V1ControlEngine:
             canonical_id = prof.model_id
             prev_status = prof.status
             prev_effort = prof.default_effort
+            prev_tier = prof.tier
+            prev_ceiling = prof.max_effort_ceiling
             updated_reg = self.profiles
             if enabled is not None:
                 updated_reg = updated_reg.with_model_enabled(canonical_id, bool(enabled))
-            if effort is not None and effort.strip():
+            if has_tier:
                 try:
-                    updated_reg = updated_reg.with_model_effort(canonical_id, effort)
+                    updated_reg = updated_reg.with_model_tier(canonical_id, str(tier))
+                except ValueError as exc:
+                    raise EngineError(422, "INVALID_TIER", f"不支持的角色分层：{tier!r}") from exc
+            if has_ceiling:
+                clean_ceil = str(max_effort_ceiling).strip().lower() or None
+                try:
+                    updated_reg = updated_reg.with_model_effort_ceiling(canonical_id, clean_ceil)
+                except ValueError as exc:
+                    raise EngineError(
+                        422, "UNSUPPORTED_EFFORT", f"模型 {canonical_id} 不支持封顶档位 {max_effort_ceiling!r}"
+                    ) from exc
+            if has_effort:
+                try:
+                    updated_reg = updated_reg.with_model_effort(canonical_id, str(effort))
                 except ValueError as exc:
                     raise EngineError(422, "UNSUPPORTED_EFFORT", f"模型 {canonical_id} 不支持档位 {effort!r}") from exc
             self.profiles = updated_reg
@@ -1804,7 +1829,14 @@ class V1ControlEngine:
                 )
                 if enabled is not None:
                     entry_obj["enabled"] = bool(enabled)
-                if effort is not None and effort.strip():
+                if has_tier:
+                    entry_obj["tier"] = new_prof.tier
+                if has_ceiling:
+                    if new_prof.max_effort_ceiling:
+                        entry_obj["max_effort_ceiling"] = new_prof.max_effort_ceiling
+                    else:
+                        entry_obj.pop("max_effort_ceiling", None)
+                if has_effort or new_prof.default_effort != prev_effort:
                     entry_obj["default_effort"] = new_prof.default_effort
                 existing[canonical_id] = (
                     entry_obj["enabled"]
@@ -1825,6 +1857,10 @@ class V1ControlEngine:
                         "new_status": new_prof.status,
                         "previous_effort": prev_effort,
                         "new_effort": new_prof.default_effort,
+                        "previous_tier": prev_tier,
+                        "new_tier": new_prof.tier,
+                        "previous_max_effort_ceiling": prev_ceiling,
+                        "new_max_effort_ceiling": new_prof.max_effort_ceiling,
                         "enabled": new_enabled,
                     },
                 )
@@ -1833,6 +1869,8 @@ class V1ControlEngine:
                 "enabled": new_enabled,
                 "status": new_prof.status,
                 "default_effort": new_prof.default_effort,
+                "tier": new_prof.tier,
+                "max_effort_ceiling": new_prof.max_effort_ceiling,
                 "profiles": {
                     "schema_version": self.profiles.schema_version,
                     "phase": self.profiles.phase,
@@ -2030,6 +2068,48 @@ class V1ControlEngine:
             )
 
     @staticmethod
+    def _matched_deepseek_params(conn, att) -> bool:
+        evidence = conn.execute(
+            "SELECT source,payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type='attempt.params_verified' ORDER BY seq DESC LIMIT 1",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        if (att["param_verification_status"] != "MATCHED" or not evidence
+                or evidence["source"] != "deepseek_harness_adapter"):
+            return False
+        params = json.loads(evidence["payload_summary"])
+        return (params.get("status") == "MATCHED" and params.get("observed_model") == att["observed_model"]
+                and att["observed_model"] not in (None, "", "UNKNOWN"))
+
+    def require_deepseek_write_submission(self, *, task_id: str, attempt_id: str, dispatch_id: str) -> None:
+        """Check managed DeepSeek execution before the host stages or commits its changes."""
+        with self._lock:
+            att = self._conn.execute(
+                "SELECT a.* FROM attempts a JOIN tasks t ON t.task_id=a.task_id AND t.active_attempt_id=a.attempt_id "
+                "WHERE a.task_id=? AND a.attempt_id=? AND a.dispatch_id=?",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone()
+            if (not att or att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING")
+                    or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()):
+                raise EngineError(409, "INVALID_STATE", "cancelled, expired or inactive execution cannot submit")
+            if not self._matched_deepseek_params(self._conn, att):
+                raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed DeepSeek submission requires matched execution parameters")
+
+    def submit_deepseek_worktree(
+        self, *, task_id: str, attempt_id: str, dispatch_id: str, report_id: str,
+        submit_fn: Callable[[], str], payload: dict[str, Any], evidence_ref: str,
+    ) -> dict[str, Any]:
+        """Serialize managed DeepSeek Git writes and their report with cancellation of this attempt."""
+        with self._attempt_lock(attempt_id):
+            self.require_deepseek_write_submission(task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id)
+            sha = submit_fn()
+            return self.receive_client_report(
+                task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id, report_id=report_id,
+                event_type="SUBMITTED", commit_sha=sha, payload=payload,
+                evidence_ref=evidence_ref, source="deepseek_adapter",
+            )
+
+    @staticmethod
     def _review_checkout_matches(conn, att, sha, worktree_manager) -> bool:
         prepared = conn.execute(
             "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
@@ -2071,7 +2151,8 @@ class V1ControlEngine:
         if executor_model == normalize_observed_model_family(att["observed_model"]):
             raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
         if (candidate["param_verification_status"] != "MATCHED" or executor_model == "UNKNOWN"
-                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))):
+                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))
+                or (candidate["pool_id"] == "deepseek" and not self._matched_deepseek_params(conn, candidate))):
             raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex QA requires matched original execution parameters")
         findings = body.get("findings")
         if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
@@ -2084,6 +2165,57 @@ class V1ControlEngine:
             raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed Codex QA requires a clean checkout of the verified SHA")
         return {
             "managed_adapter": "codex_cli_adapter",
+            "reviewed_attempt_id": candidate["attempt_id"],
+            "target_commit_sha": expected_sha,
+            "sha_matched": True,
+            "observed_model": att["observed_model"],
+            "observed_effort": att["observed_effort"],
+        }
+
+    def _verify_deepseek_qa_report(
+        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
+    ) -> dict[str, Any]:
+        if att["pool_id"] != "deepseek" or att["client_entrypoint"] != "deepseek_harness_headless":
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed DeepSeek headless")
+        if candidate and candidate["model_id"] == att["model_id"]:
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer must differ from the original executor")
+        if (not candidate or candidate["active_attempt_id"] != att["attempt_id"] or att["cancel_requested"]
+                or (att["lease_expires_at"] or 0) <= self._now()):
+            raise EngineError(409, "INVALID_STATE", "managed DeepSeek QA requires the active review of a verified candidate")
+        if not re.fullmatch(r"[0-9a-f]{40}", reported_sha) or not (
+            candidate["verified_commit_sha"] == reported_sha == expected_sha == body.get("checked_sha")
+        ):
+            raise EngineError(409, "QA_SHA_MISMATCH", "managed DeepSeek QA must review the current verified SHA")
+        events = conn.execute(
+            "SELECT event_type,source FROM events "
+            "WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type IN ('qa.dispatched','attempt.stop_confirmed')",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchall()
+        if not any(event["event_type"] == "qa.dispatched" for event in events):
+            raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "managed DeepSeek QA requires a QA dispatch")
+        stopped = any(event["event_type"] == "attempt.stop_confirmed" and event["source"] == "deepseek_harness_adapter"
+                      for event in events)
+        if not self._matched_deepseek_params(conn, att) or not stopped:
+            raise EngineError(409, "QA_EVIDENCE_PENDING", "managed DeepSeek QA requires matched parameters and confirmed exit")
+        executor_model = normalize_observed_model_family(candidate["observed_model"])
+        if executor_model == normalize_observed_model_family(att["observed_model"]):
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
+        if (candidate["param_verification_status"] != "MATCHED" or executor_model == "UNKNOWN"
+                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))
+                or (candidate["pool_id"] == "deepseek" and not self._matched_deepseek_params(conn, candidate))):
+            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed DeepSeek QA requires matched original execution parameters")
+        findings = body.get("findings")
+        if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
+                or any(not isinstance(item, str) or not item.strip() for item in findings)
+                or (event_type == "QA_FAILED" and (not findings or body.get("failure_kind") != "candidate"))):
+            raise EngineError(409, "QA_INCONCLUSIVE", "managed DeepSeek QA requires a structured verdict and candidate findings")
+        if (att["workspace_path"] or candidate["repo_ref"]) and not self._review_checkout_matches(
+            conn, att, reported_sha, worktree_manager,
+        ):
+            raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed DeepSeek QA requires a clean checkout of the verified SHA")
+        return {
+            "managed_adapter": "deepseek_adapter",
             "reviewed_attempt_id": candidate["attempt_id"],
             "target_commit_sha": expected_sha,
             "sha_matched": True,
@@ -2265,6 +2397,29 @@ class V1ControlEngine:
                                 if source == "codex_cli_adapter":
                                     try:
                                         qa_model_verification = self._verify_codex_qa_report(
+                                            conn, att, candidate, ev_type, body, reported_sha,
+                                            expected_sha, worktree_manager,
+                                        )
+                                    except EngineError as exc:
+                                        reject_info = (exc.status, exc.code, exc.detail)
+                                    else:
+                                        passed = ev_type == "QA_PASSED"
+                                        reason = str(body.get("summary") or "qa_review_failed")
+                                        conn.execute(
+                                            "UPDATE attempts SET status=?, failure_reason=?, "
+                                            "evidence_ref=COALESCE(?, evidence_ref), task_progress_at=?, updated_at=? "
+                                            "WHERE attempt_id=?",
+                                            ("VERIFIED" if passed else "FAILED", None if passed else reason[:500],
+                                             evidence_ref, now, now_iso, attempt_id),
+                                        )
+                                        conn.execute(
+                                            "UPDATE tasks SET active_attempt_id=NULL, updated_at=? "
+                                            "WHERE task_id=? AND active_attempt_id=?",
+                                            (now_iso, task_id, attempt_id),
+                                        )
+                                elif source == "deepseek_adapter":
+                                    try:
+                                        qa_model_verification = self._verify_deepseek_qa_report(
                                             conn, att, candidate, ev_type, body, reported_sha,
                                             expected_sha, worktree_manager,
                                         )

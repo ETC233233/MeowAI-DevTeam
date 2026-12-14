@@ -169,6 +169,8 @@ class V1ReopenInput(V1ReasonInput):
 class V1ModelToggleInput(StrictModel):
     enabled: bool | None = None
     effort: str | None = Field(default=None, max_length=32)
+    tier: str | None = Field(default=None, max_length=32)
+    max_effort_ceiling: str | None = Field(default=None, max_length=32)
 
 
 class V1AttemptCancelInput(StrictModel):
@@ -343,8 +345,9 @@ def build_scheduler_dispatchers(
     engine: V1ControlEngine,
     orchestrator=None,
     codex_adapter=None,
+    deepseek_adapter=None,
 ) -> tuple[Callable[..., Any], Callable[..., Any]]:
-    """Build auto-QA and auto-rework callbacks for PipelineScheduler reusing managed Codex gates."""
+    """Build auto-QA and auto-rework callbacks for PipelineScheduler (Codex CLI & DeepSeek Headless)."""
 
     def _resolve_workspace(task: dict[str, Any], attempt: dict[str, Any]) -> str:
         resolved = str(attempt.get("workspace_path") or task.get("workspace_path") or "").strip()
@@ -385,7 +388,8 @@ def build_scheduler_dispatchers(
         # Pre-check unattended background capability BEFORE occupying any concurrency slot!
         qa_profile = engine.profiles.get(reviewer_model)
         is_codex_qa = qa_profile is not None and qa_profile.pool == "work_codex"
-        if not is_codex_qa:
+        is_deepseek_qa = qa_profile is not None and qa_profile.pool == "deepseek"
+        if not is_codex_qa and not is_deepseek_qa:
             return {
                 "escalated": True,
                 "code": "INTERACTIVE_DISPATCH_REQUIRED",
@@ -393,8 +397,15 @@ def build_scheduler_dispatchers(
             }
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
-        if active_codex_adapter is None:
+        active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
+        if is_codex_qa and active_codex_adapter is None:
             return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+        if is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+            return {
+                "escalated": True,
+                "code": "EXECUTION_ADMISSION_REQUIRED",
+                "detail": "DeepSeek Headless 执行器未启用或尚未完成账户核验，无法自动拉起复核（未占槽）",
+            }
 
         result = engine.dispatch_qa_review(
             actor="scheduler",
@@ -430,22 +441,30 @@ def build_scheduler_dispatchers(
                 engine.pause_qa_review(
                     attempt_id=attempt["attempt_id"],
                     dispatch_id=attempt["dispatch_id"],
-                    reason="codex auto-QA requires authorized workspace_path or isolated worktree",
+                    reason="auto-QA requires authorized workspace_path or isolated worktree",
                     source="scheduler",
                 )
                 return {"escalated": True, "code": "WORKSPACE_REQUIRED", "detail": "缺少授权工作区"}
 
             resolved_effort = str(attempt.get("effort") or reviewer_effort or "medium").strip().lower()
-            pre_gate = await asyncio.to_thread(
-                active_codex_adapter.check_quota_gate,
-                task_id=task["task_id"],
-                attempt_id=attempt["attempt_id"],
-                dispatch_id=attempt["dispatch_id"],
-                allow_v1_override_id=None,
-                require_attempt=True,
-                requested_model=attempt["model_id"],
-                requested_effort=resolved_effort,
-            )
+            if is_codex_qa:
+                pre_gate = await asyncio.to_thread(
+                    active_codex_adapter.check_quota_gate,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    allow_v1_override_id=None,
+                    require_attempt=True,
+                    requested_model=attempt["model_id"],
+                    requested_effort=resolved_effort,
+                )
+            else:
+                pre_gate = await asyncio.to_thread(
+                    active_dsh_adapter.check_cash_pool_gate,
+                    task_id=task["task_id"],
+                    execution_id=attempt["dispatch_id"],
+                    attempt_id=attempt["attempt_id"],
+                )
             if not pre_gate.get("allowed"):
                 if prepared_wt_path and orchestrator is not None:
                     await asyncio.to_thread(
@@ -454,11 +473,11 @@ def build_scheduler_dispatchers(
                         worktree_path=prepared_wt_path,
                     )
                 gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
-                gate_reason = str(pre_gate.get("reason") or "Codex QA gate blocked launch")
+                gate_reason = str(pre_gate.get("reason") or "QA gate blocked launch")
                 engine.pause_qa_review(
                     attempt_id=attempt["attempt_id"],
                     dispatch_id=attempt["dispatch_id"],
-                    reason=f"codex auto-QA gate blocked: {gate_code}: {gate_reason}",
+                    reason=f"auto-QA gate blocked: {gate_code}: {gate_reason}",
                     source="scheduler",
                 )
                 return {"escalated": True, "code": gate_code, "detail": gate_reason}
@@ -476,40 +495,64 @@ def build_scheduler_dispatchers(
             model_bg = attempt["model_id"]
             wt_bg = prepared_wt_path
             repo_bg = str(task.get("repo_ref") or "")
+            adapter_source = "codex_cli_adapter" if is_codex_qa else "deepseek_adapter"
 
             async def _run_auto_qa_bg() -> None:
                 try:
                     verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
-                    codex_res = await asyncio.to_thread(
-                        active_codex_adapter.trigger_attempt,
-                        task_id=tid_bg,
-                        attempt_id=aid_bg,
-                        dispatch_id=did_bg,
-                        prompt=(
-                            f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
-                            "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
-                            "Use FAIL for defects in that candidate and include at least one concrete finding. "
-                            "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
-                            "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
-                            f"```json\n{verdict_example}\n```"
-                        ),
-                        workspace_path=resolved_workspace,
-                        entrypoint="codex_cli_exec",
-                        model_id=model_bg,
-                        effort=resolved_effort,
-                        override_id=None,
-                        sandbox_mode="read-only",
-                        timeout_seconds=600.0,
+                    qa_prompt = (
+                        f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                        "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                        "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                        "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                        "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                        f"```json\n{verdict_example}\n```"
                     )
-                    outcome = str(codex_res.get("outcome") or "")
-                    report_id = f"codex-qa-{aid_bg}"
+                    if is_codex_qa:
+                        runner_res = await asyncio.to_thread(
+                            active_codex_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=qa_prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint="codex_cli_exec",
+                            model_id=model_bg,
+                            effort=resolved_effort,
+                            override_id=None,
+                            sandbox_mode="read-only",
+                            timeout_seconds=600.0,
+                        )
+                    else:
+                        runner_res = await asyncio.to_thread(
+                            active_dsh_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=qa_prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint="deepseek_harness_headless",
+                            model_id=model_bg,
+                            effort=resolved_effort,
+                            permission_mode="read-only",
+                            override_id=None,
+                            timeout_seconds=600.0,
+                        )
+                    outcome = str(runner_res.get("outcome") or "")
+                    report_id = f"{'codex' if is_codex_qa else 'dsh'}-qa-{aid_bg}"
                     if outcome == "COMPLETED":
-                        stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                        default_ev = f"{'codex' if is_codex_qa else 'dsh'}-exit://{aid_bg}"
+                        stop_ev = (runner_res.get("stop_confirmation") or {}).get("evidence_ref") or default_ev
                         try:
-                            if codex_res.get("final_message_truncated"):
-                                raise ValueError("Codex QA final message was truncated")
-                            verdict = parse_codex_qa_verdict(str(codex_res.get("final_message") or ""), target_sha)
+                            if runner_res.get("final_message_truncated"):
+                                raise ValueError("QA final message was truncated")
+                            verdict = parse_codex_qa_verdict(str(runner_res.get("final_message") or ""), target_sha)
                             passed = verdict["verdict"] == "PASS"
+                            extra_ref = (
+                                {"thread_id": runner_res.get("thread_id") or ""}
+                                if is_codex_qa
+                                else {"external_session_id": runner_res.get("external_session_id") or ""}
+                            )
                             engine.receive_client_report(
                                 task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
                                 event_type="QA_PASSED" if passed else "QA_FAILED",
@@ -517,18 +560,18 @@ def build_scheduler_dispatchers(
                                     **verdict,
                                     "verdict": "PASSED" if passed else "FAILED",
                                     **({} if passed else {"failure_kind": "candidate"}),
-                                    "thread_id": codex_res.get("thread_id") or "",
+                                    **extra_ref,
                                 },
                                 commit_sha=verdict["checked_sha"],
                                 evidence_ref=str(stop_ev),
-                                source="codex_cli_adapter",
+                                source=adapter_source,
                                 worktree_manager=orchestrator.worktree_manager if orchestrator else None,
                             )
                         except (ValueError, RecursionError, EngineError) as exc:
                             reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
                             engine.pause_qa_review(
                                 attempt_id=aid_bg, dispatch_id=did_bg,
-                                reason=reason[:500], source="codex_cli_adapter",
+                                reason=reason[:500], source=adapter_source,
                             )
                             engine.enqueue_pipeline_event(
                                 task_id=tid_bg, attempt_id=aid_bg,
@@ -537,7 +580,7 @@ def build_scheduler_dispatchers(
                                 payload={"code": "QA_VERDICT_INVALID", "stage": "auto_qa", "reason": reason[:300]},
                             )
                     elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
-                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source=adapter_source)
                     else:
                         if wt_bg and orchestrator is not None:
                             await asyncio.to_thread(
@@ -545,12 +588,13 @@ def build_scheduler_dispatchers(
                                 repo_ref=repo_bg, worktree_path=wt_bg,
                             )
                         fail_detail = str(
-                            (codex_res.get("launch") or {}).get("detail")
-                            or f"codex auto-QA outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                            (runner_res.get("launch") or {}).get("detail")
+                            or (runner_res.get("gate") or {}).get("reason")
+                            or f"auto-QA outcome={outcome} exit_code={runner_res.get('exit_code')}"
                         )
                         engine.pause_qa_review(
                             attempt_id=aid_bg, dispatch_id=did_bg,
-                            reason=fail_detail, source="codex_cli_adapter",
+                            reason=fail_detail, source=adapter_source,
                         )
                         engine.enqueue_pipeline_event(
                             task_id=tid_bg, attempt_id=aid_bg,
@@ -560,7 +604,7 @@ def build_scheduler_dispatchers(
                         )
                 except (Exception, asyncio.CancelledError):
                     try:
-                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source=adapter_source)
                     except Exception:
                         pass
 
@@ -596,7 +640,8 @@ def build_scheduler_dispatchers(
         model_id = str(dev_attempt["model_id"])
         prof = engine.profiles.get(model_id)
         is_codex = prof is not None and prof.pool == "work_codex"
-        if not is_codex:
+        is_deepseek = prof is not None and prof.pool == "deepseek"
+        if not is_codex and not is_deepseek:
             return {
                 "escalated": True,
                 "code": "INTERACTIVE_DISPATCH_REQUIRED",
@@ -604,10 +649,18 @@ def build_scheduler_dispatchers(
             }
         state = app_state_getter()
         active_codex_adapter = getattr(state, "codex_adapter", None) or codex_adapter
-        if active_codex_adapter is None:
+        active_dsh_adapter = getattr(state, "deepseek_adapter", None) or deepseek_adapter
+        if is_codex and active_codex_adapter is None:
             return {"escalated": True, "code": "ADAPTER_UNAVAILABLE", "detail": "Codex 适配器不可用（未占槽）"}
+        if is_deepseek and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+            return {
+                "escalated": True,
+                "code": "EXECUTION_ADMISSION_REQUIRED",
+                "detail": "DeepSeek Headless 执行器未启用或尚未完成账户核验，无法自动返工（未占槽）",
+            }
 
-        entrypoint = str(dev_attempt.get("client_entrypoint") or "codex_cli_exec")
+        default_ep = "codex_cli_exec" if is_codex else "deepseek_harness_headless"
+        entrypoint = str(dev_attempt.get("client_entrypoint") or default_ep)
         result = engine.dispatch_attempt(
             actor="scheduler",
             task_id=task["task_id"],
@@ -640,20 +693,28 @@ def build_scheduler_dispatchers(
             if not resolved_workspace:
                 engine.fail_attempt(
                     attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
-                    reason="codex auto-rework requires authorized workspace", source="scheduler",
+                    reason="auto-rework requires authorized workspace", source="scheduler",
                 )
                 return {"escalated": True, "code": "WORKSPACE_REQUIRED", "detail": "缺少授权工作区"}
 
-            pre_gate = await asyncio.to_thread(
-                active_codex_adapter.check_quota_gate,
-                task_id=task["task_id"],
-                attempt_id=attempt["attempt_id"],
-                dispatch_id=attempt["dispatch_id"],
-                allow_v1_override_id=None,
-                require_attempt=True,
-                requested_model=attempt["model_id"],
-                requested_effort=next_effort,
-            )
+            if is_codex:
+                pre_gate = await asyncio.to_thread(
+                    active_codex_adapter.check_quota_gate,
+                    task_id=task["task_id"],
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    allow_v1_override_id=None,
+                    require_attempt=True,
+                    requested_model=attempt["model_id"],
+                    requested_effort=next_effort,
+                )
+            else:
+                pre_gate = await asyncio.to_thread(
+                    active_dsh_adapter.check_cash_pool_gate,
+                    task_id=task["task_id"],
+                    execution_id=attempt["dispatch_id"],
+                    attempt_id=attempt["attempt_id"],
+                )
             if not pre_gate.get("allowed"):
                 if prepared_wt_path and orchestrator is not None:
                     await asyncio.to_thread(
@@ -661,10 +722,10 @@ def build_scheduler_dispatchers(
                         repo_ref=str(task.get("repo_ref") or ""), worktree_path=prepared_wt_path,
                     )
                 gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
-                gate_reason = str(pre_gate.get("reason") or "Codex auto-rework gate blocked launch")
+                gate_reason = str(pre_gate.get("reason") or "auto-rework gate blocked launch")
                 engine.fail_attempt(
                     attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
-                    reason=f"codex auto-rework gate blocked: {gate_code}: {gate_reason}", source="scheduler",
+                    reason=f"auto-rework gate blocked: {gate_code}: {gate_reason}", source="scheduler",
                 )
                 return {"escalated": True, "code": gate_code, "detail": gate_reason}
 
@@ -698,50 +759,67 @@ def build_scheduler_dispatchers(
                 not is_readonly_task and wt_bg and wt_info is not None and str(task.get("base_sha") or "").strip()
             )
             sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
-            timeout_bg = 900.0 if has_isolated_write_ws else 600.0
+            timeout_bg = (900.0 if is_codex else 600.0) if has_isolated_write_ws else 600.0
+            adapter_source = "codex_cli_adapter" if is_codex else "deepseek_adapter"
             if has_isolated_write_ws:
                 engine.ensure_codex_write_lease(
                     task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
                 )
 
-            def _submit_codex_worktree() -> str:
+            def _submit_managed_worktree() -> str:
                 if not has_isolated_write_ws or wt_info is None or wt_bg is None:
-                    raise WorktreeError("WORKTREE_REQUIRED", "Codex auto-rework requires a managed worktree")
+                    raise WorktreeError("WORKTREE_REQUIRED", "auto-rework requires a managed worktree")
                 return orchestrator.worktree_manager.submit_attempt_worktree(
                     repo_path=wt_info["repo_path"], worktree_path=wt_bg, base_sha=wt_info["base_sha"],
                 )
 
             async def _run_rework_bg() -> None:
                 try:
-                    codex_res = await asyncio.to_thread(
-                        active_codex_adapter.trigger_attempt,
-                        task_id=tid_bg,
-                        attempt_id=aid_bg,
-                        dispatch_id=did_bg,
-                        prompt=prompt,
-                        workspace_path=resolved_workspace,
-                        entrypoint=entrypoint or "codex_cli_exec",
-                        model_id=model_bg,
-                        effort=next_effort,
-                        override_id=None,
-                        sandbox_mode=sandbox_bg,
-                        timeout_seconds=timeout_bg,
-                    )
-                    outcome = str(codex_res.get("outcome") or "")
-                    report_id = f"codex-{aid_bg}"
+                    if is_codex:
+                        runner_res = await asyncio.to_thread(
+                            active_codex_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint=entrypoint or "codex_cli_exec",
+                            model_id=model_bg,
+                            effort=next_effort,
+                            override_id=None,
+                            sandbox_mode=sandbox_bg,
+                            timeout_seconds=timeout_bg,
+                        )
+                    else:
+                        runner_res = await asyncio.to_thread(
+                            active_dsh_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=prompt,
+                            workspace_path=resolved_workspace,
+                            entrypoint=entrypoint or "deepseek_harness_headless",
+                            model_id=model_bg,
+                            effort=next_effort,
+                            permission_mode=sandbox_bg,
+                            override_id=None,
+                            timeout_seconds=timeout_bg,
+                        )
+                    outcome = str(runner_res.get("outcome") or "")
+                    report_id = f"{'codex' if is_codex else 'dsh'}-{aid_bg}"
                     if outcome == "GATE_BLOCKED":
                         if wt_bg and orchestrator is not None:
                             await asyncio.to_thread(
                                 orchestrator.cleanup_attempt_worktree,
                                 repo_ref=repo_bg, worktree_path=wt_bg,
                             )
-                        gate_info = codex_res.get("gate") or {}
+                        gate_info = runner_res.get("gate") or {}
                         gate_code = str(gate_info.get("code") or "QUOTA_UNKNOWN")
-                        gate_reason = str(gate_info.get("reason") or "Codex auto-rework gate blocked")
+                        gate_reason = str(gate_info.get("reason") or "auto-rework gate blocked")
                         engine.fail_attempt(
                             attempt_id=aid_bg, dispatch_id=did_bg,
-                            reason=f"codex auto-rework gate blocked: {gate_code}: {gate_reason}",
-                            source="codex_cli_adapter",
+                            reason=f"auto-rework gate blocked: {gate_code}: {gate_reason}",
+                            source=adapter_source,
                         )
                         engine.enqueue_pipeline_event(
                             task_id=tid_bg, attempt_id=aid_bg,
@@ -750,31 +828,36 @@ def build_scheduler_dispatchers(
                             payload={"code": gate_code, "stage": "auto_rework", "reason": gate_reason[:300]},
                         )
                     elif outcome == "COMPLETED":
-                        stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
+                        default_ev = f"{'codex' if is_codex else 'dsh'}-exit://{aid_bg}"
+                        stop_ev = (runner_res.get("stop_confirmation") or {}).get("evidence_ref") or default_ev
                         completion = {
-                            "entrypoint": entrypoint or "codex_cli_exec",
-                            "thread_id": codex_res.get("thread_id") or "",
-                            "exit_code": codex_res.get("exit_code", 0),
-                            "final_message": codex_res.get("final_message") or "",
+                            "entrypoint": entrypoint or default_ep,
+                            "thread_id": runner_res.get("thread_id") or "",
+                            "external_session_id": runner_res.get("external_session_id") or "",
+                            "exit_code": runner_res.get("exit_code", 0),
+                            "final_message": runner_res.get("final_message") or "",
                         }
                         report_scope = dict(
                             task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
                             evidence_ref=str(stop_ev),
                         )
                         try:
+                            submit_fn_engine = (
+                                engine.submit_codex_worktree if is_codex else engine.submit_deepseek_worktree
+                            )
                             await asyncio.to_thread(
-                                engine.submit_codex_worktree,
-                                **report_scope, submit_fn=_submit_codex_worktree, payload=completion,
+                                submit_fn_engine,
+                                **report_scope, submit_fn=_submit_managed_worktree, payload=completion,
                             )
                         except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
                             if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
                                 return
                             engine.receive_client_report(
-                                **report_scope, event_type="FAILED", source="codex_cli_adapter",
+                                **report_scope, event_type="FAILED", source=adapter_source,
                                 payload={**completion, "reason": str(exc)[:500]},
                             )
                     elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
-                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source=adapter_source)
                     else:
                         if outcome == "FAILED_NOT_STARTED" and wt_bg and orchestrator is not None:
                             await asyncio.to_thread(
@@ -782,20 +865,20 @@ def build_scheduler_dispatchers(
                                 repo_ref=repo_bg, worktree_path=wt_bg,
                             )
                         fail_detail = str(
-                            (codex_res.get("launch") or {}).get("detail")
-                            or f"codex auto-rework outcome={outcome} exit_code={codex_res.get('exit_code')}"
+                            (runner_res.get("launch") or {}).get("detail")
+                            or f"auto-rework outcome={outcome} exit_code={runner_res.get('exit_code')}"
                         )
                         if outcome == "FAILED_NOT_STARTED":
                             engine.fail_attempt(
                                 attempt_id=aid_bg, dispatch_id=did_bg,
-                                reason=fail_detail[:500], source="codex_cli_adapter",
+                                reason=fail_detail[:500], source=adapter_source,
                             )
                         else:
                             engine.receive_client_report(
                                 task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
                                 event_type="FAILED",
                                 payload={"entrypoint": entrypoint, "outcome": outcome, "reason": fail_detail},
-                                source="codex_cli_adapter",
+                                source=adapter_source,
                             )
                         engine.enqueue_pipeline_event(
                             task_id=tid_bg, attempt_id=aid_bg,
@@ -805,7 +888,7 @@ def build_scheduler_dispatchers(
                         )
                 except (Exception, asyncio.CancelledError):
                     try:
-                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source="codex_cli_adapter")
+                        engine.hold_uncertain_dispatch(attempt_id=aid_bg, dispatch_id=did_bg, source=adapter_source)
                     except Exception:
                         pass
 
@@ -1078,6 +1161,7 @@ def build_v1_engine_routes(
         if is_deepseek:
             task = engine.get_task(body.task_id)
             prepared_wt_path: str | None = None
+            wt_info: dict[str, Any] | None = None
             launch_started = False
             try:
                 if orchestrator is not None:
@@ -1131,13 +1215,36 @@ def build_v1_engine_routes(
                         },
                         status_code=422,
                     )
+                is_readonly_task = not str(task.get("verify_cmd_id") or "").strip()
+                has_isolated_write_ws = bool(
+                    not is_readonly_task and prepared_wt_path and wt_info is not None and str(task.get("base_sha") or "").strip()
+                )
+                criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
                 prompt = f"[{task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] {task.get('objective') or ''}".strip()
+                if has_isolated_write_ws:
+                    prompt = (
+                        f"{prompt}\n上下文：{task.get('context') or ''}\n验收标准：\n{criteria_lines}"
+                    ).strip()
+                    feedback = engine.rework_feedback(task["task_id"], attempt["attempt_id"])
+                    if feedback:
+                        prompt += "\n\nIndependent QA findings for the previous candidate:\n" + json.dumps(
+                            feedback, ensure_ascii=False,
+                        )
                 entrypoint = (body.client_entrypoint or "").strip() or "deepseek_harness_headless"
                 resolved_effort = (
                     body.effort
                     if entrypoint == "deepseek_harness_webhook"
                     else (attempt.get("effort") or body.effort)
                 )
+                perm_mode = "workspace-write" if has_isolated_write_ws else "read-only"
+                dsh_timeout = 600.0 if has_isolated_write_ws else 120.0
+                if has_isolated_write_ws:
+                    engine.ensure_codex_write_lease(
+                        task_id=task["task_id"],
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        minimum_seconds=dsh_timeout + 300.0,
+                    )
 
                 launch_started = True
                 dsh_res = await asyncio.to_thread(
@@ -1152,7 +1259,9 @@ def build_v1_engine_routes(
                     effort=resolved_effort,
                     resume_session_id=(body.conversation_id or ""),
                     session_token=body.session_token,
+                    permission_mode=perm_mode,
                     override_id=body.override_id,
+                    timeout_seconds=dsh_timeout,
                 )
 
                 outcome = str(dsh_res.get("outcome") or "")
@@ -1207,24 +1316,59 @@ def build_v1_engine_routes(
                     else:
                         delivered_sha = ""
 
+                    stop_ev = (dsh_res.get("stop_confirmation") or {}).get("evidence_ref") or f"dsh://{attempt['attempt_id']}"
+                    dsh_payload = {
+                        "entrypoint": entrypoint,
+                        "external_session_id": dsh_res.get("external_session_id") or "",
+                        "exit_code": dsh_res.get("exit_code", 0),
+                        "budget_state": dsh_res.get("budget_state") or "",
+                        "final_message": dsh_res.get("final_message") or "",
+                    }
+                    submitted_res = None
                     if delivered_sha:
-                        stop_ev = (dsh_res.get("stop_confirmation") or {}).get("evidence_ref") or f"dsh://{attempt['attempt_id']}"
-                        result["report"] = engine.receive_client_report(
+                        submitted_res = engine.receive_client_report(
                             task_id=task["task_id"],
                             attempt_id=attempt["attempt_id"],
                             dispatch_id=attempt["dispatch_id"],
                             report_id=report_id,
                             event_type="SUBMITTED",
-                            payload={
-                                "entrypoint": entrypoint,
-                                "external_session_id": dsh_res.get("external_session_id") or "",
-                                "exit_code": dsh_res.get("exit_code", 0),
-                                "budget_state": dsh_res.get("budget_state") or "",
-                            },
+                            payload=dsh_payload,
                             commit_sha=delivered_sha,
                             evidence_ref=str(stop_ev),
                             source="deepseek_adapter",
                         )
+                    elif has_isolated_write_ws and orchestrator is not None and wt_info is not None and prepared_wt_path:
+                        try:
+                            submitted_res = await asyncio.to_thread(
+                                engine.submit_deepseek_worktree,
+                                task_id=task["task_id"],
+                                attempt_id=attempt["attempt_id"],
+                                dispatch_id=attempt["dispatch_id"],
+                                report_id=report_id,
+                                submit_fn=lambda: orchestrator.worktree_manager.submit_attempt_worktree(
+                                    repo_path=wt_info["repo_path"],
+                                    worktree_path=prepared_wt_path,
+                                    base_sha=wt_info["base_sha"],
+                                ),
+                                payload=dsh_payload,
+                                evidence_ref=str(stop_ev),
+                            )
+                        except WorktreeError as exc:
+                            if exc.code != "NO_CHANGES":
+                                raise
+                    if submitted_res is not None:
+                        result["report"] = submitted_res
+                        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
+                        if submitted_res.get("outcome") == "RECORDED" and orchestrator is not None and (
+                            active_sched is None or not active_sched.is_running
+                        ):
+                            await asyncio.to_thread(
+                                orchestrator.auto_verify_on_submitted,
+                                task_id=task["task_id"],
+                                attempt_id=attempt["attempt_id"],
+                                report_result={"status": submitted_res["outcome"], "attempt": submitted_res["attempt"]},
+                                event_type="SUBMITTED",
+                            )
                     else:
                         result["report"] = engine.receive_client_report(
                             task_id=task["task_id"],
@@ -1233,11 +1377,8 @@ def build_v1_engine_routes(
                             report_id=report_id,
                             event_type="PROGRESS",
                             payload={
-                                "entrypoint": entrypoint,
-                                "external_session_id": dsh_res.get("external_session_id") or "",
-                                "exit_code": dsh_res.get("exit_code", 0),
+                                **dsh_payload,
                                 "execution_status": "completed_no_commit",
-                                "budget_state": dsh_res.get("budget_state") or "",
                             },
                             source="deepseek_adapter",
                         )
@@ -1692,7 +1833,11 @@ def build_v1_engine_routes(
         is_codex_qa = (
             qa_profile is not None and qa_profile.pool == "work_codex"
         ) or (body.client_entrypoint or "").strip() == "codex_cli_exec"
+        is_deepseek_qa = (
+            qa_profile is not None and qa_profile.pool == "deepseek"
+        ) or (body.client_entrypoint or "").strip() == "deepseek_harness_headless"
         active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
+        active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
 
         if is_codex_qa and active_codex_adapter is None:
             engine.pause_qa_review(
@@ -1702,6 +1847,259 @@ def build_v1_engine_routes(
                 source="orchestrator",
             )
             raise Problem(503, "Codex 独立复核需要启用受额度门禁管理的 CodexCliAdapter")
+
+        if is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+            engine.pause_qa_review(
+                attempt_id=qa_attempt["attempt_id"],
+                dispatch_id=qa_attempt["dispatch_id"],
+                reason="managed DeepSeek headless adapter unavailable or unverified for QA",
+                source="orchestrator",
+            )
+            raise Problem(503, "DeepSeek 独立复核需要启用已核验账户的 DeepSeek Headless 执行器")
+
+        if is_deepseek_qa:
+            task = engine.get_task(body.task_id)
+            attempt = qa_attempt
+            target_sha = str(result.get("target_commit_sha") or "")
+            prepared_wt_path = None
+            launch_started = False
+            try:
+                if orchestrator is not None:
+                    wt_info = await asyncio.to_thread(
+                        orchestrator.prepare_worktree_for_attempt,
+                        task=task,
+                        attempt=attempt,
+                        checkout_sha=target_sha,
+                    )
+                    if wt_info is not None:
+                        attempt = wt_info["attempt"]
+                        prepared_wt_path = wt_info["worktree_path"]
+                        result["attempt"] = attempt
+                        result["worktree"] = {
+                            "worktree_path": wt_info["worktree_path"],
+                            "base_sha": wt_info["base_sha"],
+                            "detached": wt_info["detached"],
+                            "clean": wt_info["clean"],
+                            "read_only_qa": True,
+                        }
+
+                resolved_workspace = str(
+                    attempt.get("workspace_path")
+                    or body.workspace_path
+                    or task.get("workspace_path")
+                    or ""
+                ).strip()
+                if not resolved_workspace and task.get("repo_ref"):
+                    repo_ref_str = str(task.get("repo_ref") or "").strip()
+                    if orchestrator is not None:
+                        mapped_repo = orchestrator.resolve_repo_path(repo_ref_str)
+                        if mapped_repo:
+                            resolved_workspace = str(mapped_repo)
+                    if not resolved_workspace:
+                        try:
+                            repo_path = Path(repo_ref_str)
+                            if repo_path.is_absolute() and repo_path.is_dir():
+                                resolved_workspace = str(repo_path)
+                        except OSError:
+                            pass
+                if not resolved_workspace:
+                    engine.pause_qa_review(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason="deepseek QA dispatch requires an explicit authorized workspace_path or isolated worktree",
+                        source="deepseek_adapter",
+                    )
+                    return JSONResponse(
+                        {
+                            "code": "WORKSPACE_REQUIRED",
+                            "detail": "DeepSeek 独立复核必须提供显式授权工作区或隔离 worktree",
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                        },
+                        status_code=422,
+                    )
+
+                pre_gate = await asyncio.to_thread(
+                    active_dsh_adapter.check_cash_pool_gate,
+                    task_id=task["task_id"],
+                    execution_id=attempt["dispatch_id"],
+                    attempt_id=attempt["attempt_id"],
+                    allow_v1_override_id=body.override_id,
+                )
+                if not pre_gate.get("allowed"):
+                    if prepared_wt_path and orchestrator is not None:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree,
+                            repo_ref=str(task.get("repo_ref") or ""),
+                            worktree_path=prepared_wt_path,
+                        )
+                    gate_code = str(pre_gate.get("code") or "QUOTA_UNKNOWN")
+                    gate_reason = str(pre_gate.get("reason") or "DeepSeek QA gate blocked launch")
+                    engine.pause_qa_review(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        reason=f"deepseek QA gate blocked: {gate_code}: {gate_reason}",
+                        source="deepseek_adapter",
+                    )
+                    status_code = (
+                        403
+                        if gate_code in ("TARGET_DISABLED", "APPROVAL_REQUIRED", "CONFIG_INVALID", "AUTH_FAILED", "EXECUTION_ADMISSION_REQUIRED")
+                        else 409
+                    )
+                    return JSONResponse(
+                        {
+                            "code": gate_code,
+                            "detail": gate_reason,
+                            "attempt": engine.get_attempt(attempt["attempt_id"]),
+                            "deepseek_dispatch": {"outcome": "GATE_BLOCKED", "gate": pre_gate},
+                        },
+                        status_code=status_code,
+                    )
+
+                criteria_lines = "\n".join(f"- {c}" for c in (task.get("acceptance_criteria") or []))
+                prompt = (
+                    f"[QA_READONLY {task['task_id']}/{attempt['attempt_id']}/{attempt['dispatch_id']}] "
+                    f"请对目标提交 {target_sha or '(未指定)'} 执行只读独立复核：{task.get('objective') or ''}\n"
+                    f"上下文：{task.get('context') or ''}\n"
+                    f"验收标准：\n{criteria_lines}"
+                ).strip()
+                resolved_effort = str(attempt.get("effort") or body.effort or "medium").strip().lower()
+                tid_bg = task["task_id"]
+                aid_bg = attempt["attempt_id"]
+                did_bg = attempt["dispatch_id"]
+                model_bg = attempt["model_id"]
+                override_bg = body.override_id
+                wt_bg = prepared_wt_path
+                repo_bg = str(task.get("repo_ref") or "")
+
+                async def _run_deepseek_qa_background() -> None:
+                    try:
+                        verdict_example = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
+                        dsh_res = await asyncio.to_thread(
+                            active_dsh_adapter.trigger_attempt,
+                            task_id=tid_bg,
+                            attempt_id=aid_bg,
+                            dispatch_id=did_bg,
+                            prompt=(
+                                f"{prompt}\n\nEnd your final message with one fenced JSON verdict. "
+                                "Use PASS only if the checkout matches the target SHA and the candidate passes review. "
+                                "Use FAIL for defects in that candidate and include at least one concrete finding. "
+                                "If the SHA cannot be verified or review is inconclusive, omit the verdict block. "
+                                "Set checked_sha to the full SHA you actually reviewed. Use only these fields:\n"
+                                f"```json\n{verdict_example}\n```"
+                            ),
+                            workspace_path=resolved_workspace,
+                            entrypoint="deepseek_harness_headless",
+                            model_id=model_bg,
+                            effort=resolved_effort,
+                            permission_mode="read-only",
+                            override_id=override_bg,
+                            timeout_seconds=600.0,
+                        )
+                        outcome = str(dsh_res.get("outcome") or "")
+                        report_id = f"dsh-qa-{aid_bg}"
+                        if outcome == "COMPLETED":
+                            stop_ev = (dsh_res.get("stop_confirmation") or {}).get("evidence_ref") or f"dsh-exit://{aid_bg}"
+                            try:
+                                if dsh_res.get("final_message_truncated"):
+                                    raise ValueError("DeepSeek QA final message was truncated")
+                                verdict = parse_codex_qa_verdict(str(dsh_res.get("final_message") or ""), target_sha)
+                                passed = verdict["verdict"] == "PASS"
+                                engine.receive_client_report(
+                                    task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
+                                    event_type="QA_PASSED" if passed else "QA_FAILED",
+                                    payload={
+                                        **verdict,
+                                        "verdict": "PASSED" if passed else "FAILED",
+                                        **({} if passed else {"failure_kind": "candidate"}),
+                                        "external_session_id": dsh_res.get("external_session_id") or "",
+                                    },
+                                    commit_sha=verdict["checked_sha"],
+                                    evidence_ref=str(stop_ev),
+                                    source="deepseek_adapter",
+                                    worktree_manager=orchestrator.worktree_manager if orchestrator else None,
+                                )
+                            except (ValueError, RecursionError, EngineError) as exc:
+                                reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
+                                engine.pause_qa_review(
+                                    attempt_id=aid_bg, dispatch_id=did_bg,
+                                    reason=reason[:500], source="deepseek_adapter",
+                                )
+                        elif outcome in ("UNCERTAIN", "SUPPRESSED_DUPLICATE"):
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg, dispatch_id=did_bg, source="deepseek_adapter",
+                            )
+                        else:
+                            if wt_bg and orchestrator is not None:
+                                await asyncio.to_thread(
+                                    orchestrator.cleanup_attempt_worktree,
+                                    repo_ref=repo_bg, worktree_path=wt_bg,
+                                )
+                            fail_detail = str(
+                                (dsh_res.get("launch") or {}).get("detail")
+                                or (dsh_res.get("gate") or {}).get("reason")
+                                or f"deepseek QA outcome={outcome} exit_code={dsh_res.get('exit_code')}"
+                            )
+                            engine.pause_qa_review(
+                                attempt_id=aid_bg, dispatch_id=did_bg,
+                                reason=fail_detail, source="deepseek_adapter",
+                            )
+                    except (Exception, asyncio.CancelledError):
+                        try:
+                            engine.hold_uncertain_dispatch(
+                                attempt_id=aid_bg, dispatch_id=did_bg, source="deepseek_adapter",
+                            )
+                        except Exception:
+                            pass
+
+                bg_tasks = getattr(r.app.state, "codex_bg_tasks", None)
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    r.app.state.codex_bg_tasks = bg_tasks
+                launch_started = True
+                bg_task = asyncio.create_task(_run_deepseek_qa_background())
+                bg_tasks.add(bg_task)
+                bg_task.add_done_callback(bg_tasks.discard)
+
+                result["attempt"] = engine.get_attempt(aid_bg)
+                result["deepseek_dispatch"] = {
+                    "outcome": "ACCEPTED_ASYNC",
+                    "dispatched": True,
+                    "entrypoint": "deepseek_harness_headless",
+                    "dispatch_mode": "qa_readonly",
+                    "task_id": tid_bg,
+                    "attempt_id": aid_bg,
+                    "dispatch_id": did_bg,
+                }
+                return JSONResponse(result, status_code=201)
+            except (Exception, asyncio.CancelledError) as exc:
+                if launch_started:
+                    engine.hold_uncertain_dispatch(
+                        attempt_id=attempt["attempt_id"],
+                        dispatch_id=attempt["dispatch_id"],
+                        source="deepseek_adapter",
+                    )
+                    raise
+                if prepared_wt_path and orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree,
+                        repo_ref=str(task.get("repo_ref") or ""),
+                        worktree_path=prepared_wt_path,
+                    )
+                paused = engine.pause_qa_review(
+                    attempt_id=attempt["attempt_id"],
+                    dispatch_id=attempt["dispatch_id"],
+                    reason=f"DeepSeek QA unavailable: {exc}",
+                    source="deepseek_adapter",
+                )
+                return JSONResponse(
+                    {
+                        "code": "QA_PAUSED",
+                        "detail": str(exc),
+                        "qa_status": "PAUSED",
+                        "attempt": paused,
+                    },
+                    status_code=503,
+                )
 
         if is_codex_qa:
             task = engine.get_task(body.task_id)
@@ -2354,6 +2752,8 @@ def build_v1_engine_routes(
             model_id=model_id,
             enabled=body.enabled,
             effort=body.effort,
+            tier=body.tier,
+            max_effort_ceiling=body.max_effort_ceiling,
         )
         return JSONResponse(result, status_code=200)
 

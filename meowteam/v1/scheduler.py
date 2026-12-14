@@ -24,7 +24,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 from .engine import EngineError, V1ControlEngine
-from .profiles import ModelProfile
+from .profiles import ModelProfile, effort_rank
 
 logger = logging.getLogger("meowteam.v1.scheduler")
 
@@ -133,7 +133,7 @@ def check_commit_scope(
 
 
 def escalate_effort(current_effort: str | None, profile: ModelProfile | None = None) -> str:
-    """Bump effort by at most one step up to `high` (never auto-escalate to xhigh/max)."""
+    """Bump effort by at most one step up to `high`, strictly respecting profile.max_effort_ceiling."""
     cur = str(current_effort or "medium").strip().lower()
     if cur not in EFFORT_LADDER:
         # Already above high (e.g. xhigh/max) -> preserve without auto-bumping higher
@@ -142,12 +142,15 @@ def escalate_effort(current_effort: str | None, profile: ModelProfile | None = N
     target = EFFORT_LADDER[min(idx + 1, len(EFFORT_LADDER) - 1)]
     if profile is not None and profile.supported_efforts:
         supported = [e.strip().lower() for e in profile.supported_efforts]
-        if target in supported:
+        ceiling = (profile.max_effort_ceiling or supported[-1]).strip().lower()
+        ceiling_rk = effort_rank(ceiling)
+        allowed = [e for e in supported if effort_rank(e) <= ceiling_rk] or [supported[0]]
+        if target in allowed:
             return target
         for cand in EFFORT_LADDER[idx:]:
-            if cand in supported:
+            if cand in allowed:
                 return cand
-        return cur if cur in supported else supported[0]
+        return cur if cur in allowed else allowed[-1]
     return target
 
 

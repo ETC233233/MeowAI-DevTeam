@@ -39,7 +39,8 @@ class TeamPlanTests(unittest.TestCase):
         self.assertTrue(self.preview(mode="leader", model="gemini-neon")["blockers"])
 
     def test_benchmark_versions_and_sample_floor(self):
-        self.assertEqual(evidence("deepseek-v4.1-flash-1017")["version"], "4.0")
+        self.assertEqual(evidence("deepseek-v4.1-flash-1017")["version"], "4.1")
+        self.assertEqual(evidence("deepseek-v4.1-flash-1017")["score"], 61.1)
         self.assertEqual(evidence("gemini-neon")["version"], "4.1")
         self.assertIsNone(evidence("unverified"))
         self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")

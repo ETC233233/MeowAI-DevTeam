@@ -46,6 +46,7 @@ _LAUNCHABLE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING")
 DSH_MODEL_MAP: dict[str, tuple[str, str]] = {
     # Canonical V1 model_id -> (dsh provider, dsh model slug)
     "deepseek-v4.1-flash-1017": (DSH_EXECUTION_PROVIDER, "deepseek-flash"),
+    "deepseek-v4.1-flash-1214": (DSH_EXECUTION_PROVIDER, "deepseek-flash"),
 }
 
 
@@ -381,6 +382,7 @@ class DeepSeekHarnessAdapter:
         dsh_bin: str | None = None,
         sessions_dir: Path | str | None = None,
         runner=None,
+        attested_harness_runner: bool = False,
     ) -> None:
         self.engine = engine
         self.store = state_store
@@ -388,6 +390,46 @@ class DeepSeekHarnessAdapter:
         self.dsh_bin = dsh_bin or default_dsh_binary()
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
         self._runner = runner
+        self._attested_harness_runner = bool(attested_harness_runner)
+
+    def _has_attested_harness_identity(self) -> bool:
+        """Verify live DeepSeek Harness login identity matches the pinned harness: account binding."""
+        if self._runner is None or not self._attested_harness_runner:
+            return False
+        pinned = str(self.engine.expected_pool_accounts.get("deepseek") or "").strip()
+        if not pinned.startswith("harness:"):
+            return False
+        direct_rows = self.engine.direct_rows
+        if not isinstance(direct_rows, dict) or "deepseek" not in direct_rows:
+            return False
+        row = direct_rows.get("deepseek")
+        if not isinstance(row, dict) or str(row.get("account_ref") or "") != pinned:
+            return False
+        if str(row.get("source") or "") != "collector:deepseek_wallet":
+            return False
+        if self.engine.quota_observations_path is None or self.engine.collector_secret is None:
+            return False
+        from .quota_collector import read_and_validate_pool_snapshot
+
+        verdict = read_and_validate_pool_snapshot(
+            self.engine.quota_observations_path,
+            direct_rows=direct_rows,
+            pool_id="deepseek",
+            collector_secret=self.engine.collector_secret,
+            now_ts=self.engine._now(),
+            expected_account_ref=pinned,
+            require_attested_identity=True,
+            low_threshold_pct=self.engine.low_threshold_pct,
+        )
+        return bool(verdict.get("ok")) and verdict.get("availability") in ("AVAILABLE", "LOW")
+
+    def is_headless_ready(self) -> bool:
+        """True when headless runner is configured and passes identity attestation (when required)."""
+        if self._runner is None or self.budget_gate is None or not self.dsh_bin:
+            return False
+        if self.engine.require_attested_quota and not self._has_attested_harness_identity():
+            return False
+        return True
 
     def wake_blockers(self) -> list[str]:
         """Describe installed routes without invoking a runner or polling an account."""
@@ -399,7 +441,7 @@ class DeepSeekHarnessAdapter:
             blocked.append("CLIENT_MISSING")
         if self.budget_gate is None:
             blocked.append("BUDGET_GATE_REQUIRED")
-        if self._runner is None or self.engine.require_attested_quota:
+        if self._runner is None or (self.engine.require_attested_quota and not self._has_attested_harness_identity()):
             blocked.append("ACCOUNT_UNVERIFIED")
         if self._runner is None:
             blocked.append("EXECUTION_ADMISSION_REQUIRED")
@@ -752,7 +794,7 @@ class DeepSeekHarnessAdapter:
             }
 
         # A callable alone supplies no proof of the active Harness identity.
-        if self.engine.require_attested_quota and self._runner is not None:
+        if self.engine.require_attested_quota and self._runner is not None and not self._has_attested_harness_identity():
             return {"outcome": "GATE_BLOCKED", "dispatched": False,
                     "gate": {"allowed": False, "gate": "execution_admission",
                              "code": "ACCOUNT_UNVERIFIED",
@@ -1060,7 +1102,9 @@ class DeepSeekHarnessAdapter:
 
         # Accept repeated identical events, but never select one of conflicting sessions.
         observed_ids: set[str] = set()
-        for ln in (proc.stdout or "").splitlines():
+        assistant_chunks: list[str] = []
+        raw_stdout = proc.stdout or ""
+        for ln in raw_stdout.splitlines():
             ln = ln.strip()
             if not ln.startswith("{"):
                 continue
@@ -1074,6 +1118,23 @@ class DeepSeekHarnessAdapter:
                 for sid in (ev.get("sessionId"), ev.get("session_id"), nested_id):
                     if sid is not None:
                         observed_ids.add(sid if isinstance(sid, str) and _SAFE_ID.fullmatch(sid) else "")
+                # Capture final assistant text for structured QA verdicts (never raw reasoning)
+                ev_type_str = str(ev.get("type") or ev.get("event") or "").strip().lower()
+                if ev_type_str in ("message", "assistant", "final", "result", "response", "text", "turn.completed"):
+                    for candidate_text in (
+                        ev.get("final_message"),
+                        ev.get("text"),
+                        ev.get("content"),
+                        nested.get("text") if isinstance(nested, dict) else None,
+                        nested.get("content") if isinstance(nested, dict) else None,
+                    ):
+                        if isinstance(candidate_text, str) and candidate_text.strip():
+                            assistant_chunks.append(candidate_text)
+                            break
+        max_final_chars = 65536
+        joined_final = assistant_chunks[-1] if assistant_chunks else ""
+        final_message_truncated = len(joined_final) > max_final_chars
+        final_message = joined_final[:max_final_chars]
         observed_session_id = next(iter(observed_ids)) if len(observed_ids) == 1 else ""
         if resume_session_id and observed_session_id != resume_session_id:
             observed_session_id = ""
@@ -1156,6 +1217,8 @@ class DeepSeekHarnessAdapter:
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],
             "stop_confirmation": stop_conf,
+            "final_message": final_message,
+            "final_message_truncated": final_message_truncated,
         }
 
     def reconcile_after_restart(self) -> list[dict[str, Any]]:

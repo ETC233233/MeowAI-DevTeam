@@ -25,6 +25,50 @@ DSH_EXECUTION_PROVIDER = "deepseek-account"
 ASTRA_ID = "gpt-6.3-astra"
 ASTRA_LABEL = ASTRA_ID.replace("gpt-", "GPT-").replace("-astra", " Astra")
 
+EFFORT_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+VALID_TIERS: tuple[str, ...] = ("daily_driver", "heavy_hitter", "fast_helper", "owner_approval")
+
+
+def effort_rank(effort: str) -> int:
+    clean = str(effort or "medium").strip().lower()
+    return EFFORT_ORDER.index(clean) if clean in EFFORT_ORDER else 1
+
+
+def resolve_stage_effort(
+    profile: "ModelProfile",
+    *,
+    stage: str = "dev",
+    lane: str = "L1_STANDARD",
+    brownout: bool = False,
+) -> str:
+    """Resolve stage-appropriate effort clamped by model ceiling and brownout policy."""
+    supported = [e.strip().lower() for e in profile.supported_efforts] or [profile.default_effort]
+    ceiling = (profile.max_effort_ceiling or supported[-1]).strip().lower()
+    ceiling_rank = effort_rank(ceiling)
+    allowed = [e for e in supported if effort_rank(e) <= ceiling_rank] or [supported[0]]
+
+    clean_stage = str(stage or "dev").strip().lower()
+    clean_lane = str(lane or "L1_STANDARD").strip().upper()
+    if clean_stage in ("scan", "readonly", "repo_scan") or clean_lane == "L0_READONLY":
+        target = "low"
+    elif clean_stage in ("qa", "review", "plan") or clean_lane == "L2_HIGH_RISK":
+        target = "high"
+    else:
+        target = "medium"
+
+    if brownout and clean_stage not in ("qa", "review") and clean_lane != "L2_HIGH_RISK":
+        if effort_rank(target) > effort_rank("medium"):
+            target = "medium"
+
+    if target in allowed:
+        return target
+    target_rank = effort_rank(target)
+    at_or_below = [e for e in allowed if effort_rank(e) <= target_rank]
+    if at_or_below:
+        return max(at_or_below, key=effort_rank)
+    return min(allowed, key=effort_rank)
+
+
 MODEL_ALIASES: dict[str, str] = {
     "neon": "gemini-neon",
     "gemini-neon": "gemini-neon",
@@ -39,6 +83,8 @@ MODEL_ALIASES: dict[str, str] = {
     "gpt-6-luna": "gpt-6-luna",
     "deepseek": "deepseek-v4.1-flash-1017",
     "deepseek-flash": "deepseek-v4.1-flash-1017",
+    "deepseek-1214": "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214": "deepseek-v4.1-flash-1017",
     "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash-1017",
     "claude": "claude-sonnet-5.5",
     "claude-sonnet-5.5": "claude-sonnet-5.5",
@@ -60,6 +106,9 @@ class ModelProfile:
     client_app: str = ""
     display_name: str = ""
     agentapi_model: str = ""
+    tier: str = "daily_driver"
+    max_effort_ceiling: str = ""
+    cua_enabled: bool = False
 
 
 class ModelProfilesRegistry:
@@ -103,6 +152,9 @@ class ModelProfilesRegistry:
         effort = (requested_effort or profile.default_effort).strip().lower()
         if effort not in profile.supported_efforts:
             raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{effort}")
+        ceiling = (profile.max_effort_ceiling or "").strip().lower()
+        if ceiling and effort_rank(effort) > effort_rank(ceiling):
+            raise ValueError(f"EFFORT_ABOVE_CEILING:{profile.model_id}:{effort}:{ceiling}")
         return profile, effort
 
     def resolve_for_qa_dispatch(
@@ -127,25 +179,32 @@ class ModelProfilesRegistry:
         effort = (requested_effort or profile.default_effort).strip().lower()
         if effort not in profile.supported_efforts:
             raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{effort}")
+        ceiling = (profile.max_effort_ceiling or "").strip().lower()
+        if ceiling and effort_rank(effort) > effort_rank(ceiling):
+            raise ValueError(f"EFFORT_ABOVE_CEILING:{profile.model_id}:{effort}:{ceiling}")
         return profile, effort
 
     def list_profiles(self) -> list[dict[str, Any]]:
         out = []
         for p in self._profiles.values():
+            ceiling = p.max_effort_ceiling or (p.supported_efforts[-1] if p.supported_efforts else p.default_effort)
             out.append(
                 {
                     "provider": p.provider,
                     "model_id": p.model_id,
                     "pool": p.pool,
                     "role": p.role,
+                    "tier": p.tier,
                     "status": p.status,
                     "default_effort": p.default_effort,
+                    "max_effort_ceiling": ceiling,
                     "supported_efforts": list(p.supported_efforts),
                     "escalation": p.escalation,
                     "allowed_task_types": list(p.allowed_task_types),
                     "client_app": p.client_app,
                     "display_name": p.display_name or p.model_id,
                     "agentapi_model": p.agentapi_model,
+                    "cua_enabled": p.cua_enabled,
                 }
             )
         return out
@@ -208,8 +267,53 @@ class ModelProfilesRegistry:
         clean_effort = str(effort or "").strip().lower()
         if clean_effort not in profile.supported_efforts:
             raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{clean_effort}")
+        ceiling = (profile.max_effort_ceiling or "").strip().lower()
+        if ceiling and effort_rank(clean_effort) > effort_rank(ceiling):
+            raise ValueError(f"EFFORT_ABOVE_CEILING:{profile.model_id}:{clean_effort}:{ceiling}")
         profiles = dict(self._profiles)
         profiles[profile.model_id] = replace(profile, default_effort=clean_effort)
+        return ModelProfilesRegistry(
+            schema_version=self.schema_version,
+            phase=self.phase,
+            active_route_models=self.active_route_models,
+            qa_route_models=self.qa_route_models,
+            profiles=profiles,
+        )
+
+    def with_model_effort_ceiling(self, raw_model: str, ceiling: str | None) -> "ModelProfilesRegistry":
+        """Return a new immutable registry with one model's max_effort_ceiling updated (None/'' clears)."""
+        profile = self.get(raw_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{raw_model}")
+        clean_ceiling = str(ceiling or "").strip().lower()
+        new_default = profile.default_effort
+        if clean_ceiling:
+            if clean_ceiling not in profile.supported_efforts:
+                raise ValueError(f"UNSUPPORTED_EFFORT:{profile.model_id}:{clean_ceiling}")
+            if effort_rank(new_default) > effort_rank(clean_ceiling):
+                new_default = clean_ceiling
+        profiles = dict(self._profiles)
+        profiles[profile.model_id] = replace(
+            profile, max_effort_ceiling=clean_ceiling, default_effort=new_default
+        )
+        return ModelProfilesRegistry(
+            schema_version=self.schema_version,
+            phase=self.phase,
+            active_route_models=self.active_route_models,
+            qa_route_models=self.qa_route_models,
+            profiles=profiles,
+        )
+
+    def with_model_tier(self, raw_model: str, tier: str) -> "ModelProfilesRegistry":
+        """Return a new immutable registry with one model's role tier updated."""
+        profile = self.get(raw_model)
+        if profile is None:
+            raise ValueError(f"MODEL_UNKNOWN:{raw_model}")
+        clean_tier = str(tier or "").strip().lower()
+        if clean_tier not in VALID_TIERS:
+            raise ValueError(f"INVALID_TIER:{profile.model_id}:{clean_tier}")
+        profiles = dict(self._profiles)
+        profiles[profile.model_id] = replace(profile, tier=clean_tier)
         return ModelProfilesRegistry(
             schema_version=self.schema_version,
             phase=self.phase,
@@ -223,7 +327,7 @@ def apply_model_toggles(
     registry: ModelProfilesRegistry,
     toggles: dict[str, Any],
 ) -> ModelProfilesRegistry:
-    """Apply persisted Owner model enable/disable and default_effort overrides to a registry."""
+    """Apply persisted Owner model enable/disable, tier, ceiling, and default_effort overrides."""
     current = registry
     for raw_id, entry in (toggles or {}).items():
         if not isinstance(raw_id, str) or current.get(raw_id) is None:
@@ -233,6 +337,18 @@ def apply_model_toggles(
         elif isinstance(entry, dict):
             if isinstance(entry.get("enabled"), bool):
                 current = current.with_model_enabled(raw_id, entry["enabled"])
+            tier = entry.get("tier")
+            if isinstance(tier, str) and tier.strip():
+                try:
+                    current = current.with_model_tier(raw_id, tier)
+                except ValueError:
+                    pass
+            ceil = entry.get("max_effort_ceiling")
+            if isinstance(ceil, str) and ceil.strip():
+                try:
+                    current = current.with_model_effort_ceiling(raw_id, ceil)
+                except ValueError:
+                    pass
             eff = entry.get("default_effort")
             if isinstance(eff, str) and eff.strip():
                 try:
@@ -271,6 +387,12 @@ def load_model_profiles(
         supported = tuple(str(e).strip().lower() for e in (item.get("supported_efforts") or [default_effort]))
         if default_effort not in supported:
             raise ValueError(f"default_effort {default_effort} not in supported_efforts for {model_id}")
+        tier = str(item.get("tier") or "daily_driver").strip().lower()
+        if tier not in VALID_TIERS:
+            tier = "daily_driver"
+        raw_ceiling = str(item.get("max_effort_ceiling") or "").strip().lower()
+        if raw_ceiling and raw_ceiling not in supported:
+            raise ValueError(f"max_effort_ceiling {raw_ceiling} not in supported_efforts for {model_id}")
         profiles[model_id] = ModelProfile(
             provider=str(item["provider"]).strip(),
             model_id=model_id,
@@ -284,6 +406,9 @@ def load_model_profiles(
             client_app=str(item.get("client_app") or "").strip(),
             display_name=str(item.get("display_name") or "").strip(),
             agentapi_model=str(item.get("agentapi_model") or "").strip(),
+            tier=tier,
+            max_effort_ceiling=raw_ceiling or supported[-1],
+            cua_enabled=bool(item.get("cua_enabled", False)),
         )
     # Fallback metadata is advisory, but it must form finite paths to known IDs.
     checked = set()
@@ -307,6 +432,7 @@ def load_model_profiles(
             current = target
         checked.update(path_ids)
     active = tuple(str(m).strip().lower() for m in (raw.get("active_route_models") or ()))
+    qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
     if enable_deepseek_dispatch:
         ds_id = "deepseek-v4.1-flash-1017"
         if ds_id in profiles:
@@ -318,17 +444,23 @@ def load_model_profiles(
                     dict.fromkeys(
                         (
                             *profiles[ds_id].allowed_task_types,
+                            "core_engine",
+                            "bridge",
+                            "integration",
                             "bugfix",
                             "regression_test",
+                            "unit_test",
                             "repo_scan",
                             "task_planning",
+                            "qa_review",
                         )
                     )
                 ),
             )
         if ds_id not in active:
             active = (*active, ds_id)
-    qa_routes = tuple(str(m).strip().lower() for m in (raw.get("qa_route_models") or ()))
+        if ds_id not in qa_routes:
+            qa_routes = (*qa_routes, ds_id)
     if enable_codex_dispatch:
         codex_targets = ["gpt-6.2-sol"]
         if enable_flagship_models:
@@ -375,12 +507,15 @@ def load_model_profiles(
                             "bugfix",
                             "regression_test",
                             "repo_scan",
+                            "qa_review",
                         )
                     )
                 ),
             )
         if carbon_id not in active:
             active = (*active, carbon_id)
+        if carbon_id not in qa_routes:
+            qa_routes = (*qa_routes, carbon_id)
     if enable_claude_dispatch:
         claude_targets = ["claude-sonnet-5.5"]
         if enable_flagship_models:

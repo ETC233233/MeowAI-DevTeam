@@ -10,14 +10,18 @@ from starlette.routing import Route
 
 from ..protocol import StrictModel
 from ..server import Problem, payload
+from ..subscriptions import pool_pacing
+from .profiles import resolve_stage_effort
 
 NEON = "https://deepmind.google/models/model-cards/gemini-4-neon/"
 HYDROGEN = "https://deepmind.google/models/model-cards/gemini-4-hydrogen/"
-# Same published evaluation series, November 2026. Only 4.1 is used for ranking.
+DEEPSEEK_DOCS = "https://api-docs.deepseek.com/updates/"
+# Same published evaluation series (Terminal-Bench 4.1, Nov-Dec 2026).
 BENCH = {
     "gemini-neon": (65.2, NEON),
     "gemini-hydrogen": (57.0, HYDROGEN),
     "gpt-6.2-sol": (61.5, NEON),
+    "deepseek-v4.1-flash-1017": (61.1, DEEPSEEK_DOCS),
     "claude-opus-5.5": (65.8, NEON),
     "claude-sonnet-5.5": (63.9, HYDROGEN),
 }
@@ -50,7 +54,8 @@ def defaults(mid):
 
 class PlanInput(StrictModel):
     task_id: str = Field(min_length=1, max_length=64)
-    mode: Literal["manual", "ability", "leader", "weighted"] = "ability"
+    mode: Literal["manual", "ability", "smart", "leader", "weighted"] = "ability"
+    tactical_mode: Literal["eco", "balanced", "sprint"] = "balanced"
     weights: dict[str, Priorities] = Field(default_factory=dict, max_length=32)
     kind: str = Field(default="bugfix", max_length=40)
     model: str = Field(default="", max_length=64)
@@ -71,12 +76,19 @@ class Proposal(StrictModel):
     reason: str = Field(min_length=1, max_length=300)
 
 
+_EVIDENCE_ALIASES = {
+    "deepseek": "deepseek-v4.1-flash-1017",
+    "deepseek-flash": "deepseek-v4.1-flash-1017",
+    "deepseek-1214": "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214": "deepseek-v4.1-flash-1017",
+}
+
+
 def evidence(mid):
-    if mid in BENCH:
-        score, url = BENCH[mid]
+    key = _EVIDENCE_ALIASES.get(str(mid or "").strip().lower(), mid)
+    if key in BENCH:
+        score, url = BENCH[key]
         return dict(version="4.1", score=score, url=url)
-    if mid == "deepseek-v4.1-flash-1017":
-        return dict(version="4.0", score=42.3, url="https://api-docs.deepseek.com/updates/")
     return None
 
 
@@ -189,11 +201,62 @@ def weighted_plan(rows, qa, leaders, original):
     return dict(queues=queues, leader=next(iter(ready("leader")), ""), model=executor, reviewer=reviewer)
 
 
-def plan(engine, task, req, proposal=None, leaders=()):
+def _normalize_pool_key(profile_dict: dict) -> str:
+    pool = str(profile_dict.get("pool") or "")
+    if pool == "claude":
+        return "antigravity_claude_gpt"
+    if not pool and profile_dict.get("client_app") == "chatgpt":
+        return "work_codex"
+    return pool
+
+
+def _pacing_rank(pacing: dict | None) -> tuple[int, float]:
+    if not pacing:
+        return (1, 0.0)
+    if pacing.get("hard_skip"):
+        return (-10, 0.0)
+    if pacing.get("use_it_or_lose_it"):
+        return (4, float(pacing.get("pace") or 10.0))
+    tag = pacing.get("pacing_tag")
+    if tag == "healthy":
+        return (3, float(pacing.get("pace") or 1.0))
+    if tag == "wallet_budget":
+        return (2, 1.0)
+    if tag == "throttling":
+        return (1, float(pacing.get("pace") or 0.5))
+    return (1, 0.0)
+
+
+def _whole_task_same_pool_unsafe(
+    pool_pacing_info: dict | None,
+    *,
+    est_builder_pct: float = 5.0,
+    est_reviewer_pct: float = 3.0,
+    floor_pct: float = 10.0,
+) -> bool:
+    if not pool_pacing_info:
+        return False
+    rem = pool_pacing_info.get("remaining_pct")
+    if rem is None:
+        return False
+    return (float(rem) - float(est_builder_pct) - float(est_reviewer_pct)) < float(floor_pct)
+
+
+def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
     validate_weights(engine, req)
     if req.kind not in KINDS:
         raise Problem(422, "不支持的任务类型")
     pools = {s["pool_id"]: s for s in engine.list_pool_states()}
+    if readings is None and getattr(engine, "direct_reader", None) is not None:
+        try:
+            readings = engine.direct_reader.readings()
+        except Exception:
+            readings = None
+    pacing_by_pool = {}
+    if isinstance(readings, dict):
+        for pkey, rdata in readings.items():
+            pacing_by_pool[pkey] = pool_pacing(pkey, rdata, now=now)
+
     history = {} if req.mode == "weighted" else local_history(engine, task)
     registry = engine.profiles
     qa = []
@@ -208,6 +271,8 @@ def plan(engine, task, req, proposal=None, leaders=()):
         mid = profile["model_id"]
         pool = pools.get(profile["pool"], {})
         availability = pool.get("effective_availability", "UNKNOWN")
+        pkey = _normalize_pool_key(profile)
+        pacing = pacing_by_pool.get(pkey)
         reasons = []
         try:
             registry.resolve_for_dispatch(mid)
@@ -219,23 +284,40 @@ def plan(engine, task, req, proposal=None, leaders=()):
         capacity = []
         if not profile["pool"]:
             capacity.append("未绑定额度池")
+        elif pacing and pacing.get("hard_skip"):
+            capacity.append("额度不足 10%，硬跳过")
         elif availability != "AVAILABLE" or pool.get("expired"):
             capacity.append("额度未就绪")
         elif pool.get("effective_max_slots", 0) <= pool.get("in_use_slots", 0):
             capacity.append("并发已满")
         reasons.extend(capacity)
         wins, total = history.get(mid, (0, 0))
-        candidates.append(dict(id=mid, name=profile["display_name"], pool=profile["pool"],
-                               weights=req.weights.get(mid, defaults(mid)).model_dump(),
-                               capacity=capacity, active=profile["status"] == "ACTIVE",
-                               quota=availability, supports_task=supports_task, blockers=reasons, benchmark=evidence(mid),
-                               passed=wins, samples=total))
+        candidates.append(dict(
+            id=mid,
+            name=profile["display_name"],
+            pool=profile["pool"],
+            pool_key=pkey,
+            tier=profile.get("tier", "daily_driver"),
+            default_effort=profile.get("default_effort", "medium"),
+            max_effort_ceiling=profile.get("max_effort_ceiling", profile.get("default_effort", "medium")),
+            weights=req.weights.get(mid, defaults(mid)).model_dump(),
+            capacity=capacity,
+            active=profile["status"] == "ACTIVE",
+            quota=availability,
+            pacing=pacing,
+            supports_task=supports_task,
+            blockers=reasons,
+            benchmark=evidence(mid),
+            passed=wins,
+            samples=total,
+        ))
     by_id = {c["id"]: c for c in candidates}
     verified = task.get("verified_attempt_id")
     requested = req.model
     reviewer = req.reviewer
     reason = ""
     blockers = []
+    budget_note = ""
     if task.get("dispatch_frozen") or task.get("active_attempt_id") or task["status"] not in ("OPEN", "VERIFIED"):
         blockers.append("任务状态不允许派发")
     if req.mode == "leader":
@@ -244,22 +326,84 @@ def plan(engine, task, req, proposal=None, leaders=()):
             requested = reviewer = ""
         else:
             requested, reviewer, reason = proposal["model"], proposal["reviewer"], proposal["reason"]
+
+    def _pick_best_reviewer(executor_id: str, explicit_reviewer: str = "") -> tuple[str, str]:
+        if explicit_reviewer:
+            return explicit_reviewer, ""
+        exec_cand = by_id.get(executor_id)
+        exec_pool = exec_cand["pool_key"] if exec_cand else ""
+        qa_cands = [by_id[q] for q in qa if q != executor_id and q in by_id]
+        if not qa_cands:
+            return "", ""
+        ready_qa = [c for c in qa_cands if not c["capacity"] and c["tier"] != "owner_approval"]
+        pool_set = ready_qa or [c for c in qa_cands if c["tier"] != "owner_approval"] or qa_cands
+
+        same_pool_unsafe = _whole_task_same_pool_unsafe(pacing_by_pool.get(exec_pool))
+
+        def _qa_rank(c):
+            cross_pool = 1 if (exec_pool and c["pool_key"] != exec_pool) else 0
+            # Strongly penalize same-pool if projected combined spend drops below 10% floor
+            budget_safe = 0 if (not cross_pool and same_pool_unsafe) else 1
+            p_rank = _pacing_rank(c["pacing"])
+            score = BENCH.get(c["id"], (-1,))[0]
+            return (budget_safe, cross_pool, p_rank, score)
+
+        best = max(pool_set, key=_qa_rank)
+        note = ""
+        if exec_pool and best["pool_key"] != exec_pool and same_pool_unsafe:
+            note = f"同池整单预算将跌破 10%，已自动切换跨池复核者 {best['id']}"
+        elif exec_pool and best["pool_key"] != exec_pool:
+            note = f"已优先匹配跨池独立复核者 {best['id']}"
+        return best["id"], note
+
     if verified:
         requested = engine.get_attempt(verified)["model_id"]
         reason = "执行者取自已验证提交"
-    elif req.mode == "ability":
-        compatible = [c for c in candidates if c["supports_task"] and any(
-            q != c["id"] and (not reviewer or reviewer == q) for q in qa)]
+    elif req.mode in ("ability", "smart"):
+        compatible = [
+            c for c in candidates
+            if c["supports_task"]
+            and c["tier"] != "owner_approval"
+            and any(q != c["id"] and (not reviewer or reviewer == q) for q in qa)
+        ]
         eligible = [c for c in compatible if not c["blockers"]] or compatible
         # Do not compare local percentages when only one candidate has enough observations.
         use_local = bool(eligible) and all(c["samples"] >= 5 for c in eligible)
+        is_hard_task = req.kind in ("core_engine", "bridge") or str(task.get("lane") or "").upper() == "L2_HIGH_RISK"
+
+        def _tier_bonus(c):
+            t = c["tier"]
+            if req.tactical_mode == "eco":
+                return 2 if t in ("daily_driver", "fast_helper") else 0
+            if req.tactical_mode == "sprint":
+                return 2 if t == "heavy_hitter" else (1 if t == "daily_driver" else 0)
+            # balanced: daily_driver for normal tasks, heavy_hitter allowed/favored for hard tasks
+            if is_hard_task:
+                return 2 if t in ("heavy_hitter", "daily_driver") else 0
+            return 2 if t == "daily_driver" else (1 if t == "fast_helper" else 0)
+
         def rank(c):
             score = BENCH.get(c["id"], (-1,))[0]
+            if req.mode == "smart" or pacing_by_pool:
+                return (
+                    _pacing_rank(c["pacing"]),
+                    _tier_bonus(c),
+                    c["passed"] / c["samples"] if use_local else 0,
+                    score,
+                )
             return (c["passed"] / c["samples"] if use_local else 0, score)
+
         chosen = max(eligible, key=rank, default=None)
         requested = chosen["id"] if chosen else ""
-        reason = ("同仓库验证通过率优先，同分参考 Terminal-Bench 4.1" if use_local else
-                  "按任务类型、可用额度与独立复核资格筛选，再参考 Terminal-Bench 4.1")
+        if req.mode == "smart" or pacing_by_pool:
+            p_info = chosen.get("pacing") if chosen else None
+            if p_info and p_info.get("use_it_or_lose_it"):
+                reason = "临期窗口优先消耗 + 角色档位与能力匹配"
+            else:
+                reason = "按额度燃速比、角色档位与独立复核资格筛选，并参考 Terminal-Bench 4.1"
+        else:
+            reason = ("同仓库验证通过率优先，同分参考 Terminal-Bench 4.1" if use_local else
+                      "按任务类型、可用额度与独立复核资格筛选，再参考 Terminal-Bench 4.1")
         if chosen and chosen["blockers"]:
             reason = "仅预选，等待额度或空闲名额。 " + reason
     review = engine.review_constraints(task)
@@ -288,22 +432,55 @@ def plan(engine, task, req, proposal=None, leaders=()):
     elif not verified:
         blockers.extend(by_id[requested]["blockers"])
     if requested and (reviewer or req.mode != "weighted"):
-        reviewer = reviewer or next((q for q in qa if q != requested), "")
+        picked_reviewer, budget_note = _pick_best_reviewer(requested, reviewer)
+        reviewer = picked_reviewer
         if reviewer not in qa or reviewer == requested:
             blockers.append("缺少独立复核者，不能自审")
         elif verified:
             r = by_id[reviewer]
             blockers.extend(x for x in r["blockers"] if x != "未配置此任务类型")
-    return dict(roster=roster, task_id=task["task_id"], mode=req.mode, kind=req.kind, model=requested,
-                reviewer=reviewer, reason=reason or ("等待提名" if req.mode == "leader" else "手动指定"), candidates=candidates,
-                blockers=list(dict.fromkeys(blockers)), revision=task["updated_at"],
-                stage="qa" if verified else "execute", sha=task.get("verified_commit_sha"))
+        elif budget_note:
+            reason = f"{reason}；{budget_note}" if reason else budget_note
+
+    # Stage-based recommended efforts (P1-2) respecting model ceiling & brownout cap
+    lane = str(task.get("lane") or "L1_STANDARD")
+    dev_prof = registry.get(requested) if requested else None
+    qa_prof = registry.get(reviewer) if reviewer else None
+    dev_brownout = bool((by_id.get(requested, {}).get("pacing") or {}).get("brownout"))
+    qa_brownout = bool((by_id.get(reviewer, {}).get("pacing") or {}).get("brownout"))
+    rec_dev_effort = (
+        resolve_stage_effort(dev_prof, stage="scan" if req.kind == "repo_scan" else "dev", lane=lane, brownout=dev_brownout)
+        if dev_prof else ""
+    )
+    rec_qa_effort = (
+        resolve_stage_effort(qa_prof, stage="qa", lane=lane, brownout=qa_brownout)
+        if qa_prof else ""
+    )
+
+    return dict(
+        roster=roster,
+        task_id=task["task_id"],
+        mode=req.mode,
+        tactical_mode=req.tactical_mode,
+        kind=req.kind,
+        model=requested,
+        reviewer=reviewer,
+        recommended_dev_effort=rec_dev_effort,
+        recommended_qa_effort=rec_qa_effort,
+        budget_note=budget_note,
+        reason=reason or ("等待提名" if req.mode == "leader" else "手动指定"),
+        candidates=candidates,
+        blockers=list(dict.fromkeys(blockers)),
+        revision=task["updated_at"],
+        stage="qa" if verified else "execute",
+        sha=task.get("verified_commit_sha"),
+    )
 
 
 def _is_codex_target(engine, result) -> bool:
     target = result["reviewer" if result["stage"] == "qa" else "model"]
     profile = engine.profiles.get(target)
-    return bool(profile and profile.pool == "work_codex")
+    return bool(profile and profile.pool in ("work_codex", "deepseek"))
 
 
 def runtime_blocks(engine, task, orchestrator, result, adapter=None, codex_adapter=None):
