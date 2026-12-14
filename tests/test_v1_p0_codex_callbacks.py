@@ -701,6 +701,104 @@ class P0CodexCallbacksTests(unittest.TestCase):
         self.assertEqual(result["attempt"]["status"], "VERIFIED")
         self.assertEqual(result["task"]["verified_commit_sha"], sha)
 
+    def test_managed_git_submission_serializes_with_handoff_cancellation(self) -> None:
+        for handoff_first in (True, False):
+            with self.subTest(handoff_first=handoff_first):
+                att, worktree_path = self._prepare_candidate()
+                aid = att["attempt_id"]
+                first_paused, second_waiting, resume = threading.Event(), threading.Event(), threading.Event()
+                attempt_lock, tx, run_git = self.engine._attempt_lock, self.engine._tx, self.wt_mgr._run_git
+
+                def pause_first():
+                    first_paused.set()
+                    self.assertTrue(resume.wait(20), "first operation did not resume")
+
+                def trigger_handoff():
+                    return self.engine.request_handoff(
+                        actor="leader",
+                        task_id=att["task_id"],
+                        from_attempt_id=aid,
+                        trigger_reason="CONTEXT_LIMIT",
+                        next_step="continue from verified checkpoint",
+                    )
+
+                @contextmanager
+                def observe_lock(attempt_id):
+                    lock = attempt_lock(attempt_id)
+                    if not lock.acquire(blocking=False):
+                        second_waiting.set()
+                        lock.acquire()
+                    try:
+                        yield
+                    finally:
+                        lock.release()
+
+                @contextmanager
+                def pause_before_handoff_transaction():
+                    if handoff_first and not first_paused.is_set():
+                        pause_first()
+                    with tx() as conn:
+                        yield conn
+
+                def pause_after_git_add(directory, *args, **kwargs):
+                    result = run_git(directory, *args, **kwargs)
+                    if not handoff_first and args[0] == "add":
+                        pause_first()
+                    return result
+
+                with (
+                    patch.object(self.engine, "_attempt_lock", side_effect=observe_lock),
+                    patch.object(self.engine, "_tx", side_effect=pause_before_handoff_transaction),
+                    patch.object(self.wt_mgr, "_run_git", side_effect=pause_after_git_add),
+                    ThreadPoolExecutor(max_workers=3) as workers,
+                ):
+                    try:
+                        if handoff_first:
+                            handoff = workers.submit(trigger_handoff)
+                        else:
+                            submit = workers.submit(self._submit_candidate, att, worktree_path)
+                        self.assertTrue(first_paused.wait(10), "first operation did not reach the gate")
+                        if handoff_first:
+                            submit = workers.submit(self._submit_candidate, att, worktree_path)
+                        else:
+                            handoff = workers.submit(trigger_handoff)
+                        self.assertTrue(second_waiting.wait(10), "second operation did not wait for the attempt lock")
+                        if not handoff_first:
+                            staged = _git(worktree_path, "diff", "--cached", "--name-only").splitlines()
+                            self.assertIn("calc.py", staged)
+                            current = workers.submit(self.engine.get_attempt, aid).result(timeout=5)
+                            self.assertEqual(current["status"], "DISPATCHING")
+                    finally:
+                        resume.set()
+
+                    handoff_res = handoff.result(timeout=15)
+                    self.assertEqual(handoff_res["handoff"]["status"], "PENDING_RECONCILE")
+                    if handoff_first:
+                        with self.assertRaises(EngineError) as ctx:
+                            submit.result(timeout=15)
+                        self.assertEqual(ctx.exception.code, "INVALID_STATE")
+                        updated_att = self.engine.get_attempt(aid)
+                        self.assertEqual(updated_att["status"], "RECONCILING")
+                        self.assertTrue(updated_att["cancel_requested"])
+                        self.assertIsNone(updated_att["commit_sha"])
+                        self.assertEqual(_git(worktree_path, "rev-list", "--count", f"{self.base_sha}..HEAD"), "0")
+                        self.engine.resolve_reconciliation(
+                            attempt_id=aid, dispatch_id=att["dispatch_id"], observed_status="CANCELLED",
+                            reason="fixture cleanup", source="test",
+                        )
+                    else:
+                        submitted = submit.result(timeout=15)
+                        self.assertEqual(submitted["outcome"], "RECORDED")
+                        self.assertEqual(submitted["attempt"]["status"], "SUBMITTED")
+                        sha = _git(worktree_path, "rev-parse", "HEAD")
+                        self.assertNotEqual(sha, self.base_sha)
+                        self.assertEqual(handoff_res["handoff"]["candidate_commit_sha"], sha)
+                        self.assertEqual(self.engine.get_attempt(aid)["status"], "SUBMITTED")
+                        self.engine.request_cancel(
+                            actor="owner", task_id=att["task_id"], attempt_id=aid,
+                            dispatch_id=att["dispatch_id"], reason="fixture cleanup",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

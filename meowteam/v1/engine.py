@@ -3113,9 +3113,9 @@ class V1ControlEngine:
                 self._audit_rejection(code=code, detail=msg, source=actor, task_id=task_id, attempt_id=from_attempt_id)
                 raise EngineError(status, code, msg) from exc
 
-        now_iso = self._now_iso()
         handoff_id = f"ho-{uuid4().hex[:24]}"
-        with self._tx() as conn:
+        with self._attempt_lock(from_attempt_id), self._tx() as conn:
+            now_iso = self._now_iso()
             task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task_row is None:
                 raise EngineError(404, "NOT_FOUND", f"task not found: {task_id}")
