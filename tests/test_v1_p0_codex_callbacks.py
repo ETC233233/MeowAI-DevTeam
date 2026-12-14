@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -77,12 +80,12 @@ class P0CodexCallbacksTests(unittest.TestCase):
             verify_cmd_id="test_calc",
         )
 
-    def _produce_verified_candidate(self, *, verify: bool = True) -> tuple[str, str, str]:
+    def _prepare_candidate(self) -> tuple[dict, Path]:
         tid = self._write_task()["task_id"]
         disp = self.engine.dispatch_attempt(
             actor="leader",
             task_id=tid,
-            dispatch_id="p01-impl-01",
+            dispatch_id=f"p01-impl-{tid}",
             model="gpt-6.2-sol",
             effort="medium",
             client_entrypoint="codex_cli_exec",
@@ -103,20 +106,23 @@ class P0CodexCallbacksTests(unittest.TestCase):
             "    def test_mul(self): self.assertEqual(multiply(3, 4), 12)\n",
             encoding="utf-8",
         )
-        sha = self.wt_mgr.submit_attempt_worktree(
-            repo_path=self.repo, worktree_path=wt.worktree_path, base_sha=self.base_sha
-        )
-        self._record_codex_evidence(tid, aid, "p01-impl-01", "gpt-6.2-sol", "medium")
-        self.engine.receive_client_report(
-            task_id=tid,
-            attempt_id=aid,
-            dispatch_id="p01-impl-01",
-            report_id="rep-sub-01",
-            event_type="SUBMITTED",
-            commit_sha=sha,
+        self._record_codex_evidence(tid, aid, disp["attempt"]["dispatch_id"], "gpt-6.2-sol", "medium")
+        return disp["attempt"], wt.worktree_path
+
+    def _submit_candidate(self, attempt: dict, worktree_path: Path) -> dict:
+        return self.engine.submit_codex_worktree(
+            task_id=attempt["task_id"], attempt_id=attempt["attempt_id"], dispatch_id=attempt["dispatch_id"],
+            report_id="rep-sub-01", evidence_ref="codex-exit://qa-01",
+            submit_fn=lambda: self.wt_mgr.submit_attempt_worktree(
+                repo_path=self.repo, worktree_path=worktree_path, base_sha=self.base_sha,
+            ),
             payload={"execution_status": "submitted"},
-            source="codex_cli_adapter",
         )
+
+    def _produce_verified_candidate(self, *, verify: bool = True) -> tuple[str, str, str]:
+        attempt, worktree_path = self._prepare_candidate()
+        submitted = self._submit_candidate(attempt, worktree_path)["attempt"]
+        tid, aid, sha = submitted["task_id"], submitted["attempt_id"], submitted["commit_sha"]
         if verify:
             ver = self.verifier.verify_and_record(
                 engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid
@@ -201,7 +207,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
         return self.engine.get_attempt(asyncio.run(dispatch_and_wait()))
 
     def _cancel(self, att):
-        self.engine.request_cancel(
+        return self.engine.request_cancel(
             actor="owner", task_id=att["task_id"], attempt_id=att["attempt_id"],
             dispatch_id=att["dispatch_id"], reason="fixture cancellation",
         )
@@ -420,6 +426,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
 
     def test_qa_rejects_legacy_candidates_with_untrusted_or_same_actual_executor(self) -> None:
         tid, aid, sha = self._produce_verified_candidate()
+        dispatch_id = self.engine.get_attempt(aid)["dispatch_id"]
         for index, (observed, expected) in enumerate((
             (None, "EXECUTOR_EVIDENCE_MISMATCH"),
             ("gpt-6-luna", "EXECUTOR_EVIDENCE_MISMATCH"),
@@ -427,7 +434,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
         )):
             with self.subTest(observed=observed):
                 self.engine.record_attempt_param_evidence(
-                    attempt_id=aid, dispatch_id="p01-impl-01", observed_model=observed, observed_effort="medium",
+                    attempt_id=aid, dispatch_id=dispatch_id, observed_model=observed, observed_effort="medium",
                     source="codex_cli_adapter",
                 )
                 att = self._dispatch_callback(
@@ -552,14 +559,147 @@ class P0CodexCallbacksTests(unittest.TestCase):
                     attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"], reason="fixture cleanup", source="test",
                 )
 
-    def test_cancel_between_submission_and_verification_blocks_verified(self) -> None:
-        tid, aid, _ = self._produce_verified_candidate(verify=False)
-        self._cancel(self.engine.get_attempt(aid))
+    def test_managed_git_submission_serializes_with_cancellation(self) -> None:
+        for cancel_first in (True, False):
+            with self.subTest(cancel_first=cancel_first):
+                att, worktree_path = self._prepare_candidate()
+                aid = att["attempt_id"]
+                first_paused, second_waiting, resume = threading.Event(), threading.Event(), threading.Event()
+                attempt_lock, tx, run_git = self.engine._attempt_lock, self.engine._tx, self.wt_mgr._run_git
+
+                def pause_first():
+                    first_paused.set()
+                    self.assertTrue(resume.wait(20), "first operation did not resume")
+
+                @contextmanager
+                def observe_lock(attempt_id):
+                    lock = attempt_lock(attempt_id)
+                    if not lock.acquire(blocking=False):
+                        second_waiting.set()
+                        lock.acquire()
+                    try:
+                        yield
+                    finally:
+                        lock.release()
+
+                @contextmanager
+                def pause_before_cancel_transaction():
+                    if cancel_first and not first_paused.is_set():
+                        pause_first()
+                    with tx() as conn:
+                        yield conn
+
+                def pause_after_git_add(directory, *args, **kwargs):
+                    result = run_git(directory, *args, **kwargs)
+                    if not cancel_first and args[0] == "add":
+                        pause_first()
+                    return result
+
+                with (
+                    patch.object(self.engine, "_attempt_lock", side_effect=observe_lock),
+                    patch.object(self.engine, "_tx", side_effect=pause_before_cancel_transaction),
+                    patch.object(self.wt_mgr, "_run_git", side_effect=pause_after_git_add),
+                    ThreadPoolExecutor(max_workers=3) as workers,
+                ):
+                    try:
+                        if cancel_first:
+                            cancel = workers.submit(self._cancel, att)
+                        else:
+                            submit = workers.submit(self._submit_candidate, att, worktree_path)
+                        self.assertTrue(first_paused.wait(10), "first operation did not reach the gate")
+                        if cancel_first:
+                            submit = workers.submit(self._submit_candidate, att, worktree_path)
+                        else:
+                            cancel = workers.submit(self._cancel, att)
+                        self.assertTrue(second_waiting.wait(10), "second operation did not wait for the attempt lock")
+                        if not cancel_first:
+                            staged = _git(worktree_path, "diff", "--cached", "--name-only").splitlines()
+                            self.assertIn("calc.py", staged)
+                            current = workers.submit(self.engine.get_attempt, aid).result(timeout=5)
+                            self.assertEqual(current["status"], "DISPATCHING")
+                    finally:
+                        resume.set()
+
+                    cancelled = cancel.result(timeout=15)
+                    if cancel_first:
+                        with self.assertRaises(EngineError) as ctx:
+                            submit.result(timeout=15)
+                        self.assertEqual(ctx.exception.code, "INVALID_STATE")
+                        self.assertEqual(cancelled["outcome"], "CANCEL_REQUESTED")
+                        self.assertIsNone(cancelled["attempt"]["commit_sha"])
+                        self.assertEqual(_git(worktree_path, "rev-list", "--count", f"{self.base_sha}..HEAD"), "0")
+                        self.engine.fail_attempt(
+                            attempt_id=aid, dispatch_id=att["dispatch_id"], reason="fixture cleanup", source="test",
+                        )
+                    else:
+                        submitted = submit.result(timeout=15)
+                        self.assertEqual(submitted["outcome"], "RECORDED")
+                        self.assertEqual(submitted["attempt"]["status"], "SUBMITTED")
+                        self.assertEqual(cancelled["outcome"], "CANCELLED")
+                        sha = _git(worktree_path, "rev-parse", "HEAD")
+                        self.assertNotEqual(sha, self.base_sha)
+                        self.assertEqual(cancelled["attempt"]["commit_sha"], sha)
+                        self.assertIsNone(self.engine.get_task(att["task_id"])["active_attempt_id"])
+                        events = [e["event_type"] for e in self.engine.list_events(task_id=att["task_id"])]
+                        self.assertEqual(events[-3:], ["client.submitted", "attempt.cancel_requested", "attempt.cancelled"])
+
+    def test_cancel_submitted_blocks_verification_and_allows_redispatch(self) -> None:
+        tid, aid, sha = self._produce_verified_candidate(verify=False)
+        cancelled = self._cancel(self.engine.get_attempt(aid))
+        self.assertEqual(cancelled["outcome"], "CANCELLED")
+        att = self.engine.get_attempt(aid)
+        self.assertEqual(att["status"], "CANCELLED")
+        self.assertTrue(att["cancel_requested"])
+        self.assertEqual(att["failure_reason"], "fixture cancellation")
+        self.assertIsNone(self.engine.get_task(tid)["active_attempt_id"])
+        events = self.engine.list_events(task_id=tid)[-2:]
+        self.assertEqual([e["event_type"] for e in events], ["attempt.cancel_requested", "attempt.cancelled"])
+        for event in events:
+            self.assertEqual(event["payload_summary"], {
+                "previous_status": "SUBMITTED", "reason": "fixture cancellation", "slot_released": True,
+            })
         with self.assertRaises(EngineError) as ctx:
-            self.verifier.verify_and_record(engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid)
+            self.engine.record_verification(
+                actor="verifier", task_id=tid, attempt_id=aid, commit_sha=sha,
+                verify_cmd_id="test_calc", exit_code=0, evidence_ref="test://late-verification",
+            )
         self.assertEqual(ctx.exception.code, "INVALID_STATE")
-        self.assertEqual(self.engine.get_attempt(aid)["status"], "SUBMITTED")
         self.assertIsNone(self.engine.get_task(tid)["verified_attempt_id"])
+        new_attempt = self.engine.dispatch_attempt(
+            actor="leader", task_id=tid, dispatch_id="retry-after-cancel", model="gpt-6.2-sol",
+            effort="medium", client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        self.assertNotEqual(new_attempt["attempt_id"], aid)
+        self.assertEqual(self.engine.get_task(tid)["active_attempt_id"], new_attempt["attempt_id"])
+
+    def test_write_callback_keeps_execution_lease_at_599_seconds(self) -> None:
+        start = self.engine._now()
+        now = start
+
+        def finish_near_timeout(aid):
+            nonlocal now
+            now = start + 599.0
+            self.assertGreaterEqual(self.engine.get_attempt(aid)["lease_expires_at"], start + 900.0)
+            self.assertEqual(self.engine.reconcile_timeouts(), [])
+
+        with patch.object(self.engine, "_clock", lambda: now):
+            att = self._dispatch_callback(
+                tid=self._write_task()["task_id"], observed_model="gpt-6.2-sol", effort="medium",
+                final_message="done", before_exit=finish_near_timeout,
+            )
+        self.assertEqual(now, start + 599.0)
+        self.assertEqual(att["status"], "VERIFIED")
+        self.assertNotEqual(att["commit_sha"], self.base_sha)
+
+    def test_submitted_verification_survives_execution_lease_expiry(self) -> None:
+        tid, aid, sha = self._produce_verified_candidate(verify=False)
+        att = self.engine.get_attempt(aid)
+        self.assertEqual(att["status"], "SUBMITTED")
+        with patch.object(self.engine, "_clock", lambda: att["lease_expires_at"] + 1):
+            self.assertEqual(self.engine.reconcile_timeouts(), [])
+            result = self.verifier.verify_and_record(engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid)
+        self.assertEqual(result["attempt"]["status"], "VERIFIED")
+        self.assertEqual(result["task"]["verified_commit_sha"], sha)
 
 
 if __name__ == "__main__":

@@ -888,11 +888,14 @@ def build_v1_engine_routes(
                         )
                 sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
                 timeout_bg = 600.0 if has_isolated_write_ws else 300.0
+                if has_isolated_write_ws:
+                    engine.ensure_codex_write_lease(
+                        task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
+                    )
 
                 def _submit_codex_worktree() -> str:
                     if not has_isolated_write_ws:
                         raise WorktreeError("WORKTREE_REQUIRED", "Codex submission requires a managed worktree")
-                    engine.require_codex_write_submission(task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg)
                     return orchestrator.worktree_manager.submit_attempt_worktree(
                         repo_path=wt_info["repo_path"], worktree_path=wt_bg, base_sha=wt_info["base_sha"],
                     )
@@ -941,11 +944,11 @@ def build_v1_engine_routes(
                             }
                             report_scope = dict(
                                 task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, report_id=report_id,
-                                evidence_ref=str(stop_ev), source="codex_cli_adapter",
+                                evidence_ref=str(stop_ev),
                             )
                             if is_readonly_task:
                                 engine.receive_client_report(
-                                    **report_scope, event_type="PROGRESS",
+                                    **report_scope, event_type="PROGRESS", source="codex_cli_adapter",
                                     payload={**completion, "execution_status": "completed_readonly"},
                                 )
                                 engine.release_readonly_attempt(
@@ -956,15 +959,15 @@ def build_v1_engine_routes(
                                 )
                             else:
                                 try:
-                                    sha = await asyncio.to_thread(_submit_codex_worktree)
-                                    submitted = engine.receive_client_report(
-                                        **report_scope, event_type="SUBMITTED", commit_sha=sha, payload=completion,
+                                    submitted = await asyncio.to_thread(
+                                        engine.submit_codex_worktree,
+                                        **report_scope, submit_fn=_submit_codex_worktree, payload=completion,
                                     )
                                 except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
                                     if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
                                         return
                                     engine.receive_client_report(
-                                        **report_scope, event_type="FAILED",
+                                        **report_scope, event_type="FAILED", source="codex_cli_adapter",
                                         payload={**completion, "reason": str(exc)[:500]},
                                     )
                                 else:

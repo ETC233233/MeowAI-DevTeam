@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .client_capabilities import list_client_capabilities, validate_client_entrypoint
 from .handoff import (
@@ -145,6 +146,7 @@ class V1ControlEngine:
         self.pool_low_policies = {k: dict(v) for k, v in (pool_low_policies or {}).items()}
         self.low_threshold_pct = float(low_threshold_pct)
         self._lock = threading.RLock()
+        self._attempt_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
@@ -167,6 +169,14 @@ class V1ControlEngine:
 
     def _now_iso(self) -> str:
         return _iso_from_ts(self._now())
+
+    def _attempt_lock(self, attempt_id: str) -> threading.Lock:
+        # The caller keeps a strong reference while waiting or holding the lock.
+        with self._lock:
+            lock = self._attempt_locks.get(attempt_id)
+            if lock is None:
+                lock = self._attempt_locks[attempt_id] = threading.Lock()
+            return lock
 
     @contextmanager
     def _tx(self):
@@ -1793,6 +1803,25 @@ class V1ControlEngine:
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         return self._attempt_dict(updated)
 
+    def ensure_codex_write_lease(
+        self, *, task_id: str, attempt_id: str, dispatch_id: str, minimum_seconds: float,
+    ) -> None:
+        """Give an admitted write run enough lease for execution and host submission."""
+        with self._tx() as conn:
+            now = self._now()
+            att = conn.execute(
+                "SELECT * FROM attempts WHERE task_id=? AND attempt_id=? AND dispatch_id=?",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone()
+            if (not att or att["status"] not in ("DISPATCHING", "RUNNING")
+                    or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= now):
+                raise EngineError(409, "INVALID_STATE", "cancelled, expired or inactive execution cannot launch")
+            minimum_expiry = now + minimum_seconds
+            conn.execute(
+                "UPDATE attempts SET lease_expires_at=?, updated_at=? WHERE attempt_id=? AND lease_expires_at < ?",
+                (minimum_expiry, _iso_from_ts(now), attempt_id, minimum_expiry),
+            )
+
     # ------------------------------------------------- Client Reports (Max SUBMITTED)
 
     @staticmethod
@@ -1813,7 +1842,8 @@ class V1ControlEngine:
         """Check the managed execution before the host stages or commits its changes."""
         with self._lock:
             att = self._conn.execute(
-                "SELECT * FROM attempts WHERE task_id=? AND attempt_id=? AND dispatch_id=?",
+                "SELECT a.* FROM attempts a JOIN tasks t ON t.task_id=a.task_id AND t.active_attempt_id=a.attempt_id "
+                "WHERE a.task_id=? AND a.attempt_id=? AND a.dispatch_id=?",
                 (task_id, attempt_id, dispatch_id),
             ).fetchone()
             if (not att or att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING")
@@ -1821,6 +1851,20 @@ class V1ControlEngine:
                 raise EngineError(409, "INVALID_STATE", "cancelled, expired or inactive execution cannot submit")
             if not self._matched_codex_params(self._conn, att):
                 raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex submission requires matched execution parameters")
+
+    def submit_codex_worktree(
+        self, *, task_id: str, attempt_id: str, dispatch_id: str, report_id: str,
+        submit_fn: Callable[[], str], payload: dict[str, Any], evidence_ref: str,
+    ) -> dict[str, Any]:
+        """Serialize managed Git writes and their report with cancellation of this attempt."""
+        with self._attempt_lock(attempt_id):
+            self.require_codex_write_submission(task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id)
+            sha = submit_fn()
+            return self.receive_client_report(
+                task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id, report_id=report_id,
+                event_type="SUBMITTED", commit_sha=sha, payload=payload,
+                evidence_ref=evidence_ref, source="codex_cli_adapter",
+            )
 
     @staticmethod
     def _review_checkout_matches(conn, att, sha, worktree_manager) -> bool:
@@ -2361,13 +2405,13 @@ class V1ControlEngine:
         dispatch_id: str,
         reason: str,
     ) -> dict[str, Any]:
-        """Record CANCEL_REQUESTED without releasing slot; only confirmed CANCELLED ends the attempt."""
+        """Request a running attempt to stop, or cancel a submitted attempt immediately."""
         if actor not in ("owner", "leader", "engine"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized cancel request", source=actor, task_id=task_id, attempt_id=attempt_id)
             raise EngineError(403, "AUTH_FAILED", "无权请求取消")
         clean_reason = _clean_text(reason, "reason", max_len=500)
-        now_iso = self._now_iso()
-        with self._tx() as conn:
+        with self._attempt_lock(attempt_id), self._tx() as conn:
+            now_iso = self._now_iso()
             att = conn.execute(
                 "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
                 (attempt_id, task_id, dispatch_id),
@@ -2376,10 +2420,24 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "attempt not found")
             if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                 return {"outcome": att["status"], "attempt": self._attempt_dict(att)}
-            conn.execute(
-                "UPDATE attempts SET cancel_requested=1, updated_at=? WHERE attempt_id=?",
-                (now_iso, attempt_id),
-            )
+            submitted = att["status"] == "SUBMITTED"
+            cancel_payload = {"reason": clean_reason}
+            if submitted:
+                conn.execute(
+                    "UPDATE attempts SET status='CANCELLED', cancel_requested=1, failure_reason=?, updated_at=? "
+                    "WHERE attempt_id=?",
+                    (clean_reason, now_iso, attempt_id),
+                )
+                conn.execute(
+                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                    (now_iso, task_id, attempt_id),
+                )
+                cancel_payload.update(previous_status="SUBMITTED", slot_released=True)
+            else:
+                conn.execute(
+                    "UPDATE attempts SET cancel_requested=1, updated_at=? WHERE attempt_id=?",
+                    (now_iso, attempt_id),
+                )
             self._append_event(
                 conn,
                 event_type="attempt.cancel_requested",
@@ -2388,10 +2446,21 @@ class V1ControlEngine:
                 attempt_id=attempt_id,
                 session_id=att["session_id"],
                 dispatch_id=dispatch_id,
-                payload_summary={"reason": clean_reason},
+                payload_summary=cancel_payload,
             )
+            if submitted:
+                self._append_event(
+                    conn,
+                    event_type="attempt.cancelled",
+                    source=actor,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    session_id=att["session_id"],
+                    dispatch_id=dispatch_id,
+                    payload_summary=cancel_payload,
+                )
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-        return {"outcome": "CANCEL_REQUESTED", "attempt": self._attempt_dict(updated)}
+        return {"outcome": "CANCELLED" if submitted else "CANCEL_REQUESTED", "attempt": self._attempt_dict(updated)}
 
     def resolve_reconciliation(
         self,
@@ -2500,6 +2569,7 @@ class V1ControlEngine:
         evidence_ref: str,
         log_summary: str = "",
     ) -> dict[str, Any]:
+        """Record the verifier's result. The execution lease no longer applies after submission."""
         if actor != "verifier":
             self._audit_rejection(
                 code="FORBIDDEN_ROLE_TRANSITION",
