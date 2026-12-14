@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
 from ..quota_center import _parse_iso, permits_inapplicable_window, update_signed_pool_observations
 from .quota_collector import GEMINI_COLLECTOR_SOURCE, GEMINI_EXPECTED_CLIENT_APP, GEMINI_EXPECTED_PROVIDER
@@ -28,46 +27,19 @@ class AntigravityQuotaUnavailable(ValueError):
     pass
 
 
+from .antigravity_win32 import NativeQuotaError, read_antigravity_native_win32
+
+
 def read_native_quota(*, display_only=False) -> dict:
     if os.name != "nt":
         raise AntigravityQuotaUnavailable("windows_native_client_required")
-    script = Path(__file__).resolve().parents[2] / "scripts" / "read_antigravity_quota.ps1"
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    if display_only:
-        import shutil
-        # Use only a machine-installed shell, never a workspace executable.
-        root = Path(os.environ["ProgramFiles"])
-        installed = root / "PowerShell/7/pwsh.exe"
-        detected = shutil.which("pwsh.exe")
-        if installed.is_file():
-            shell = installed
-        elif detected and Path(detected).resolve().is_relative_to((root / "WindowsApps").resolve()):
-            shell = Path(detected).resolve()
     try:
-        result = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-File", str(script)] + (["-DisplayOnly"] if display_only else []),
-            check=False, timeout=20, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            env={key: value for key, value in os.environ.items()
-                 if not key.upper().startswith(("MEOW_", "MEOWTEAM_")) and key.upper() != "DEEPSEEK_API_KEY"},
-        )
-        diagnostic = result.stderr.replace(b"\0", b"").lower()
-        policy_blocked = (
-            b"pssecurityexception" in diagnostic or b"running scripts is disabled" in diagnostic
-            or (b"unauthorizedaccess" in diagnostic and b"execution_policies" in diagnostic)
-        )
-        if result.returncode and policy_blocked:
-            raise AntigravityQuotaUnavailable("local_script_policy_blocked")
-        data = json.loads(result.stdout)
-    except AntigravityQuotaUnavailable:
-        raise
-    except (OSError, ValueError, subprocess.SubprocessError):
+        return read_antigravity_native_win32(display_only=display_only)
+    except NativeQuotaError as exc:
+        reason = str(exc)
+        raise AntigravityQuotaUnavailable(reason if reason in LOCAL_ERRORS else "local_quota_unavailable") from None
+    except (OSError, ValueError):
         raise AntigravityQuotaUnavailable("local_quota_unavailable") from None
-    if result.returncode or not isinstance(data, dict):
-        reason = data.get("error") if isinstance(data, dict) else None
-        raise AntigravityQuotaUnavailable(reason if isinstance(reason, str) and reason in LOCAL_ERRORS
-                                          else "local_quota_unavailable")
-    return data
 
 
 def _provider_account_ref(response: dict, secret: bytes) -> str:
