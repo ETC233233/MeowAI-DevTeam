@@ -500,7 +500,7 @@ def build_scheduler_dispatchers(
                         effort=resolved_effort,
                         override_id=None,
                         sandbox_mode="read-only",
-                        timeout_seconds=300.0,
+                        timeout_seconds=600.0,
                     )
                     outcome = str(codex_res.get("outcome") or "")
                     report_id = f"codex-qa-{aid_bg}"
@@ -699,7 +699,7 @@ def build_scheduler_dispatchers(
                 not is_readonly_task and wt_bg and wt_info is not None and str(task.get("base_sha") or "").strip()
             )
             sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
-            timeout_bg = 900.0 if has_isolated_write_ws else 300.0
+            timeout_bg = 900.0 if has_isolated_write_ws else 600.0
             if has_isolated_write_ws:
                 engine.ensure_codex_write_lease(
                     task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
@@ -1426,7 +1426,7 @@ def build_v1_engine_routes(
                             feedback, ensure_ascii=False,
                         )
                 sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
-                timeout_bg = 900.0 if has_isolated_write_ws else 300.0
+                timeout_bg = 900.0 if has_isolated_write_ws else 600.0
                 if has_isolated_write_ws:
                     engine.ensure_codex_write_lease(
                         task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg, minimum_seconds=timeout_bg + 300.0,
@@ -1828,7 +1828,7 @@ def build_v1_engine_routes(
                             effort=resolved_effort,
                             override_id=override_bg,
                             sandbox_mode="read-only",
-                            timeout_seconds=300.0,
+                            timeout_seconds=600.0,
                         )
                         outcome = str(codex_res.get("outcome") or "")
                         report_id = f"codex-qa-{aid_bg}"
