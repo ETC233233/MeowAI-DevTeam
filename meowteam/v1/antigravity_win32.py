@@ -3,14 +3,18 @@
 Ports every security invariant from scripts/read_antigravity_quota.ps1 directly onto
 Win32 APIs via ctypes and direct loopback http.client:
 - Rejects reparse points along every binary and hub-file ancestor path.
-- Verifies Authenticode signature validity and CN=Google LLC signer certificate.
-- Verifies hub-file size (<=4096), owner SID, non-NULL DACL, and ACE permissions.
+- Verifies Authenticode signature validity via WinVerifyTrust and extracts the
+  signer certificate from the SAME verified hWVTStateData chain (CN=Google LLC).
+- Verifies hub-file size (<=4096), owner SID, non-NULL DACL, and ACE permissions
+  (failing closed on conditional/object/unknown allow ACE types).
 - Matches current user SID and Windows SessionId for Antigravity.exe and its
   child resources/bin/language_server.exe, checking process creation FILETIME
   before and after every RPC call to detect PID reuse/replacement.
-- Verifies the exact 127.0.0.1:<port> TCP listener PID via GetExtendedTcpTable.
-- Issues direct loopback HTTP/1.1 POST requests (no proxy, no redirects, bounded
-  response size) and projects only allowlisted quota/tier fields.
+- Verifies total IPv4 + IPv6 listener uniqueness on the target port via
+  GetExtendedTcpTable, requiring exactly one 127.0.0.1:<port> listener owned by
+  the verified language_server PID.
+- Enforces hard per-request (5s) and overall collection (20s) deadlines with
+  direct loopback HTTP/1.1 POST (no proxy, no redirects, bounded response size).
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import time
 from typing import Any
 
 
@@ -59,7 +64,20 @@ OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
 ACL_SIZE_INFORMATION_CLASS = 2
 ACCESS_ALLOWED_ACE_TYPE = 0
+ACCESS_DENIED_ACE_TYPE = 1
+ACCESS_ALLOWED_COMPOUND_ACE_TYPE = 4
 ACCESS_ALLOWED_OBJECT_ACE_TYPE = 5
+ACCESS_DENIED_OBJECT_ACE_TYPE = 6
+ACCESS_ALLOWED_CALLBACK_ACE_TYPE = 9
+ACCESS_DENIED_CALLBACK_ACE_TYPE = 10
+ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE = 11
+ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE = 12
+DENY_ACE_TYPES = frozenset((
+    ACCESS_DENIED_ACE_TYPE,
+    ACCESS_DENIED_OBJECT_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
+))
 INHERIT_ONLY_ACE = 0x08
 
 # Access mask bits matching Assert-HubAcl in read_antigravity_quota.ps1
@@ -93,8 +111,10 @@ TH32CS_SNAPPROCESS = 0x00000002
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_USER_CLASS = 1
+ERROR_NO_MORE_FILES = 18
 
 AF_INET = 2
+AF_INET6 = 23
 TCP_TABLE_OWNER_PID_LISTENER = 3
 ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -108,13 +128,10 @@ WTD_REVOCATION_CHECK_NONE = 0x00000010
 WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000
 
 X509_ASN_ENCODING = 0x00000001
-PKCS_7_ASN_ENCODING = 0x00010000
-CERT_QUERY_OBJECT_FILE = 1
-CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 1 << 10
-CERT_QUERY_FORMAT_FLAG_BINARY = 1 << 1
-CMSG_SIGNER_INFO_PARAM = 6
-CERT_FIND_SUBJECT_CERT = 11 << 16
 CERT_X500_NAME_STR = 3
+
+REQUEST_TIMEOUT_SECONDS = 5.0
+TOTAL_COLLECTION_TIMEOUT_SECONDS = 20.0
 
 GOOGLE_CN_RE = re.compile(r'(^|,\s*)CN=(?:"Google LLC"|Google LLC)(,|$)')
 CLAUDE_GPT_LABEL_RE = re.compile(r"^(Claude|GPT)")
@@ -180,17 +197,6 @@ class CRYPT_ALGORITHM_IDENTIFIER(ctypes.Structure):
     _fields_ = [("pszObjId", ctypes.c_char_p), ("Parameters", CRYPT_DATA_BLOB)]
 
 
-class CMSG_SIGNER_INFO(ctypes.Structure):
-    _fields_ = [
-        ("dwVersion", wintypes.DWORD),
-        ("Issuer", CRYPT_DATA_BLOB),
-        ("SerialNumber", CRYPT_DATA_BLOB),
-        ("HashAlgorithm", CRYPT_ALGORITHM_IDENTIFIER),
-        ("HashEncryptionAlgorithm", CRYPT_ALGORITHM_IDENTIFIER),
-        ("EncryptedHash", CRYPT_DATA_BLOB),
-    ]
-
-
 class CERT_PUBLIC_KEY_INFO(ctypes.Structure):
     _fields_ = [("Algorithm", CRYPT_ALGORITHM_IDENTIFIER), ("PublicKey", CRYPT_DATA_BLOB)]
 
@@ -215,6 +221,26 @@ class CERT_CONTEXT(ctypes.Structure):
         ("cbCertEncoded", wintypes.DWORD),
         ("pCertInfo", ctypes.POINTER(CERT_INFO)),
         ("hCertStore", ctypes.c_void_p),
+    ]
+
+
+class CRYPT_PROVIDER_CERT(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", wintypes.DWORD),
+        ("pCert", ctypes.POINTER(CERT_CONTEXT)),
+        ("fCommercial", wintypes.BOOL),
+        ("fTrustedRoot", wintypes.BOOL),
+        ("fSelfSigned", wintypes.BOOL),
+        ("fTestCert", wintypes.BOOL),
+        ("dwRevokedReason", wintypes.DWORD),
+        ("dwConfidence", wintypes.DWORD),
+        ("dwError", wintypes.DWORD),
+        ("pTrustListContext", ctypes.c_void_p),
+        ("fTrustListSignerCert", wintypes.BOOL),
+        ("pCtlContext", ctypes.c_void_p),
+        ("dwCtlError", wintypes.DWORD),
+        ("fIsCyclic", wintypes.BOOL),
+        ("pChainElement", ctypes.c_void_p),
     ]
 
 
@@ -272,6 +298,19 @@ class MIB_TCPROW_OWNER_PID(ctypes.Structure):
         ("dwLocalPort", wintypes.DWORD),
         ("dwRemoteAddr", wintypes.DWORD),
         ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
         ("dwOwningPid", wintypes.DWORD),
     ]
 
@@ -350,31 +389,17 @@ def _win32_libs():
 
     wintrust.WinVerifyTrust.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.c_void_p]
     wintrust.WinVerifyTrust.restype = wintypes.LONG
+    wintrust.WTHelperProvDataFromStateData.argtypes = [wintypes.HANDLE]
+    wintrust.WTHelperProvDataFromStateData.restype = ctypes.c_void_p
+    wintrust.WTHelperGetProvSignerFromChain.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    wintrust.WTHelperGetProvSignerFromChain.restype = ctypes.c_void_p
+    wintrust.WTHelperGetProvCertFromChain.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    wintrust.WTHelperGetProvCertFromChain.restype = ctypes.POINTER(CRYPT_PROVIDER_CERT)
 
-    crypt32.CryptQueryObject.argtypes = [
-        wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
-    ]
-    crypt32.CryptQueryObject.restype = wintypes.BOOL
-    crypt32.CryptMsgGetParam.argtypes = [
-        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
-    ]
-    crypt32.CryptMsgGetParam.restype = wintypes.BOOL
-    crypt32.CertFindCertificateInStore.argtypes = [
-        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    crypt32.CertFindCertificateInStore.restype = ctypes.POINTER(CERT_CONTEXT)
     crypt32.CertNameToStrW.argtypes = [
         wintypes.DWORD, ctypes.POINTER(CRYPT_DATA_BLOB), wintypes.DWORD, wintypes.LPWSTR, wintypes.DWORD,
     ]
     crypt32.CertNameToStrW.restype = wintypes.DWORD
-    crypt32.CertFreeCertificateContext.argtypes = [ctypes.POINTER(CERT_CONTEXT)]
-    crypt32.CertFreeCertificateContext.restype = wintypes.BOOL
-    crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-    crypt32.CertCloseStore.restype = wintypes.BOOL
-    crypt32.CryptMsgClose.argtypes = [ctypes.c_void_p]
-    crypt32.CryptMsgClose.restype = wintypes.BOOL
 
     return kernel32, advapi32, iphlpapi, wintrust, crypt32
 
@@ -396,7 +421,6 @@ def _filetime_to_int(ft: wintypes.FILETIME) -> int:
 
 
 def _filetime_to_utc(ft_int: int) -> datetime:
-    # Windows FILETIME epoch: 1601-01-01T00:00:00Z in 100-nanosecond ticks
     unix_100ns = ft_int - 116444736000000000
     return datetime.fromtimestamp(unix_100ns / 10_000_000, tz=timezone.utc)
 
@@ -440,7 +464,7 @@ def assert_local_path(path: Path, *, _get_attrs=None) -> None:
 
 
 def assert_google_binary(path: Path) -> None:
-    """Verify binary has no reparse points, valid Authenticode trust, and CN=Google LLC signer."""
+    """Verify Authenticode signature and extract CN=Google LLC from the SAME hWVTStateData."""
     assert_local_path(path)
     _, _, _, wintrust, crypt32 = _win32_libs()
     path_str = os.path.abspath(str(path))
@@ -459,53 +483,19 @@ def assert_google_binary(path: Path) -> None:
     wtd.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL
 
     status = wintrust.WinVerifyTrust(None, ctypes.byref(WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(wtd))
-    wtd.dwStateAction = WTD_STATEACTION_CLOSE
-    wintrust.WinVerifyTrust(None, ctypes.byref(WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(wtd))
-    if status != 0:
-        raise NativeQuotaError("untrusted_binary")
-
-    h_store = ctypes.c_void_p()
-    h_msg = ctypes.c_void_p()
-    ok = crypt32.CryptQueryObject(
-        CERT_QUERY_OBJECT_FILE,
-        ctypes.c_wchar_p(path_str),
-        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-        CERT_QUERY_FORMAT_FLAG_BINARY,
-        0,
-        None,
-        None,
-        None,
-        ctypes.byref(h_store),
-        ctypes.byref(h_msg),
-        None,
-    )
-    if not ok or not h_store.value or not h_msg.value:
-        raise NativeQuotaError("untrusted_binary")
-
-    cert_ctx = None
     try:
-        cb_signer = wintypes.DWORD(0)
-        if not crypt32.CryptMsgGetParam(h_msg, CMSG_SIGNER_INFO_PARAM, 0, None, ctypes.byref(cb_signer)):
+        if status != 0 or not wtd.hWVTStateData:
             raise NativeQuotaError("untrusted_binary")
-        signer_buf = ctypes.create_string_buffer(cb_signer.value)
-        if not crypt32.CryptMsgGetParam(h_msg, CMSG_SIGNER_INFO_PARAM, 0, signer_buf, ctypes.byref(cb_signer)):
+        prov_data = wintrust.WTHelperProvDataFromStateData(wtd.hWVTStateData)
+        if not prov_data:
             raise NativeQuotaError("untrusted_binary")
-        signer = ctypes.cast(signer_buf, ctypes.POINTER(CMSG_SIGNER_INFO)).contents
-
-        lookup = CERT_INFO()
-        lookup.Issuer = signer.Issuer
-        lookup.SerialNumber = signer.SerialNumber
-        cert_ctx = crypt32.CertFindCertificateInStore(
-            h_store,
-            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-            0,
-            CERT_FIND_SUBJECT_CERT,
-            ctypes.byref(lookup),
-            None,
-        )
-        if not cert_ctx:
+        prov_signer = wintrust.WTHelperGetProvSignerFromChain(prov_data, 0, False, 0)
+        if not prov_signer:
             raise NativeQuotaError("untrusted_binary")
-        subject_blob = cert_ctx.contents.pCertInfo.contents.Subject
+        prov_cert = wintrust.WTHelperGetProvCertFromChain(prov_signer, 0)
+        if not prov_cert or not prov_cert.contents.pCert or not prov_cert.contents.pCert.contents.pCertInfo:
+            raise NativeQuotaError("untrusted_binary")
+        subject_blob = prov_cert.contents.pCert.contents.pCertInfo.contents.Subject
         chars = crypt32.CertNameToStrW(
             X509_ASN_ENCODING, ctypes.byref(subject_blob), CERT_X500_NAME_STR, None, 0,
         )
@@ -518,12 +508,9 @@ def assert_google_binary(path: Path) -> None:
         if not GOOGLE_CN_RE.search(name_buf.value):
             raise NativeQuotaError("untrusted_binary")
     finally:
-        if cert_ctx:
-            crypt32.CertFreeCertificateContext(cert_ctx)
-        if h_store.value:
-            crypt32.CertCloseStore(h_store, 0)
-        if h_msg.value:
-            crypt32.CryptMsgClose(h_msg)
+        if wtd.hWVTStateData:
+            wtd.dwStateAction = WTD_STATEACTION_CLOSE
+            wintrust.WinVerifyTrust(None, ctypes.byref(WINTRUST_ACTION_GENERIC_VERIFY_V2), ctypes.byref(wtd))
 
 
 def validate_hub_acl_entries(
@@ -535,7 +522,7 @@ def validate_hub_acl_entries(
     is_dir: bool,
     system_root_dir: bool = False,
 ) -> None:
-    """Pure-Python ACL rule evaluation matching Assert-HubAcl (unit-testable offline)."""
+    """Pure-Python ACL rule evaluation matching Assert-HubAcl, failing closed on unknown/conditional allow ACEs."""
     trusted = BASE_TRUSTED_SIDS | {user_sid}
     windows_root = system_root_dir and is_dir and owner_sid == TRUSTED_INSTALLER_SID
     if not windows_root and owner_sid not in trusted:
@@ -544,12 +531,12 @@ def validate_hub_acl_entries(
         raise NativeQuotaError("untrusted_hub_access")
     blocked = DIR_BLOCKED_MASK if is_dir else FILE_BLOCKED_MASK
     for ace_type, ace_flags, mask, sid in aces:
-        if (
-            ace_type == ACCESS_ALLOWED_ACE_TYPE
-            and not (ace_flags & INHERIT_ONLY_ACE)
-            and sid not in trusted
-            and (mask & blocked)
-        ):
+        if ace_type in DENY_ACE_TYPES:
+            continue
+        if ace_type != ACCESS_ALLOWED_ACE_TYPE:
+            # Fail closed on conditional allow, object allow, compound allow, or unknown ACE types.
+            raise NativeQuotaError("untrusted_hub_access")
+        if not (ace_flags & INHERIT_ONLY_ACE) and sid not in trusted and (mask & blocked):
             if windows_root and sid == AUTHENTICATED_USERS_SID and mask == FILE_APPEND_DATA:
                 continue
             raise NativeQuotaError("untrusted_hub_access")
@@ -588,13 +575,16 @@ def assert_hub_acl(path: Path, user_sid: str, *, is_dir: bool, system_root_dir: 
                 if not advapi32.GetAce(p_dacl, idx, ctypes.byref(p_ace)):
                     raise NativeQuotaError("untrusted_hub_access")
                 hdr = ctypes.cast(p_ace, ctypes.POINTER(ACE_HEADER)).contents
-                if hdr.AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE:
-                    raise NativeQuotaError("untrusted_hub_access")
                 if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE:
                     ace = ctypes.cast(p_ace, ctypes.POINTER(ACCESS_ALLOWED_ACE)).contents
                     sid_ptr = ctypes.c_void_p(p_ace.value + ACCESS_ALLOWED_ACE.SidStart.offset)
                     sid_str = _sid_to_str(kernel32, advapi32, sid_ptr)
                     aces.append((hdr.AceType, hdr.AceFlags, int(ace.Mask), sid_str))
+                elif hdr.AceType in DENY_ACE_TYPES:
+                    aces.append((hdr.AceType, hdr.AceFlags, 0, ""))
+                else:
+                    # Pass non-standard/conditional allow ACEs through to validate_hub_acl_entries to fail closed.
+                    aces.append((hdr.AceType, hdr.AceFlags, 0, ""))
         validate_hub_acl_entries(
             owner_sid=owner_sid,
             dacl_present=dacl_present,
@@ -688,46 +678,87 @@ def _snapshot_processes(kernel32) -> list[tuple[int, int, str]]:
     try:
         pe = PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
-            while True:
-                entries.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), str(pe.szExeFile)))
-                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
-                    break
+        ctypes.set_last_error(0)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            raise NativeQuotaError("process_identity_unavailable")
+        while True:
+            entries.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID), str(pe.szExeFile)))
+            ctypes.set_last_error(0)
+            if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                err = ctypes.get_last_error()
+                if err not in (0, ERROR_NO_MORE_FILES):
+                    raise NativeQuotaError("process_identity_unavailable")
+                break
     finally:
         kernel32.CloseHandle(snap)
     return entries
 
 
-def assert_loopback_listener(port: int, owner_pid: int) -> None:
-    """Confirm exactly one 127.0.0.1:<port> TCP listener owned by owner_pid."""
-    _, _, iphlpapi, _, _ = _win32_libs()
+def _query_tcp_listeners(iphlpapi, family: int, row_cls) -> list[tuple[str, int, int]]:
+    """Return list of (local_addr_str, local_port, owning_pid) for all listeners in family."""
     size = wintypes.DWORD(0)
-    rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    if rc == 0 and size.value == 0:
+        return []
     if rc != ERROR_INSUFFICIENT_BUFFER or size.value < 4:
         raise NativeQuotaError("untrusted_listener")
     buf = ctypes.create_string_buffer(size.value)
-    rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+    rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
     if rc != 0:
         raise NativeQuotaError("untrusted_listener")
     num_entries = wintypes.DWORD.from_buffer(buf, 0).value
-    row_size = ctypes.sizeof(MIB_TCPROW_OWNER_PID)
-    matches: list[tuple[int, int]] = []
+    row_size = ctypes.sizeof(row_cls)
+    if 4 + num_entries * row_size > size.value:
+        raise NativeQuotaError("untrusted_listener")
+    listeners: list[tuple[str, int, int]] = []
     for idx in range(num_entries):
-        offset = 4 + idx * row_size
-        if offset + row_size > size.value:
-            break
-        row = MIB_TCPROW_OWNER_PID.from_buffer(buf, offset)
+        row = row_cls.from_buffer(buf, 4 + idx * row_size)
         local_port = socket.ntohs(row.dwLocalPort & 0xFFFF)
-        if local_port == port:
-            matches.append((int(row.dwLocalAddr), int(row.dwOwningPid)))
-    loopback_nbo = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
-    if len(matches) != 1 or matches[0][0] != loopback_nbo or matches[0][1] != owner_pid:
+        if family == AF_INET:
+            addr = socket.inet_ntoa(int(row.dwLocalAddr).to_bytes(4, "little"))
+        else:
+            addr = socket.inet_ntop(socket.AF_INET6, bytes(row.ucLocalAddr))
+        listeners.append((addr, local_port, int(row.dwOwningPid)))
+    return listeners
+
+
+def validate_port_listeners(listeners: list[tuple[str, int, int]], port: int, owner_pid: int) -> None:
+    """Confirm exactly one listener across IPv4+IPv6 on port, bound to 127.0.0.1 and owned by owner_pid."""
+    matches = [item for item in listeners if item[1] == port]
+    if len(matches) != 1 or matches[0][0] != "127.0.0.1" or matches[0][2] != owner_pid:
         raise NativeQuotaError("untrusted_listener")
 
 
-def _post_loopback_rpc(port: int, csrf_token: str, method: str, *, max_bytes: int) -> dict[str, Any]:
-    """Direct loopback Connect-RPC POST with no proxy, no redirects, and bounded read."""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+def assert_loopback_listener(port: int, owner_pid: int) -> None:
+    """Confirm across both IPv4 and IPv6 that only 127.0.0.1:<port> owned by owner_pid listens."""
+    _, _, iphlpapi, _, _ = _win32_libs()
+    listeners = _query_tcp_listeners(iphlpapi, AF_INET, MIB_TCPROW_OWNER_PID)
+    listeners.extend(_query_tcp_listeners(iphlpapi, AF_INET6, MIB_TCP6ROW_OWNER_PID))
+    validate_port_listeners(listeners, port, owner_pid)
+
+
+def _check_deadline(deadline: float, *, clock=time.monotonic) -> float:
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise NativeQuotaError("quota_request_failed")
+    return remaining
+
+
+def _post_loopback_rpc(
+    port: int,
+    csrf_token: str,
+    method: str,
+    *,
+    max_bytes: int,
+    deadline: float,
+    request_timeout: float = REQUEST_TIMEOUT_SECONDS,
+    clock=time.monotonic,
+    conn_factory=http.client.HTTPConnection,
+) -> dict[str, Any]:
+    """Direct loopback Connect-RPC POST with hard per-request + overall deadlines and bounded read."""
+    req_deadline = min(deadline, clock() + request_timeout)
+    initial_timeout = _check_deadline(req_deadline, clock=clock)
+    conn = conn_factory("127.0.0.1", port, timeout=initial_timeout)
     try:
         conn.request(
             "POST",
@@ -740,13 +771,27 @@ def _post_loopback_rpc(port: int, csrf_token: str, method: str, *, max_bytes: in
                 "Connection": "close",
             },
         )
+        rem = _check_deadline(req_deadline, clock=clock)
+        if getattr(conn, "sock", None) is not None:
+            conn.sock.settimeout(rem)
         resp = conn.getresponse()
         if resp.status != 200:
             raise NativeQuotaError("quota_request_failed")
-        raw = resp.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise NativeQuotaError("quota_request_failed")
-        parsed = json.loads(raw.decode("utf-8"))
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            rem = _check_deadline(req_deadline, clock=clock)
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(rem)
+            to_read = min(8192, max_bytes + 1 - total)
+            chunk = resp.read(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise NativeQuotaError("quota_request_failed")
+            chunks.append(chunk)
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
         if not isinstance(parsed, dict):
             raise NativeQuotaError("quota_request_failed")
         return parsed
@@ -804,17 +849,20 @@ def project_display_response(first_status: dict[str, Any], quota_doc: dict[str, 
         if pool in seen:
             raise NativeQuotaError("quota_request_failed")
         seen.add(pool)
-        for bucket in group.get("buckets") or []:
+        raw_buckets = group.get("buckets")
+        if raw_buckets is not None and not isinstance(raw_buckets, list):
+            raise NativeQuotaError("quota_request_failed")
+        for bucket in raw_buckets or []:
             if not isinstance(bucket, dict):
                 continue
             if bucket.get("remainingFraction") is None or bucket.get("applicable") is False:
                 continue
-            windows.append({
-                "pool": pool,
-                "window": bucket.get("window"),
-                "fraction": bucket.get("remainingFraction"),
-                "reset": bucket.get("resetTime"),
-            })
+            win = bucket.get("window")
+            frac = bucket.get("remainingFraction")
+            reset = bucket.get("resetTime")
+            if not isinstance(win, str) or type(frac) not in (int, float) or (reset is not None and not isinstance(reset, str)):
+                raise NativeQuotaError("quota_request_failed")
+            windows.append({"pool": pool, "window": win, "fraction": frac, "reset": reset})
 
     details: list[dict[str, Any]] = []
     for status_view in (first_user, second_user):
@@ -828,10 +876,12 @@ def project_display_response(first_status: dict[str, Any], quota_doc: dict[str, 
                 label = model.get("label")
                 if isinstance(label, str) and CLAUDE_GPT_LABEL_RE.match(label):
                     qinfo = model.get("quotaInfo") if isinstance(model.get("quotaInfo"), dict) else {}
+                    frac = qinfo.get("remainingFraction")
+                    reset = qinfo.get("resetTime")
                     models.append({
                         "label": label,
-                        "fraction": qinfo.get("remainingFraction"),
-                        "reset": qinfo.get("resetTime"),
+                        "fraction": frac if type(frac) in (int, float) else None,
+                        "reset": reset if isinstance(reset, str) else None,
                     })
         details.append({"models": models})
 
@@ -843,26 +893,34 @@ def project_signed_response(quota_doc: dict[str, Any]) -> dict[str, Any]:
     quota = quota_doc.get("response") if isinstance(quota_doc, dict) else None
     if not isinstance(quota, dict):
         raise NativeQuotaError("quota_request_failed")
+    raw_groups = quota.get("groups")
+    if raw_groups is not None and not isinstance(raw_groups, list):
+        raise NativeQuotaError("quota_request_failed")
     groups_out = []
-    for g in quota.get("groups") or []:
+    for g in raw_groups or []:
         if not isinstance(g, dict):
             continue
+        raw_buckets = g.get("buckets")
+        if raw_buckets is not None and not isinstance(raw_buckets, list):
+            raise NativeQuotaError("quota_request_failed")
         buckets_out = []
-        for b in g.get("buckets") or []:
+        for b in raw_buckets or []:
             if not isinstance(b, dict):
                 continue
             buckets_out.append({
-                "window": b.get("window"),
-                "remainingFraction": b.get("remainingFraction"),
-                "resetTime": b.get("resetTime"),
-                "applicable": b.get("applicable"),
+                "window": b.get("window") if isinstance(b.get("window"), str) else None,
+                "remainingFraction": b.get("remainingFraction") if type(b.get("remainingFraction")) in (int, float) else None,
+                "resetTime": b.get("resetTime") if isinstance(b.get("resetTime"), str) else None,
+                "applicable": b.get("applicable") if isinstance(b.get("applicable"), bool) else None,
             })
-        groups_out.append({"id": g.get("id"), "buckets": buckets_out})
-    return {"accountId": quota.get("accountId"), "groups": groups_out}
+        groups_out.append({"id": g.get("id") if isinstance(g.get("id"), str) else None, "buckets": buckets_out})
+    account_id = quota.get("accountId")
+    return {"accountId": account_id if isinstance(account_id, str) else None, "groups": groups_out}
 
 
-def read_antigravity_native_win32(*, display_only: bool = False) -> dict[str, Any]:
+def read_antigravity_native_win32(*, display_only: bool = False, total_timeout: float = TOTAL_COLLECTION_TIMEOUT_SECONDS) -> dict[str, Any]:
     """Read Antigravity native quota strictly via Win32 APIs + loopback Connect-RPC."""
+    deadline = time.monotonic() + total_timeout
     kernel32, advapi32, *_ = _win32_libs()
 
     user_sid = _token_user_sid(kernel32, advapi32, kernel32.GetCurrentProcess())
@@ -918,6 +976,7 @@ def read_antigravity_native_win32(*, display_only: bool = False) -> dict[str, An
         raise NativeQuotaError("hub_missing_or_ambiguous") from None
 
     for hub_file in candidates:
+        _check_deadline(deadline)
         if not hub_file.is_file():
             continue
         try:
@@ -954,6 +1013,7 @@ def read_antigravity_native_win32(*, display_only: bool = False) -> dict[str, An
         raise NativeQuotaError("invalid_hub")
 
     def verify_server() -> None:
+        _check_deadline(deadline)
         assert_loopback_listener(port, server_pid)
         if _process_start_filetime(kernel32, server_pid) != started_ft:
             raise NativeQuotaError("server_replaced")
@@ -962,16 +1022,16 @@ def read_antigravity_native_win32(*, display_only: bool = False) -> dict[str, An
     max_bytes = 1048576 if display_only else 65536
     first_status: dict[str, Any] = {}
     if display_only:
-        first_status = _post_loopback_rpc(port, csrf, "GetUserStatus", max_bytes=max_bytes)
+        first_status = _post_loopback_rpc(port, csrf, "GetUserStatus", max_bytes=max_bytes, deadline=deadline)
         verify_server()
 
-    quota_doc = _post_loopback_rpc(port, csrf, "RetrieveUserQuotaSummary", max_bytes=max_bytes)
+    quota_doc = _post_loopback_rpc(port, csrf, "RetrieveUserQuotaSummary", max_bytes=max_bytes, deadline=deadline)
     verify_server()
 
     if display_only:
         second_status: dict[str, Any] | None = None
         try:
-            second_status = _post_loopback_rpc(port, csrf, "GetUserStatus", max_bytes=max_bytes)
+            second_status = _post_loopback_rpc(port, csrf, "GetUserStatus", max_bytes=max_bytes, deadline=deadline)
         except NativeQuotaError:
             second_status = None
         verify_server()
