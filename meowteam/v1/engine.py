@@ -30,7 +30,13 @@ from .handoff import (
     normalize_observed_model_family,
 )
 from .migrations import apply_migrations
-from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, apply_model_toggles, load_model_profiles
+from .profiles import (
+    DSH_EXECUTION_PROVIDER,
+    ModelProfilesRegistry,
+    apply_model_toggles,
+    effort_rank,
+    load_model_profiles,
+)
 from .qa_evidence import (
     default_agy_brain_dir,
     inspect_dispatch_execution_model,
@@ -1170,6 +1176,18 @@ class V1ControlEngine:
                     return {"outcome": "ALREADY_ACCEPTED", "attempt": self._attempt_dict(existing)}
                 reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
             else:
+                # Re-verify current model status & effort ceiling atomically inside transaction lock (TOCTOU guard)
+                cur_prof = self.profiles.get(profile.model_id)
+                cur_ceil = (cur_prof.max_effort_ceiling or "").strip().lower() if cur_prof else ""
+                if cur_prof is None or cur_prof.status != "ACTIVE":
+                    reject_info = (403, "MODEL_PAUSED", f"model {profile.model_id} is paused")
+                elif cur_ceil and effort_rank(resolved_effort) > effort_rank(cur_ceil):
+                    reject_info = (
+                        403,
+                        "EFFORT_ABOVE_CEILING",
+                        f"effort {resolved_effort} exceeds ceiling {cur_ceil} for {profile.model_id}",
+                    )
+            if reject_info is None and existing is None:
                 task_row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
                 if task_row is None:
                     reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
@@ -1416,6 +1434,16 @@ class V1ControlEngine:
                             "attempt": self._attempt_dict(existing),
                         }
                     reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
+                elif (cur_qa_prof := self.profiles.get(profile.model_id)) is None or cur_qa_prof.status != "ACTIVE":
+                    reject_info = (403, "MODEL_PAUSED", f"QA model {profile.model_id} is paused")
+                elif (cur_qa_ceil := (cur_qa_prof.max_effort_ceiling or "").strip().lower()) and (
+                    effort_rank(resolved_effort) > effort_rank(cur_qa_ceil)
+                ):
+                    reject_info = (
+                        403,
+                        "EFFORT_ABOVE_CEILING",
+                        f"QA effort {resolved_effort} exceeds ceiling {cur_qa_ceil} for {profile.model_id}",
+                    )
                 elif not effective_sha:
                     reject_info = (422, "INVALID_REQUEST", "QA review requires target_commit_sha (or task verified_commit_sha/base_sha)")
                 elif task_row["verified_attempt_id"] and effective_sha != task_row["verified_commit_sha"]:
@@ -2082,7 +2110,7 @@ class V1ControlEngine:
                 and att["observed_model"] not in (None, "", "UNKNOWN"))
 
     def require_deepseek_write_submission(self, *, task_id: str, attempt_id: str, dispatch_id: str) -> None:
-        """Check managed DeepSeek execution before the host stages or commits its changes."""
+        """Check managed DeepSeek write execution before the host stages or commits its changes."""
         with self._lock:
             att = self._conn.execute(
                 "SELECT a.* FROM attempts a JOIN tasks t ON t.task_id=a.task_id AND t.active_attempt_id=a.attempt_id "
@@ -2092,8 +2120,20 @@ class V1ControlEngine:
             if (not att or att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING")
                     or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()):
                 raise EngineError(409, "INVALID_STATE", "cancelled, expired or inactive execution cannot submit")
+            if self._conn.execute(
+                "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                "AND event_type='qa.dispatched' LIMIT 1",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone():
+                raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "read-only QA cannot submit a candidate")
             if not self._matched_deepseek_params(self._conn, att):
                 raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed DeepSeek submission requires matched execution parameters")
+            if not self._conn.execute(
+                "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                "AND event_type='attempt.stop_confirmed' AND source='deepseek_harness_adapter' LIMIT 1",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone():
+                raise EngineError(409, "STOP_CONFIRMATION_REQUIRED", "managed DeepSeek submission requires confirmed process exit")
 
     def submit_deepseek_worktree(
         self, *, task_id: str, attempt_id: str, dispatch_id: str, report_id: str,

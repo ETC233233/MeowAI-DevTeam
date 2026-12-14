@@ -285,14 +285,23 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
         self.assertEqual(body1["report"]["outcome"], "RECORDED")
         self.assertEqual(body1["report"]["attempt"]["attempt_id"], att_id)
 
-        # No delivered commit -> MUST record PROGRESS (NOT SUBMITTED) and NEVER populate "0000000" or "abc1234"!
+        # No delivered commit -> MUST record PROGRESS (NOT SUBMITTED), NEVER populate "0000000" or "abc1234",
+        # and cleanly release the concurrency slot for completed read-only execution!
         self.assertNotEqual(body1["attempt"]["status"], "SUBMITTED")
-        self.assertEqual(body1["attempt"]["status"], "RUNNING")
+        self.assertEqual(body1["attempt"]["status"], "CANCELLED")
+        self.assertEqual(body1["attempt"].get("failure_reason"), "readonly_completed_slot_released")
         self.assertFalse(body1["attempt"].get("commit_sha"))
+        self.assertEqual(hub_app.state.v1_engine.get_pool_state("deepseek")["in_use_slots"], 0)
 
         events = hub_app.state.v1_engine.list_events(task_id=task_id)
         ev_by_type = {e["event_type"]: e for e in events}
-        for required_ev in ("attempt.dispatched", "attempt.params_verified", "attempt.stop_confirmed", "client.progress"):
+        for required_ev in (
+            "attempt.dispatched",
+            "attempt.params_verified",
+            "attempt.stop_confirmed",
+            "client.progress",
+            "attempt.readonly_completed",
+        ):
             self.assertIn(required_ev, ev_by_type, f"missing {required_ev} in {list(ev_by_type)}")
             self.assertEqual(ev_by_type[required_ev]["attempt_id"], att_id)
         self.assertNotIn("client.submitted", ev_by_type)

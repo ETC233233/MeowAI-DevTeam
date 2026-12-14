@@ -64,34 +64,13 @@ def pool_pacing(pool, reading, now=None):
     if len(fresh) != len(metrics):
         return base
 
-    # Check short-window time-to-reset for use-it-or-lose-it
-    short_mins_left = None
-    if short_windows and short_windows[0].get("reset"):
-        try:
-            reset_dt = datetime.fromisoformat(str(short_windows[0]["reset"]))
-            if reset_dt.tzinfo is None:
-                reset_dt = reset_dt.replace(tzinfo=timezone.utc)
-            short_mins_left = (reset_dt - now).total_seconds() / 60.0
-            base["minutes_to_short_reset"] = round(short_mins_left, 1)
-        except ValueError:
-            short_mins_left = None
-
-    long_ok = base["long_remaining_pct"] is None or base["long_remaining_pct"] >= 20.0
-    if (
-        short_mins_left is not None
-        and 0 < short_mins_left <= 60.0
-        and (base["short_remaining_pct"] or 0.0) >= 15.0
-        and long_ok
-    ):
-        base["use_it_or_lose_it"] = True
-        base["pacing_tag"] = "use_it_or_lose_it"
-        base["pace"] = round((base["short_remaining_pct"] or 0.0) / max(short_mins_left / 3.0, 1.0), 3)
-        return base
-
-    # Compute long-window pace = remaining_pct / remaining_time_pct
+    # Compute long-window pace across ALL long windows BEFORE deciding use_it_or_lose_it
     pace_val = None
     throttling = False
+    long_min_pct = None
     for m in long_windows:
+        val = float(m.get("value") or 0.0)
+        long_min_pct = val if long_min_pct is None else min(long_min_pct, val)
         if not m.get("reset"):
             return base
         try:
@@ -105,13 +84,39 @@ def pool_pacing(pool, reading, now=None):
         if not 0 < seconds_left <= period:
             return base
         rem_time_pct = 100.0 * seconds_left / period
-        cur_pace = float(m["value"]) / max(rem_time_pct, 0.01)
+        cur_pace = val / max(rem_time_pct, 0.01)
         pace_val = cur_pace if pace_val is None else min(pace_val, cur_pace)
-        if float(m["value"]) < rem_time_pct:
+        if val < rem_time_pct:
             throttling = True
 
+    if long_min_pct is not None:
+        base["long_remaining_pct"] = long_min_pct
     if pace_val is not None:
         base["pace"] = round(pace_val, 3)
+
+    # Check short-window time-to-reset for use-it-or-lose-it (only when NO long window is low or throttling)
+    short_mins_left = None
+    if short_windows and short_windows[0].get("reset"):
+        try:
+            reset_dt = datetime.fromisoformat(str(short_windows[0]["reset"]))
+            if reset_dt.tzinfo is None:
+                reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+            short_mins_left = (reset_dt - now).total_seconds() / 60.0
+            base["minutes_to_short_reset"] = round(short_mins_left, 1)
+        except ValueError:
+            short_mins_left = None
+
+    long_ok = (long_min_pct is None or long_min_pct >= 20.0) and not throttling
+    if (
+        short_mins_left is not None
+        and 0 < short_mins_left <= 60.0
+        and (base["short_remaining_pct"] or 0.0) >= 15.0
+        and long_ok
+    ):
+        base["use_it_or_lose_it"] = True
+        base["pacing_tag"] = "use_it_or_lose_it"
+        base["pace"] = round((base["short_remaining_pct"] or 0.0) / max(short_mins_left / 3.0, 1.0), 3)
+        return base
 
     if low_val < 20.0:
         base["pacing_tag"] = "throttling"

@@ -452,6 +452,8 @@ def build_hub(
     if v1_engine is not None and resolved_dsh_adapter is None:
         import subprocess as _dsh_subproc
 
+        from .direct_quota import read_wallet
+
         enable_dsh_runner = os.environ.get("MEOW_V1_ENABLE_DEEPSEEK_HEADLESS_RUNNER", "0").strip().lower() in (
             "1",
             "true",
@@ -467,6 +469,7 @@ def build_hub(
             budget_gate=gate,
             runner=_dsh_subproc.run if use_dsh_runner else None,
             attested_harness_runner=bool(use_dsh_runner and dsh_pinned_harness),
+            harness_identity_probe=read_wallet if (use_dsh_runner and dsh_pinned_harness) else None,
         )
     resolved_codex_adapter = codex_adapter
     if v1_engine is not None and resolved_codex_adapter is None:

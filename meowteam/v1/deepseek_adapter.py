@@ -383,6 +383,7 @@ class DeepSeekHarnessAdapter:
         sessions_dir: Path | str | None = None,
         runner=None,
         attested_harness_runner: bool = False,
+        harness_identity_probe=None,
     ) -> None:
         self.engine = engine
         self.store = state_store
@@ -391,9 +392,24 @@ class DeepSeekHarnessAdapter:
         self.sessions_dir = Path(sessions_dir) if sessions_dir is not None else default_deepseek_sessions_dir()
         self._runner = runner
         self._attested_harness_runner = bool(attested_harness_runner)
+        self._harness_identity_probe = harness_identity_probe
 
-    def _has_attested_harness_identity(self) -> bool:
-        """Verify live DeepSeek Harness login identity matches the pinned harness: account binding."""
+    def _probe_live_harness_account_ref(self) -> str | None:
+        """Actively read the current DeepSeek Harness desktop/CLI login identity and compute its HMAC ref."""
+        if self._harness_identity_probe is None or self.engine.collector_secret is None:
+            return None
+        try:
+            from ..direct_quota import client_ref
+
+            data = self._harness_identity_probe()
+            if not isinstance(data, dict):
+                return None
+            return client_ref("harness", data, self.engine.collector_secret)
+        except Exception:
+            return None
+
+    def _has_attested_harness_identity(self, *, live_probe: bool = False) -> bool:
+        """Verify DeepSeek Harness login identity matches the pinned harness: account binding."""
         if self._runner is None or not self._attested_harness_runner:
             return False
         pinned = str(self.engine.expected_pool_accounts.get("deepseek") or "").strip()
@@ -421,14 +437,23 @@ class DeepSeekHarnessAdapter:
             require_attested_identity=True,
             low_threshold_pct=self.engine.low_threshold_pct,
         )
-        return bool(verdict.get("ok")) and verdict.get("availability") in ("AVAILABLE", "LOW")
+        if not (bool(verdict.get("ok")) and verdict.get("availability") in ("AVAILABLE", "LOW")):
+            return False
+        if live_probe:
+            if self._harness_identity_probe is None:
+                return False
+            live_ref = self._probe_live_harness_account_ref()
+            if not live_ref or not hmac.compare_digest(live_ref.encode("utf-8"), pinned.encode("utf-8")):
+                return False
+        return True
 
     def is_headless_ready(self) -> bool:
         """True when headless runner is configured and passes identity attestation (when required)."""
         if self._runner is None or self.budget_gate is None or not self.dsh_bin:
             return False
-        if self.engine.require_attested_quota and not self._has_attested_harness_identity():
-            return False
+        if self.engine.require_attested_quota:
+            if self._harness_identity_probe is None or not self._has_attested_harness_identity(live_probe=False):
+                return False
         return True
 
     def wake_blockers(self) -> list[str]:
@@ -844,9 +869,11 @@ class DeepSeekHarnessAdapter:
             }
 
         # 4. Transactional atomic cash-pool budget reservation keyed by dispatch_id (BOTH headless & webhook!)
+        pinned_account = str(self.engine.expected_pool_accounts.get("deepseek") or "").strip()
         launch_digest = hashlib.sha256(json.dumps([
             task_id, attempt_id, dispatch_id, entrypoint, model_id, resolved_effort, binding,
             resume_session_id, permission_mode, str(webhook_trigger_file or ""), prompt, estimated_cost,
+            pinned_account,
         ], separators=(",", ":")).encode()).hexdigest()
         resv = self.budget_gate.reserve(
             launch_digest=launch_digest,
@@ -928,6 +955,8 @@ class DeepSeekHarnessAdapter:
                 try:
                     if self._launch_binding(**binding_args) != binding:
                         raise EngineError(403, "LAUNCH_BINDING_CHANGED", "admission changed before launch")
+                    if self.engine.require_attested_quota and not self._has_attested_harness_identity(live_probe=True):
+                        raise EngineError(403, "ACCOUNT_UNVERIFIED", "Harness 登录身份实时复核失败或与绑定账号不一致")
                     if not claim["consumed_at"] <= self.budget_gate._clock() < claim["expires_at"]:
                         raise EngineError(403, "QUOTA_EXPIRED", "launch claim expired before handoff")
                     return None
@@ -1048,17 +1077,23 @@ class DeepSeekHarnessAdapter:
 
             if blocked := verify_before_send():
                 return blocked
+            run_kwargs: dict[str, Any] = {
+                "cwd": workspace_path or None,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": timeout_seconds,
+                "check": False,
+            }
+            if self.engine.require_attested_quota:
+                run_kwargs["env"] = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.upper().startswith(("MEOW_", "MEOWTEAM_", "DEEPSEEK_API_KEY", "NODE_OPTIONS", "NODE_PATH"))
+                }
             try:
-                proc = self._runner(
-                    cmd,
-                    cwd=workspace_path or None,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_seconds,
-                    check=False,
-                )
+                proc = self._runner(cmd, **run_kwargs)
             except RunnerNotStarted as exc:
                 # Subprocess explicitly failed to spawn -> safe to release reservation!
                 self.budget_gate.release(reservation_id, unstarted_receipt=claim["receipt"],
@@ -1167,9 +1202,15 @@ class DeepSeekHarnessAdapter:
         # attributed to the newest turn of a resumed session without a per-turn receipt.
         verdict = param_res["param_verification"]
         cost = ev.get("observed_cost_cny")
+        post_identity_ok = (
+            not self.engine.require_attested_quota
+            or self._has_attested_harness_identity(live_probe=True)
+        )
+        accepted_models = (model_id, dsh_model, "deepseek-v4.1-flash-1214")
         if (not observed_session_id or resume_session_id or ev.get("session_id") != observed_session_id
-                or ev.get("observed_model") not in (model_id, dsh_model)
+                or ev.get("observed_model") not in accepted_models
                 or verdict["status"] != "MATCHED" or verdict.get("provider_matched") is not True
+                or not post_identity_ok
                 or type(cost) not in (int, float) or not 0 <= cost < math.inf):
             rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain",
                                     detail="session, route or usage unverified; reconciliation required")

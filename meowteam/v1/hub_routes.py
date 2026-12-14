@@ -1325,6 +1325,7 @@ def build_v1_engine_routes(
                         "final_message": dsh_res.get("final_message") or "",
                     }
                     submitted_res = None
+                    no_write_changes = False
                     if delivered_sha:
                         submitted_res = engine.receive_client_report(
                             task_id=task["task_id"],
@@ -1354,7 +1355,9 @@ def build_v1_engine_routes(
                                 evidence_ref=str(stop_ev),
                             )
                         except WorktreeError as exc:
-                            if exc.code != "NO_CHANGES":
+                            if exc.code in ("NO_CHANGES", "NO_CANDIDATE_CHANGES"):
+                                no_write_changes = True
+                            else:
                                 raise
                     if submitted_res is not None:
                         result["report"] = submitted_res
@@ -1369,6 +1372,21 @@ def build_v1_engine_routes(
                                 report_result={"status": submitted_res["outcome"], "attempt": submitted_res["attempt"]},
                                 event_type="SUBMITTED",
                             )
+                    elif no_write_changes:
+                        result["report"] = engine.receive_client_report(
+                            task_id=task["task_id"],
+                            attempt_id=attempt["attempt_id"],
+                            dispatch_id=attempt["dispatch_id"],
+                            report_id=report_id,
+                            event_type="FAILED",
+                            payload={
+                                **dsh_payload,
+                                "reason": "no_candidate_changes",
+                                "execution_status": "completed_no_changes",
+                            },
+                            evidence_ref=str(stop_ev),
+                            source="deepseek_adapter",
+                        )
                     else:
                         result["report"] = engine.receive_client_report(
                             task_id=task["task_id"],
@@ -1381,6 +1399,12 @@ def build_v1_engine_routes(
                                 "execution_status": "completed_no_commit",
                             },
                             source="deepseek_adapter",
+                        )
+                        engine.release_readonly_attempt(
+                            attempt_id=attempt["attempt_id"],
+                            dispatch_id=attempt["dispatch_id"],
+                            evidence_ref=str(stop_ev),
+                            source="deepseek_harness_adapter",
                         )
                 elif outcome in ("TRIGGERED_WEBHOOK", "UNCERTAIN", "SUPPRESSED_DUPLICATE"):
                     engine.hold_uncertain_dispatch(
@@ -1812,6 +1836,27 @@ def build_v1_engine_routes(
         body = await payload(r, V1QaDispatchInput)
         await engine.refresh_for_dispatch(body.model)
         team_plan.check_selection(r, engine, orchestrator, body, "qa")
+
+        # Pre-check headless runner availability BEFORE creating an attempt, occupying a slot, or consuming override!
+        pre_qa_profile = engine.profiles.get(body.model)
+        pre_is_codex_qa = (
+            pre_qa_profile is not None and pre_qa_profile.pool == "work_codex"
+        ) or (body.client_entrypoint or "").strip() == "codex_cli_exec"
+        pre_is_deepseek_qa = (
+            pre_qa_profile is not None and pre_qa_profile.pool == "deepseek"
+        ) or (body.client_entrypoint or "").strip() == "deepseek_harness_headless"
+        active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
+        active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
+        if pre_is_codex_qa and active_codex_adapter is None:
+            raise Problem(503, "Codex 独立复核需要启用受额度门禁管理的 CodexCliAdapter")
+        if pre_is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
+            raise Problem(503, "DeepSeek 独立复核需要启用已核验账户的 DeepSeek Headless 执行器")
+
+        effective_qa_lease = (
+            max(float(body.lease_seconds), 900.0)
+            if (pre_is_codex_qa or pre_is_deepseek_qa)
+            else float(body.lease_seconds)
+        )
         result = engine.dispatch_qa_review(
             actor=actor,
             task_id=body.task_id,
@@ -1820,7 +1865,7 @@ def build_v1_engine_routes(
             model=body.model,
             effort=body.effort,
             workspace_path=body.workspace_path,
-            lease_seconds=body.lease_seconds,
+            lease_seconds=effective_qa_lease,
             override_id=body.override_id,
             session_id=body.session_id,
             conversation_id=body.conversation_id,
@@ -1836,26 +1881,6 @@ def build_v1_engine_routes(
         is_deepseek_qa = (
             qa_profile is not None and qa_profile.pool == "deepseek"
         ) or (body.client_entrypoint or "").strip() == "deepseek_harness_headless"
-        active_codex_adapter = getattr(r.app.state, "codex_adapter", None) or codex_adapter
-        active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
-
-        if is_codex_qa and active_codex_adapter is None:
-            engine.pause_qa_review(
-                attempt_id=qa_attempt["attempt_id"],
-                dispatch_id=qa_attempt["dispatch_id"],
-                reason="managed Codex CLI adapter unavailable for QA",
-                source="orchestrator",
-            )
-            raise Problem(503, "Codex 独立复核需要启用受额度门禁管理的 CodexCliAdapter")
-
-        if is_deepseek_qa and (active_dsh_adapter is None or not active_dsh_adapter.is_headless_ready()):
-            engine.pause_qa_review(
-                attempt_id=qa_attempt["attempt_id"],
-                dispatch_id=qa_attempt["dispatch_id"],
-                reason="managed DeepSeek headless adapter unavailable or unverified for QA",
-                source="orchestrator",
-            )
-            raise Problem(503, "DeepSeek 独立复核需要启用已核验账户的 DeepSeek Headless 执行器")
 
         if is_deepseek_qa:
             task = engine.get_task(body.task_id)

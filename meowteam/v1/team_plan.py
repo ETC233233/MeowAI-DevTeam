@@ -232,6 +232,7 @@ def _whole_task_same_pool_unsafe(
     *,
     est_builder_pct: float = 5.0,
     est_reviewer_pct: float = 3.0,
+    in_flight_slots: int = 0,
     floor_pct: float = 10.0,
 ) -> bool:
     if not pool_pacing_info:
@@ -239,7 +240,8 @@ def _whole_task_same_pool_unsafe(
     rem = pool_pacing_info.get("remaining_pct")
     if rem is None:
         return False
-    return (float(rem) - float(est_builder_pct) - float(est_reviewer_pct)) < float(floor_pct)
+    in_flight_reserve = max(0, int(in_flight_slots)) * 2.0
+    return (float(rem) - float(est_builder_pct) - float(est_reviewer_pct) - in_flight_reserve) < float(floor_pct)
 
 
 def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
@@ -327,34 +329,64 @@ def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
         else:
             requested, reviewer, reason = proposal["model"], proposal["reviewer"], proposal["reason"]
 
-    def _pick_best_reviewer(executor_id: str, explicit_reviewer: str = "") -> tuple[str, str]:
-        if explicit_reviewer:
-            return explicit_reviewer, ""
+    def _pick_best_reviewer(executor_id: str, explicit_reviewer: str = "") -> tuple[str, str, list[str]]:
         exec_cand = by_id.get(executor_id)
         exec_pool = exec_cand["pool_key"] if exec_cand else ""
+        exec_raw_pool = exec_cand["pool"] if exec_cand else ""
+        exec_in_flight = int(pools.get(exec_raw_pool, {}).get("in_use_slots", 0) or 0)
+        same_pool_unsafe = (not verified) and _whole_task_same_pool_unsafe(
+            pacing_by_pool.get(exec_pool),
+            in_flight_slots=exec_in_flight,
+        )
+
+        if explicit_reviewer:
+            rev_blockers: list[str] = []
+            r_cand = by_id.get(explicit_reviewer)
+            if r_cand is not None:
+                if r_cand["capacity"]:
+                    rev_blockers.append(f"复核者 {explicit_reviewer} 不可用：{'、'.join(r_cand['capacity'])}")
+                if exec_pool and r_cand["pool_key"] == exec_pool and same_pool_unsafe:
+                    rev_blockers.append("整单预算不足：同池执行与复核合并预计低于 10% 底线，请更换跨池复核者")
+            return explicit_reviewer, "", rev_blockers
+
         qa_cands = [by_id[q] for q in qa if q != executor_id and q in by_id]
         if not qa_cands:
-            return "", ""
+            return "", "", ["缺少独立复核者，不能自审"]
         ready_qa = [c for c in qa_cands if not c["capacity"] and c["tier"] != "owner_approval"]
-        pool_set = ready_qa or [c for c in qa_cands if c["tier"] != "owner_approval"] or qa_cands
-
-        same_pool_unsafe = _whole_task_same_pool_unsafe(pacing_by_pool.get(exec_pool))
+        feasible_qa = [
+            c for c in ready_qa
+            if not (exec_pool and c["pool_key"] == exec_pool and same_pool_unsafe)
+        ]
 
         def _qa_rank(c):
             cross_pool = 1 if (exec_pool and c["pool_key"] != exec_pool) else 0
-            # Strongly penalize same-pool if projected combined spend drops below 10% floor
             budget_safe = 0 if (not cross_pool and same_pool_unsafe) else 1
             p_rank = _pacing_rank(c["pacing"])
             score = BENCH.get(c["id"], (-1,))[0]
             return (budget_safe, cross_pool, p_rank, score)
 
-        best = max(pool_set, key=_qa_rank)
-        note = ""
-        if exec_pool and best["pool_key"] != exec_pool and same_pool_unsafe:
-            note = f"同池整单预算将跌破 10%，已自动切换跨池复核者 {best['id']}"
-        elif exec_pool and best["pool_key"] != exec_pool:
-            note = f"已优先匹配跨池独立复核者 {best['id']}"
-        return best["id"], note
+        if feasible_qa:
+            best = max(feasible_qa, key=_qa_rank)
+            note = ""
+            if exec_pool and best["pool_key"] != exec_pool and same_pool_unsafe:
+                note = f"同池整单预算将跌破 10%，已自动切换跨池复核者 {best['id']}"
+            elif exec_pool and best["pool_key"] != exec_pool:
+                note = f"已优先匹配跨池独立复核者 {best['id']}"
+            return best["id"], note, []
+
+        pool_set = ready_qa or [c for c in qa_cands if c["tier"] != "owner_approval"] or qa_cands
+        preview_best = max(pool_set, key=_qa_rank)
+        if same_pool_unsafe and ready_qa:
+            return (
+                preview_best["id"],
+                "",
+                ["整单预算不足：同池执行与复核合并预计低于 10% 底线，且暂无可用跨池复核者"],
+            )
+        return (
+            preview_best["id"],
+            "",
+            ["缺少可用独立复核者（复核池额度未就绪或低于 10% 硬底线）"],
+        )
 
     if verified:
         requested = engine.get_attempt(verified)["model_id"]
@@ -366,7 +398,9 @@ def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
             and c["tier"] != "owner_approval"
             and any(q != c["id"] and (not reviewer or reviewer == q) for q in qa)
         ]
-        eligible = [c for c in compatible if not c["blockers"]] or compatible
+        ready_execs = [c for c in compatible if not c["blockers"]]
+        feasible_pairs = [c for c in ready_execs if not _pick_best_reviewer(c["id"], reviewer)[2]]
+        eligible = feasible_pairs or ready_execs or compatible
         # Do not compare local percentages when only one candidate has enough observations.
         use_local = bool(eligible) and all(c["samples"] >= 5 for c in eligible)
         is_hard_task = req.kind in ("core_engine", "bridge") or str(task.get("lane") or "").upper() == "L2_HIGH_RISK"
@@ -432,15 +466,19 @@ def plan(engine, task, req, proposal=None, leaders=(), readings=None, now=None):
     elif not verified:
         blockers.extend(by_id[requested]["blockers"])
     if requested and (reviewer or req.mode != "weighted"):
-        picked_reviewer, budget_note = _pick_best_reviewer(requested, reviewer)
+        picked_reviewer, budget_note, reviewer_blockers = _pick_best_reviewer(requested, reviewer)
         reviewer = picked_reviewer
         if reviewer not in qa or reviewer == requested:
             blockers.append("缺少独立复核者，不能自审")
         elif verified:
             r = by_id[reviewer]
             blockers.extend(x for x in r["blockers"] if x != "未配置此任务类型")
-        elif budget_note:
-            reason = f"{reason}；{budget_note}" if reason else budget_note
+        else:
+            for rb in reviewer_blockers:
+                if rb not in blockers:
+                    blockers.append(rb)
+            if budget_note and not reviewer_blockers:
+                reason = f"{reason}；{budget_note}" if reason else budget_note
 
     # Stage-based recommended efforts (P1-2) respecting model ceiling & brownout cap
     lane = str(task.get("lane") or "L1_STANDARD")

@@ -20,8 +20,11 @@ import unittest
 from unittest.mock import patch
 
 from meowteam.budget import BudgetGate
+from meowteam.direct_quota import client_ref
 from meowteam.quota_center import sign_observation
 from meowteam.subscriptions import pool_pacing, subscription_advice
+from meowteam.unified import build_hub
+from starlette.testclient import TestClient
 from meowteam.v1.codex_adapter import CodexCliAdapter, CodexWakeStore
 from meowteam.v1.deepseek_adapter import DeepSeekHarnessAdapter, DeepSeekWakeStore
 from meowteam.v1.engine import EngineError, V1ControlEngine
@@ -461,7 +464,9 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
         self.assertEqual(self.engine.list_attempts(task_id=task["task_id"]), [])
 
     def test_attested_harness_identity_gate_for_headless_runner(self) -> None:
-        pinned = "harness:" + "a" * 64
+        raw_id_a = "A" * 43 + "="
+        raw_id_b = "B" * 43 + "="
+        pinned = client_ref("harness", {"identity": raw_id_a}, COLLECTOR_SECRET)
         strict_engine = V1ControlEngine(
             self.root / "strict.sqlite",
             quota_observations_path=self.obs_path,
@@ -498,6 +503,21 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
         self.assertFalse(unattested.is_headless_ready())
         self.assertIn("ACCOUNT_UNVERIFIED", unattested.wake_blockers())
 
+        # Without harness_identity_probe, attested_harness_runner alone is NOT headless-ready!
+        no_probe = DeepSeekHarnessAdapter(
+            engine=strict_engine,
+            state_store=DeepSeekWakeStore(self.root / "dsh_noprobe.sqlite"),
+            budget_gate=self.budget,
+            dsh_bin="dsh.cmd",
+            sessions_dir=self.root / "dsh_sessions",
+            runner=lambda *a, **k: None,
+            attested_harness_runner=True,
+            harness_identity_probe=None,
+        )
+        self.assertFalse(no_probe.is_headless_ready())
+
+        # With live harness_identity_probe matching pinned account -> ready & live_probe passes!
+        current_id = {"identity": raw_id_a}
         attested = DeepSeekHarnessAdapter(
             engine=strict_engine,
             state_store=DeepSeekWakeStore(self.root / "dsh_att.sqlite"),
@@ -506,9 +526,15 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
             sessions_dir=self.root / "dsh_sessions",
             runner=lambda *a, **k: None,
             attested_harness_runner=True,
+            harness_identity_probe=lambda: dict(current_id),
         )
         self.assertTrue(attested.is_headless_ready())
+        self.assertTrue(attested._has_attested_harness_identity(live_probe=True))
         self.assertNotIn("ACCOUNT_UNVERIFIED", attested.wake_blockers())
+
+        # If Harness switches to a different logged-in account -> live_probe immediately fails!
+        current_id["identity"] = raw_id_b
+        self.assertFalse(attested._has_attested_harness_identity(live_probe=True))
 
     def test_cross_vendor_codex_dev_to_deepseek_headless_auto_qa_pass(self) -> None:
         """Full unattended loop: Codex writes & commits -> Scheduler verifies -> DeepSeek Headless auto-QA PASS."""
@@ -812,6 +838,182 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
         self.assertEqual(final_task["status"], "VERIFIED")
         self.assertEqual(final_task["auto_rework_count"], 1)
         self.assertTrue(self.engine.review_constraints(final_task)["passed"])
+
+    def test_r2_sol_blockers_regression_suite(self) -> None:
+        """Cover Sol R1 Blockers 2/3/4/5 and Non-Blocking 1/2/3."""
+        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+        # NB-1: Expiring 5h window MUST NOT be marked use_it_or_lose_it if a long window is throttling!
+        throttled_expiring = {
+            "metrics": [
+                {"minutes": 300, "value": 25.0, "unit": "%", "historical": False,
+                 "reset": (now + timedelta(minutes=30)).isoformat()},
+                {"minutes": 10080, "value": 30.0, "unit": "%", "historical": False,
+                 "reset": (now + timedelta(days=6)).isoformat()},
+            ]
+        }
+        p_nb1 = pool_pacing("work_codex", throttled_expiring, now=now)
+        self.assertEqual(p_nb1["pacing_tag"], "throttling")
+        self.assertFalse(p_nb1["use_it_or_lose_it"])
+
+        # Blocker 4: When only same-pool reviewer exists and combined budget dips <10% (13% - 5% - 3% = 5% < 10%),
+        # team_plan MUST add a top-level blocker so infeasible execution cannot start!
+        eng_b4 = V1ControlEngine(
+            self.root / "b4.sqlite",
+            enable_codex_dispatch=True,
+            enable_deepseek_dispatch=False,
+        )
+        self.addCleanup(eng_b4.close)
+        eng_b4.set_pool_state(pool_id="work_codex", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        eng_b4.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        t_b4 = eng_b4.create_task(
+            actor="owner",
+            objective="Tight budget feasibility",
+            repo_ref="demo",
+            base_sha=self.base_sha,
+            verify_cmd_id="check_app",
+        )
+        tight_only = {
+            "work_codex": {
+                "metrics": [
+                    {"minutes": 300, "value": 13.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(hours=3)).isoformat()},
+                    {"minutes": 10080, "value": 13.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(days=3)).isoformat()},
+                ]
+            },
+            "gemini": {
+                "metrics": [
+                    {"minutes": 300, "value": 5.0, "unit": "%", "historical": False,
+                     "reset": (now + timedelta(hours=3)).isoformat()},
+                ]
+            },
+        }
+        plan_b4 = plan(
+            eng_b4,
+            t_b4,
+            PlanInput(task_id=t_b4["task_id"], kind="bugfix", mode="smart"),
+            readings=tight_only,
+            now=now,
+        )
+        self.assertTrue(plan_b4["blockers"], f"Expected feasibility blocker, got {plan_b4}")
+
+        # Blocker 5: escalate_effort MUST clamp historical xhigh/max down to max_effort_ceiling!
+        eng_b4.toggle_model_enabled(actor="owner", model_id="gpt-6.3-astra", max_effort_ceiling="high")
+        astra_prof = eng_b4.profiles.get("gpt-6.3-astra")
+        assert astra_prof is not None
+        self.assertEqual(escalate_effort("xhigh", astra_prof), "high")
+        self.assertEqual(escalate_effort("max", astra_prof), "high")
+
+        # NB-3: require_deepseek_write_submission rejects missing stop_confirmation AND rejects QA attempts
+        t_nb3 = self.engine.create_task(actor="owner", objective="Stop confirm guard")
+        att_nb3 = self.engine.dispatch_attempt(
+            actor="owner",
+            task_id=t_nb3["task_id"],
+            dispatch_id="dsh-nostop-01",
+            model="deepseek-v4.1-flash-1214",
+            effort="medium",
+            client_entrypoint="deepseek_harness_headless",
+        )["attempt"]
+        self.engine.record_attempt_param_evidence(
+            attempt_id=att_nb3["attempt_id"],
+            dispatch_id=att_nb3["dispatch_id"],
+            observed_model="deepseek-v4.1-flash-1214",
+            observed_effort="medium",
+            observed_provider="deepseek-account",
+            evidence_ref="dsh://nb3",
+            source="deepseek_harness_adapter",
+        )
+        with self.assertRaises(EngineError) as stop_ctx:
+            self.engine.require_deepseek_write_submission(
+                task_id=t_nb3["task_id"],
+                attempt_id=att_nb3["attempt_id"],
+                dispatch_id=att_nb3["dispatch_id"],
+            )
+        self.assertEqual(stop_ctx.exception.code, "STOP_CONFIRMATION_REQUIRED")
+        self.engine.fail_attempt(
+            attempt_id=att_nb3["attempt_id"],
+            dispatch_id=att_nb3["dispatch_id"],
+            reason="cleanup",
+        )
+
+        # Blocker 2 & 3 over HTTP hub:
+        # (a) Manual QA to DeepSeek when runner=None -> 503 with ZERO attempts created and ZERO slots occupied!
+        # (b) Write task where DeepSeek makes no changes -> FAILED (NOT RECONCILING), 0 slots occupied!
+        # (c) NB-2: 1214 model string in settlement receipt is accepted!
+        owner_tok = "p1-r2-owner-token-" + "x" * 32
+        origin = "http://127.0.0.1:8770"
+        hub_dir = self.root / "hub_r2"
+        app_closed = build_hub(
+            (),
+            state_dir=hub_dir,
+            owner_token=owner_tok,
+            require_default_leader=False,
+            collector_secret=COLLECTOR_SECRET,
+            require_attested_quota=False,
+            v1_quota_observations_path=self.obs_path,
+            repo_paths={"demo": self.repo_path},
+            enable_codex_dispatch=True,
+            enable_deepseek_dispatch=True,
+        )
+        with TestClient(
+            app_closed,
+            base_url=origin,
+            headers={"Origin": origin, "Authorization": "Bearer " + owner_tok},
+        ) as client:
+            t_qa = client.post(
+                "/api/v1/engine/tasks",
+                json={"objective": "Manual QA precheck", "repo_ref": "demo", "base_sha": self.base_sha},
+            ).json()
+            qa_resp = client.post(
+                "/api/v1/engine/qa/dispatch",
+                headers={"Idempotency-Key": "manual-dsh-qa-closed-01"},
+                json={"task_id": t_qa["task_id"], "model": "deepseek-v4.1-flash-1214", "target_commit_sha": self.base_sha},
+            )
+            self.assertEqual(qa_resp.status_code, 503, qa_resp.text)
+            self.assertEqual(app_closed.state.v1_engine.list_attempts(task_id=t_qa["task_id"]), [])
+            self.assertEqual(app_closed.state.v1_engine.get_pool_state("deepseek")["in_use_slots"], 0)
+
+            # Now attach a fake DeepSeek runner returning NO file changes + observed_model="deepseek-v4.1-flash-1214"
+            def noop_runner(cmd, **_kw):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"type": "session", "sessionId": "dsh-noop-01"}),
+                    stderr="",
+                )
+
+            app_closed.state.deepseek_adapter._runner = noop_runner
+            app_closed.state.deepseek_adapter.dsh_bin = "dsh.cmd"
+            receipt_1214 = {
+                "evidence_found": True,
+                "session_id": "dsh-noop-01",
+                "observed_provider": "deepseek-account",
+                "observed_model": "deepseek-v4.1-flash-1214",
+                "observed_effort": "low",
+                "observed_cost_cny": 0.01,
+                "evidence_ref": "dsh-session://dsh-noop-01#seq=1",
+            }
+            t_noop = client.post(
+                "/api/v1/engine/tasks",
+                json={
+                    "objective": "No-op write task",
+                    "repo_ref": "demo",
+                    "base_sha": self.base_sha,
+                    "verify_cmd_id": "test_resource_filters",
+                },
+            ).json()
+            with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value=receipt_1214):
+                disp_noop = client.post(
+                    "/api/v1/engine/dispatch",
+                    headers={"Idempotency-Key": "dsh-noop-write-01"},
+                    json={"task_id": t_noop["task_id"], "model": "deepseek-v4.1-flash-1214", "effort": "low"},
+                )
+            self.assertEqual(disp_noop.status_code, 201, disp_noop.text)
+            body_noop = disp_noop.json()
+            self.assertEqual(body_noop["deepseek_dispatch"]["outcome"], "COMPLETED")
+            self.assertEqual(body_noop["attempt"]["status"], "FAILED")
+            self.assertEqual(app_closed.state.v1_engine.get_pool_state("deepseek")["in_use_slots"], 0)
 
 
 if __name__ == "__main__":

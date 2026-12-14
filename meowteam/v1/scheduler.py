@@ -133,13 +133,16 @@ def check_commit_scope(
 
 
 def escalate_effort(current_effort: str | None, profile: ModelProfile | None = None) -> str:
-    """Bump effort by at most one step up to `high`, strictly respecting profile.max_effort_ceiling."""
+    """Bump effort by at most one step up to `high`, strictly clamping ALL efforts (including xhigh/max) to ceiling."""
     cur = str(current_effort or "medium").strip().lower()
-    if cur not in EFFORT_LADDER:
-        # Already above high (e.g. xhigh/max) -> preserve without auto-bumping higher
-        return cur
-    idx = EFFORT_LADDER.index(cur)
-    target = EFFORT_LADDER[min(idx + 1, len(EFFORT_LADDER) - 1)]
+    if cur in EFFORT_LADDER:
+        idx = EFFORT_LADDER.index(cur)
+        target = EFFORT_LADDER[min(idx + 1, len(EFFORT_LADDER) - 1)]
+    else:
+        # Historical xhigh/max: preserve unless ceiling forces clamping downward
+        idx = len(EFFORT_LADDER) - 1
+        target = cur
+
     if profile is not None and profile.supported_efforts:
         supported = [e.strip().lower() for e in profile.supported_efforts]
         ceiling = (profile.max_effort_ceiling or supported[-1]).strip().lower()
@@ -147,10 +150,12 @@ def escalate_effort(current_effort: str | None, profile: ModelProfile | None = N
         allowed = [e for e in supported if effort_rank(e) <= ceiling_rk] or [supported[0]]
         if target in allowed:
             return target
+        if effort_rank(target) > ceiling_rk:
+            return max(allowed, key=effort_rank)
         for cand in EFFORT_LADDER[idx:]:
             if cand in allowed:
                 return cand
-        return cur if cur in allowed else allowed[-1]
+        return cur if cur in allowed else max(allowed, key=effort_rank)
     return target
 
 
