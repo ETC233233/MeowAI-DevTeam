@@ -889,6 +889,14 @@ def build_v1_engine_routes(
                 sandbox_bg = "workspace-write" if has_isolated_write_ws else "read-only"
                 timeout_bg = 600.0 if has_isolated_write_ws else 300.0
 
+                def _submit_codex_worktree() -> str:
+                    if not has_isolated_write_ws:
+                        raise WorktreeError("WORKTREE_REQUIRED", "Codex submission requires a managed worktree")
+                    engine.require_codex_write_submission(task_id=tid_bg, attempt_id=aid_bg, dispatch_id=did_bg)
+                    return orchestrator.worktree_manager.submit_attempt_worktree(
+                        repo_path=wt_info["repo_path"], worktree_path=wt_bg, base_sha=wt_info["base_sha"],
+                    )
+
                 async def _run_codex_background() -> None:
                     try:
                         codex_res = await asyncio.to_thread(
@@ -948,17 +956,13 @@ def build_v1_engine_routes(
                                 )
                             else:
                                 try:
-                                    if not has_isolated_write_ws:
-                                        raise WorktreeError("WORKTREE_REQUIRED", "Codex submission requires a managed worktree")
-                                    sha = await asyncio.to_thread(
-                                        orchestrator.worktree_manager.submit_attempt_worktree,
-                                        repo_path=wt_info["repo_path"], worktree_path=wt_bg,
-                                        base_sha=wt_info["base_sha"],
-                                    )
+                                    sha = await asyncio.to_thread(_submit_codex_worktree)
                                     submitted = engine.receive_client_report(
                                         **report_scope, event_type="SUBMITTED", commit_sha=sha, payload=completion,
                                     )
                                 except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+                                    if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
+                                        return
                                     engine.receive_client_report(
                                         **report_scope, event_type="FAILED",
                                         payload={**completion, "reason": str(exc)[:500]},
@@ -1286,6 +1290,8 @@ def build_v1_engine_routes(
                         if outcome == "COMPLETED":
                             stop_ev = (codex_res.get("stop_confirmation") or {}).get("evidence_ref") or f"codex-exit://{aid_bg}"
                             try:
+                                if codex_res.get("final_message_truncated"):
+                                    raise ValueError("Codex QA final message was truncated")
                                 verdict = parse_codex_qa_verdict(str(codex_res.get("final_message") or ""), target_sha)
                                 passed = verdict["verdict"] == "PASS"
                                 engine.receive_client_report(

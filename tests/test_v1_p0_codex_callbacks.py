@@ -1,14 +1,23 @@
 """P0-1 tests: AC-01 Codex worktree auto-commit/SUBMITTED + AC-02 structured QA verdict."""
 from __future__ import annotations
 
+import asyncio
+import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
+from starlette.applications import Starlette
+
+from meowteam.v1.codex_adapter import CodexCliAdapter, CodexWakeStore
 from meowteam.v1.engine import EngineError, V1ControlEngine
-from meowteam.v1.hub_routes import parse_codex_qa_verdict
+from meowteam.v1.hub_routes import build_v1_engine_routes, parse_codex_qa_verdict
+from meowteam.v1.orchestrator import V1Orchestrator
 from meowteam.v1.profiles import default_model_profiles
 from meowteam.v1.verifier import LocalDeterministicVerifier
 from meowteam.v1.worktree import WorktreeError, WorktreeManager
@@ -59,15 +68,17 @@ class P0CodexCallbacksTests(unittest.TestCase):
             timeout_seconds=30.0,
         )
 
-    def _produce_verified_candidate(self) -> tuple[str, str, str]:
-        task = self.engine.create_task(
+    def _write_task(self) -> dict:
+        return self.engine.create_task(
             actor="leader",
             objective="Add multiply to calc.py",
             repo_ref="demo-repo",
             base_sha=self.base_sha,
             verify_cmd_id="test_calc",
         )
-        tid = task["task_id"]
+
+    def _produce_verified_candidate(self, *, verify: bool = True) -> tuple[str, str, str]:
+        tid = self._write_task()["task_id"]
         disp = self.engine.dispatch_attempt(
             actor="leader",
             task_id=tid,
@@ -95,6 +106,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
         sha = self.wt_mgr.submit_attempt_worktree(
             repo_path=self.repo, worktree_path=wt.worktree_path, base_sha=self.base_sha
         )
+        self._record_codex_evidence(tid, aid, "p01-impl-01", "gpt-6.2-sol", "medium")
         self.engine.receive_client_report(
             task_id=tid,
             attempt_id=aid,
@@ -105,16 +117,17 @@ class P0CodexCallbacksTests(unittest.TestCase):
             payload={"execution_status": "submitted"},
             source="codex_cli_adapter",
         )
-        ver = self.verifier.verify_and_record(
-            engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid
-        )
-        self.assertEqual(ver["verification"].exit_code, 0)
+        if verify:
+            ver = self.verifier.verify_and_record(
+                engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid
+            )
+            self.assertEqual(ver["verification"].exit_code, 0)
         return tid, aid, sha
 
-    def _record_codex_qa_evidence(self, tid: str, qa_aid: str, dispatch_id: str, model: str, effort: str) -> None:
+    def _record_codex_evidence(self, tid: str, aid: str, dispatch_id: str, model: str, effort: str) -> None:
         self.engine.record_attempt_param_evidence(
             task_id=tid,
-            attempt_id=qa_aid,
+            attempt_id=aid,
             dispatch_id=dispatch_id,
             observed_model=model,
             observed_effort=effort,
@@ -124,15 +137,73 @@ class P0CodexCallbacksTests(unittest.TestCase):
         cred = self.engine.issue_runner_stop_credential(
             adapter_id="codex_cli_adapter",
             task_id=tid,
-            attempt_id=qa_aid,
+            attempt_id=aid,
             dispatch_id=dispatch_id,
         )
         self.engine.record_attempt_stop_confirmation(
-            attempt_id=qa_aid,
+            attempt_id=aid,
             dispatch_id=dispatch_id,
             client_state="STOPPED",
             evidence_ref="codex-exit://qa-01",
             adapter_token=cred["adapter_token"],
+        )
+
+    def _dispatch_callback(
+        self, *, tid, observed_model, effort, final_message, qa_sha=None, before_exit=None, dispatch_suffix="",
+    ):
+        sessions = self.root / "codex-sessions" / tid
+        sessions.mkdir(parents=True, exist_ok=True)
+        thread_id = "01999999-aaaa-bbbb-cccc-000000000001"
+
+        def runner(cmd, *, cwd, **kwargs):
+            if qa_sha is None:
+                (Path(cwd) / "callback-change.txt").write_text("candidate change", encoding="utf-8")
+            if observed_model:
+                (sessions / f"rollout-{thread_id}.jsonl").write_text(json.dumps({
+                    "type": "turn_context", "payload": {"model": observed_model, "effort": effort},
+                }), encoding="utf-8")
+            if before_exit:
+                before_exit(self.engine.get_task(tid)["active_attempt_id"])
+            events = [
+                {"type": "thread.started", "thread_id": thread_id},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": final_message}},
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(map(json.dumps, events)), stderr="")
+
+        adapter = CodexCliAdapter(
+            engine=self.engine, state_store=CodexWakeStore(self.root / "wake.sqlite3"),
+            codex_exe=self.root / "fixture-codex", sessions_dir=sessions, runner=runner,
+        )
+        orchestrator = V1Orchestrator(
+            self.engine, worktrees_root=self.wt_root, evidence_root=self.ev_root,
+            repo_paths={"demo-repo": self.repo},
+            allowed_commands={"test_calc": (sys.executable, "-m", "unittest", "test_calc.py")},
+        )
+        app = Starlette(routes=build_v1_engine_routes(
+            self.engine, resolve_auth=lambda _: ("fixture", None), owner_only=lambda *_: None,
+            idem_regex=re.compile(r"[\w-]+"), orchestrator=orchestrator, codex_adapter=adapter,
+        ))
+        body = {"task_id": tid, "effort": effort, "client_entrypoint": "codex_cli_exec"}
+        route = "/api/v1/engine/dispatch"
+        if qa_sha:
+            route = "/api/v1/engine/qa/dispatch"
+            body.update(model="gpt-6.3-astra", target_commit_sha=qa_sha)
+        else:
+            body["model"] = "gpt-6.2-sol"
+
+        async def dispatch_and_wait():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                res = await client.post(route, headers={"Idempotency-Key": f"callback-{tid}{dispatch_suffix}"}, json=body)
+                self.assertEqual(res.status_code, 201, res.text)
+                await asyncio.gather(*app.state.codex_bg_tasks)
+                return res.json()["attempt"]["attempt_id"]
+
+        return self.engine.get_attempt(asyncio.run(dispatch_and_wait()))
+
+    def _cancel(self, att):
+        self.engine.request_cancel(
+            actor="owner", task_id=att["task_id"], attempt_id=att["attempt_id"],
+            dispatch_id=att["dispatch_id"], reason="fixture cancellation",
         )
 
     def test_parse_codex_qa_verdict_strict_pass_fail_and_rejects_malformed(self) -> None:
@@ -190,9 +261,9 @@ class P0CodexCallbacksTests(unittest.TestCase):
             repo_path=self.repo, task_id=tid, attempt_id=qa_aid, base_sha=sha
         )
         self.engine.set_attempt_workspace(
-            attempt_id=qa_aid, dispatch_id="p01-qa-pass-01", workspace_path=str(wt_qa.worktree_path)
+            attempt_id=qa_aid, dispatch_id="p01-qa-pass-01", workspace_path=str(wt_qa.worktree_path), base_sha=sha,
         )
-        self._record_codex_qa_evidence(tid, qa_aid, "p01-qa-pass-01", "gpt-6.3-astra", "high")
+        self._record_codex_evidence(tid, qa_aid, "p01-qa-pass-01", "gpt-6.3-astra", "high")
 
         res = self.engine.receive_client_report(
             task_id=tid,
@@ -226,9 +297,9 @@ class P0CodexCallbacksTests(unittest.TestCase):
             repo_path=self.repo, task_id=tid, attempt_id=qa_aid, base_sha=sha
         )
         self.engine.set_attempt_workspace(
-            attempt_id=qa_aid, dispatch_id="p01-qa-fail-01", workspace_path=str(wt_qa.worktree_path)
+            attempt_id=qa_aid, dispatch_id="p01-qa-fail-01", workspace_path=str(wt_qa.worktree_path), base_sha=sha,
         )
-        self._record_codex_qa_evidence(tid, qa_aid, "p01-qa-fail-01", "gpt-6.3-astra", "high")
+        self._record_codex_evidence(tid, qa_aid, "p01-qa-fail-01", "gpt-6.3-astra", "high")
 
         res = self.engine.receive_client_report(
             task_id=tid,
@@ -282,7 +353,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
             repo_path=self.repo, task_id=tid, attempt_id=qa_aid, base_sha=sha
         )
         self.engine.set_attempt_workspace(
-            attempt_id=qa_aid, dispatch_id="p01-qa-guard-01", workspace_path=str(wt_qa.worktree_path)
+            attempt_id=qa_aid, dispatch_id="p01-qa-guard-01", workspace_path=str(wt_qa.worktree_path), base_sha=sha,
         )
 
         # Missing param evidence -> QA_EVIDENCE_PENDING
@@ -301,7 +372,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
         self.assertEqual(ev_ctx.exception.code, "QA_EVIDENCE_PENDING")
 
         # Dirty worktree even with valid evidence -> QA_CHECKOUT_MISMATCH
-        self._record_codex_qa_evidence(tid, qa_aid, "p01-qa-guard-01", "gpt-6.3-astra", "high")
+        self._record_codex_evidence(tid, qa_aid, "p01-qa-guard-01", "gpt-6.3-astra", "high")
         (wt_qa.worktree_path / "stray.txt").write_text("dirty", encoding="utf-8")
         with self.assertRaises(EngineError) as dirty_ctx:
             self.engine.receive_client_report(
@@ -316,6 +387,179 @@ class P0CodexCallbacksTests(unittest.TestCase):
                 worktree_manager=self.wt_mgr,
             )
         self.assertEqual(dirty_ctx.exception.code, "QA_CHECKOUT_MISMATCH")
+
+    def test_write_callback_requires_matched_execution_before_git_submission(self) -> None:
+        for observed_model, expected in ((None, "UNKNOWN"), ("gpt-6.3-astra", "MISMATCH")):
+            with self.subTest(status=expected):
+                tid = self._write_task()["task_id"]
+                att = self._dispatch_callback(tid=tid, observed_model=observed_model, effort="medium", final_message="done")
+                self.assertEqual(att["param_verification_status"], expected)
+                self.assertEqual(att["status"], "FAILED")
+                self.assertIsNone(att["commit_sha"])
+                self.assertEqual(_git(Path(att["workspace_path"]), "rev-parse", "HEAD"), self.base_sha)
+
+        tid = self._write_task()["task_id"]
+        att = self._dispatch_callback(tid=tid, observed_model="gpt-6.2-sol", effort="medium", final_message="done")
+        self.assertEqual(att["status"], "VERIFIED")
+        self.assertNotEqual(att["commit_sha"], self.base_sha)
+
+    def test_submit_transaction_requires_trusted_execution_evidence(self) -> None:
+        tid = self._write_task()["task_id"]
+        att = self.engine.dispatch_attempt(
+            actor="leader", task_id=tid, dispatch_id="unverified-write",
+            model="gpt-6.2-sol", effort="medium", client_entrypoint="codex_cli_exec",
+        )["attempt"]
+        with self.assertRaises(EngineError) as ctx:
+            self.engine.receive_client_report(
+                task_id=tid, attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                report_id="unverified", event_type="SUBMITTED", commit_sha=self.base_sha,
+                payload={"param_verification_status": "MATCHED", "observed_model": "gpt-6.2-sol"},
+                source="codex_cli_adapter",
+            )
+        self.assertEqual(ctx.exception.code, "EXECUTOR_EVIDENCE_MISMATCH")
+
+    def test_qa_rejects_legacy_candidates_with_untrusted_or_same_actual_executor(self) -> None:
+        tid, aid, sha = self._produce_verified_candidate()
+        for index, (observed, expected) in enumerate((
+            (None, "EXECUTOR_EVIDENCE_MISMATCH"),
+            ("gpt-6-luna", "EXECUTOR_EVIDENCE_MISMATCH"),
+            ("gpt-6.3-astra", "SELF_REVIEW_FORBIDDEN"),
+        )):
+            with self.subTest(observed=observed):
+                self.engine.record_attempt_param_evidence(
+                    attempt_id=aid, dispatch_id="p01-impl-01", observed_model=observed, observed_effort="medium",
+                    source="codex_cli_adapter",
+                )
+                att = self._dispatch_callback(
+                    tid=tid, observed_model="gpt-6.3-astra", effort="high", qa_sha=sha,
+                    final_message=f'```json\n{{"verdict":"PASS","checked_sha":"{sha}","findings":[]}}\n```',
+                    dispatch_suffix=str(index),
+                )
+                self.assertEqual(att["status"], "CANCELLED")
+                self.assertIn(expected, att["failure_reason"])
+                self.assertFalse(self.engine.review_constraints(self.engine.get_task(tid))["passed"])
+
+    def test_worktree_checks_backlink_and_repository_identity(self) -> None:
+        checkout = self.wt_mgr.prepare_attempt_worktree(
+            repo_path=self.repo, task_id="task", attempt_id="allocated", base_sha=self.base_sha,
+        ).worktree_path
+        repo_git_dir = str(self.repo.resolve() / ".git")
+        self.assertTrue(self.wt_mgr.review_matches(str(checkout), self.base_sha, repo_git_dir=repo_git_dir))
+        other_repo = self.root / "other-repo"
+        _git(self.root, "clone", str(self.repo), str(other_repo))
+        self.assertFalse(self.wt_mgr.review_matches(str(checkout), self.base_sha, repo_git_dir=str(other_repo / ".git")))
+        with self.assertRaises(WorktreeError) as wrong_repo:
+            self.wt_mgr.submit_attempt_worktree(repo_path=other_repo, worktree_path=checkout, base_sha=self.base_sha)
+        self.assertEqual(wrong_repo.exception.code, "WORKTREE_IDENTITY_MISMATCH")
+
+        admin = Path(_git(checkout, "rev-parse", "--absolute-git-dir"))
+        backlink = admin / "gitdir"
+        backlink.write_text(str(self.repo / ".git") + "\n", encoding="utf-8")
+        self.assertFalse(self.wt_mgr.review_matches(str(checkout), self.base_sha, repo_git_dir=repo_git_dir))
+        (checkout / "change.txt").write_text("candidate change", encoding="utf-8")
+        with self.assertRaises(WorktreeError) as wrong_path:
+            self.wt_mgr.submit_attempt_worktree(repo_path=self.repo, worktree_path=checkout, base_sha=self.base_sha)
+        self.assertEqual(wrong_path.exception.code, "WORKTREE_IDENTITY_MISMATCH")
+        self.assertEqual(_git(self.repo, "rev-parse", "main"), self.base_sha)
+
+    def test_qa_checkout_is_bound_to_the_allocated_attempt(self) -> None:
+        tid, _, sha = self._produce_verified_candidate()
+
+        def replace_workspace(aid):
+            spare = WorktreeManager(self.wt_root / "attempts").prepare_attempt_worktree(
+                repo_path=self.repo, task_id=tid, attempt_id="spare", base_sha=sha,
+            )
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET workspace_path=? WHERE attempt_id=?", (str(spare.worktree_path), aid))
+
+        att = self._dispatch_callback(
+            tid=tid, observed_model="gpt-6.3-astra", effort="high", qa_sha=sha, before_exit=replace_workspace,
+            final_message=f'```json\n{{"verdict":"PASS","checked_sha":"{sha}","findings":[]}}\n```',
+        )
+        self.assertEqual(att["status"], "CANCELLED")
+        self.assertIn("QA_CHECKOUT_MISMATCH", att["failure_reason"])
+
+    def test_oversized_conflicting_qa_message_pauses_without_parsing(self) -> None:
+        tid, _, sha = self._produce_verified_candidate()
+        passed = f'\n```json\n{{"verdict":"PASS","checked_sha":"{sha}","findings":[]}}\n```'
+        failed = f'\n```json\n{{"verdict":"FAIL","checked_sha":"{sha}","findings":["regression"]}}\n```'
+        message = "x" * (12000 - len(passed)) + passed + failed
+        self.assertGreater(len(message), 12000)
+        self.assertEqual(parse_codex_qa_verdict(message[:12000], sha)["verdict"], "PASS")
+        with self.assertRaises(ValueError):
+            parse_codex_qa_verdict(message, sha)
+
+        with patch("meowteam.v1.hub_routes.parse_codex_qa_verdict") as parse:
+            att = self._dispatch_callback(
+                tid=tid, observed_model="gpt-6.3-astra", effort="high", qa_sha=sha, final_message=message,
+            )
+        parse.assert_not_called()
+        self.assertEqual(att["status"], "CANCELLED")
+        self.assertIn("truncated", att["failure_reason"])
+        self.assertFalse(self.engine.review_constraints(self.engine.get_task(tid))["passed"])
+
+        att = self._dispatch_callback(
+            tid=tid, observed_model="gpt-6.3-astra", effort="high", qa_sha=sha,
+            final_message=message[:12000], dispatch_suffix="-boundary",
+        )
+        self.assertEqual(att["status"], "VERIFIED")
+        self.assertTrue(self.engine.review_constraints(self.engine.get_task(tid))["passed"])
+
+    def test_write_callback_rechecks_cancellation_and_lease_before_git_submission(self) -> None:
+        def expire(aid):
+            with self.engine._tx() as conn:
+                conn.execute("UPDATE attempts SET lease_expires_at=? WHERE attempt_id=?", (self.engine._now(), aid))
+
+        for update in (lambda aid: self._cancel(self.engine.get_attempt(aid)), expire):
+            tid = self._write_task()["task_id"]
+            with patch.object(WorktreeManager, "submit_attempt_worktree", autospec=True) as submit:
+                att = self._dispatch_callback(
+                    tid=tid, observed_model="gpt-6.2-sol", effort="medium", final_message="done", before_exit=update,
+                )
+            submit.assert_not_called()
+            self.assertIsNone(att["commit_sha"])
+            self.assertEqual(att["status"], "DISPATCHING")
+            self.assertIsNone(self.engine.get_task(tid)["verified_attempt_id"])
+            self.engine.fail_attempt(
+                attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"], reason="fixture cleanup", source="test",
+            )
+
+    def test_transaction_rejects_cancellation_or_expiry_after_preflight(self) -> None:
+        for cancelled in (True, False):
+            with self.subTest(cancelled=cancelled):
+                tid = self._write_task()["task_id"]
+                att = self.engine.dispatch_attempt(
+                    actor="leader", task_id=tid, dispatch_id=f"racing-submit-{cancelled}",
+                    model="gpt-6.2-sol", effort="medium", client_entrypoint="codex_cli_exec",
+                )["attempt"]
+                ids = dict(task_id=tid, attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"])
+                self._record_codex_evidence(tid, att["attempt_id"], att["dispatch_id"], "gpt-6.2-sol", "medium")
+                self.engine.require_codex_write_submission(**ids)
+                if cancelled:
+                    self._cancel(att)
+                else:
+                    with self.engine._tx() as conn:
+                        conn.execute("UPDATE attempts SET lease_expires_at=? WHERE attempt_id=?",
+                                     (self.engine._now(), att["attempt_id"]))
+                with self.assertRaises(EngineError) as ctx:
+                    self.engine.receive_client_report(
+                        **ids, report_id="late-submit", event_type="SUBMITTED", commit_sha=self.base_sha,
+                        source="codex_cli_adapter",
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_STATE")
+                self.assertIsNone(self.engine.get_attempt(att["attempt_id"])["commit_sha"])
+                self.engine.fail_attempt(
+                    attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"], reason="fixture cleanup", source="test",
+                )
+
+    def test_cancel_between_submission_and_verification_blocks_verified(self) -> None:
+        tid, aid, _ = self._produce_verified_candidate(verify=False)
+        self._cancel(self.engine.get_attempt(aid))
+        with self.assertRaises(EngineError) as ctx:
+            self.verifier.verify_and_record(engine=self.engine, repo_path=self.repo, task_id=tid, attempt_id=aid)
+        self.assertEqual(ctx.exception.code, "INVALID_STATE")
+        self.assertEqual(self.engine.get_attempt(aid)["status"], "SUBMITTED")
+        self.assertIsNone(self.engine.get_task(tid)["verified_attempt_id"])
 
 
 if __name__ == "__main__":

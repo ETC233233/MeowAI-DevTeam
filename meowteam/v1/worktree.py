@@ -157,16 +157,46 @@ class WorktreeManager:
                 clean=clean,
             )
 
-    def review_matches(self, worktree_path: str | None, sha: str) -> bool:
+    @staticmethod
+    def _linked_admin_dir(path: Path, *, common: Path | None = None) -> Path:
+        """Read both sides of the linked checkout's Git registration."""
+        git_file = path / ".git"
+        if git_file.resolve(strict=True) != git_file or not git_file.is_file():
+            raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "expected a linked worktree gitfile")
+        prefix, _, location = git_file.read_text(encoding="utf-8").strip().partition(": ")
+        if prefix != "gitdir" or not location:
+            raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "invalid worktree gitfile")
+        admin = (path / location).resolve(strict=True)
+        if admin.parent.name != "worktrees" or (common is not None and admin.parent != common / "worktrees"):
+            raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "Git registration is outside the expected repository")
+        gitdir = admin / "gitdir"
+        if not gitdir.is_file() or gitdir.resolve(strict=True) != gitdir:
+            raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "invalid Git registration backlink")
+        backlink = gitdir.read_text(encoding="utf-8").rstrip("\r\n")
+        if (not backlink or Path(os.path.abspath(admin / backlink)) != git_file
+                or (admin / backlink).resolve(strict=True) != git_file):
+            raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "Git registration points to another checkout")
+        return admin
+
+    @classmethod
+    def prepared_repository(cls, worktree_path: str) -> str | None:
+        """Capture the common Git directory at checkout allocation, before the runner starts."""
+        try:
+            return str(cls._linked_admin_dir(Path(worktree_path)).parent.parent)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def review_matches(self, worktree_path: str | None, sha: str, *, repo_git_dir: str) -> bool:
         """Confirm the assigned QA checkout has not drifted since preparation."""
         if not worktree_path:
             return False
         try:
             path = Path(worktree_path).resolve(strict=True)
             return (path == Path(worktree_path) and self.root in path.parents
+                    and self._is_detached_checkout(Path(repo_git_dir), path)
                     and self._run_git(path, "rev-parse", "HEAD").stdout.strip() == sha
                     and not self._run_git(path, "--no-optional-locks", "status", "--porcelain").stdout.strip())
-        except (OSError, WorktreeError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             return False
 
     def submit_attempt_worktree(
@@ -181,8 +211,9 @@ class WorktreeManager:
         assigned = Path(worktree_path)
         with self._lock:
             wt = assigned.resolve(strict=True)
+            common = Path(self._run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()).resolve()
             if (wt != assigned or wt == repo or self.root not in wt.parents
-                    or not (wt / ".git").is_file() or not self._is_detached_checkout(repo, wt)):
+                    or not self._is_detached_checkout(common, wt)):
                 raise WorktreeError("WORKTREE_IDENTITY_MISMATCH", "expected a managed detached worktree")
 
             base = self.resolve_commit(repo, base_sha)
@@ -214,14 +245,16 @@ class WorktreeManager:
                 raise WorktreeError("DIRTY_WORKTREE", "candidate checkout still has uncommitted changes")
             return candidate.commit_sha
 
-    def _is_detached_checkout(self, repo: Path, wt: Path) -> bool:
-        repo_git = self._run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    def _is_detached_checkout(self, common: Path, wt: Path) -> bool:
+        try:
+            admin = self._linked_admin_dir(wt, common=common)
+        except (OSError, ValueError, RuntimeError):
+            return False
         wt_git = self._run_git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         top = self._run_git(wt, "rev-parse", "--show-toplevel").stdout.strip()
         git_dir = Path(self._run_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()).resolve()
-        common = Path(repo_git).resolve()
         return (Path(wt_git).resolve() == common and Path(top).resolve() == wt
-                and git_dir.parent == common / "worktrees"
+                and git_dir == admin
                 and self._run_git(wt, "symbolic-ref", "-q", "HEAD", check=False).returncode == 1)
 
     def inspect_candidate_commit(

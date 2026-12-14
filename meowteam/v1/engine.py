@@ -26,6 +26,7 @@ from .handoff import (
     assert_no_private_thought_fields,
     build_handoff_packet,
     evaluate_param_verification,
+    normalize_observed_model_family,
 )
 from .migrations import apply_migrations
 from .profiles import DSH_EXECUTION_PROVIDER, ModelProfilesRegistry, apply_model_toggles, load_model_profiles
@@ -35,6 +36,7 @@ from .qa_evidence import (
     parse_observed_antigravity_model,
 )
 from .quota_collector import read_and_validate_pool_snapshot
+from .worktree import WorktreeManager
 
 ACTIVE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED")
 TERMINAL_ATTEMPT_STATUSES = ("VERIFIED", "FAILED", "CANCELLED")
@@ -1556,6 +1558,7 @@ class V1ControlEngine:
     ) -> dict[str, Any]:
         """Persist the isolated detached Worktree path onto an active attempt and emit audit event."""
         clean_path = _clean_text(workspace_path, "workspace_path", max_len=500)
+        repo_git_dir = WorktreeManager.prepared_repository(clean_path) if source == "worktree_manager" else None
         now_iso = self._now_iso()
         with self._tx() as conn:
             att = conn.execute(
@@ -1575,7 +1578,7 @@ class V1ControlEngine:
                 task_id=att["task_id"],
                 attempt_id=attempt_id,
                 dispatch_id=dispatch_id,
-                payload_summary={"workspace_path": clean_path, "base_sha": base_sha},
+                payload_summary={"workspace_path": clean_path, "base_sha": base_sha, "repo_git_dir": repo_git_dir},
             )
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
         return self._attempt_dict(updated)
@@ -1792,6 +1795,45 @@ class V1ControlEngine:
 
     # ------------------------------------------------- Client Reports (Max SUBMITTED)
 
+    @staticmethod
+    def _matched_codex_params(conn, att) -> bool:
+        evidence = conn.execute(
+            "SELECT source,payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type='attempt.params_verified' ORDER BY seq DESC LIMIT 1",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        if (att["param_verification_status"] != "MATCHED" or not evidence
+                or evidence["source"] != "codex_cli_adapter"):
+            return False
+        params = json.loads(evidence["payload_summary"])
+        return (params.get("status") == "MATCHED" and params.get("observed_model") == att["observed_model"]
+                and att["observed_model"] not in (None, "", "UNKNOWN"))
+
+    def require_codex_write_submission(self, *, task_id: str, attempt_id: str, dispatch_id: str) -> None:
+        """Check the managed execution before the host stages or commits its changes."""
+        with self._lock:
+            att = self._conn.execute(
+                "SELECT * FROM attempts WHERE task_id=? AND attempt_id=? AND dispatch_id=?",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone()
+            if (not att or att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING")
+                    or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()):
+                raise EngineError(409, "INVALID_STATE", "cancelled, expired or inactive execution cannot submit")
+            if not self._matched_codex_params(self._conn, att):
+                raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex submission requires matched execution parameters")
+
+    @staticmethod
+    def _review_checkout_matches(conn, att, sha, worktree_manager) -> bool:
+        prepared = conn.execute(
+            "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type='attempt.worktree_prepared' AND source='worktree_manager' ORDER BY seq DESC LIMIT 1",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        checkout = json.loads(prepared["payload_summary"]) if prepared else {}
+        return bool(worktree_manager and checkout.get("repo_git_dir")
+                    and checkout.get("workspace_path") == att["workspace_path"] and checkout.get("base_sha") == sha
+                    and worktree_manager.review_matches(att["workspace_path"], sha, repo_git_dir=checkout["repo_git_dir"]))
+
     def _verify_codex_qa_report(
         self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
     ) -> dict[str, Any]:
@@ -1799,36 +1841,38 @@ class V1ControlEngine:
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed Codex CLI")
         if candidate and candidate["model_id"] == att["model_id"]:
             raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer must differ from the original executor")
-        if not candidate or candidate["active_attempt_id"] != att["attempt_id"] or att["cancel_requested"]:
+        if (not candidate or candidate["active_attempt_id"] != att["attempt_id"] or att["cancel_requested"]
+                or (att["lease_expires_at"] or 0) <= self._now()):
             raise EngineError(409, "INVALID_STATE", "managed Codex QA requires the active review of a verified candidate")
         if not re.fullmatch(r"[0-9a-f]{40}", reported_sha) or not (
             candidate["verified_commit_sha"] == reported_sha == expected_sha == body.get("checked_sha")
         ):
             raise EngineError(409, "QA_SHA_MISMATCH", "managed Codex QA must review the current verified SHA")
         events = conn.execute(
-            "SELECT event_type,source,payload_summary FROM events "
+            "SELECT event_type,source FROM events "
             "WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
-            "AND event_type IN ('qa.dispatched','attempt.params_verified','attempt.stop_confirmed') ORDER BY seq",
+            "AND event_type IN ('qa.dispatched','attempt.stop_confirmed')",
             (att["task_id"], att["attempt_id"], att["dispatch_id"]),
         ).fetchall()
         if not any(event["event_type"] == "qa.dispatched" for event in events):
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "managed Codex QA requires a QA dispatch")
-        runner_events = {
-            event["event_type"]: event
-            for event in events if event["source"] == "codex_cli_adapter"
-        }
-        params = runner_events.get("attempt.params_verified")
-        if (att["param_verification_status"] != "MATCHED" or not params
-                or json.loads(params["payload_summary"]).get("status") != "MATCHED"
-                or "attempt.stop_confirmed" not in runner_events):
+        stopped = any(event["event_type"] == "attempt.stop_confirmed" and event["source"] == "codex_cli_adapter"
+                      for event in events)
+        if not self._matched_codex_params(conn, att) or not stopped:
             raise EngineError(409, "QA_EVIDENCE_PENDING", "managed Codex QA requires matched parameters and confirmed exit")
+        executor_model = normalize_observed_model_family(candidate["observed_model"])
+        if executor_model == normalize_observed_model_family(att["observed_model"]):
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
+        if (candidate["param_verification_status"] != "MATCHED" or executor_model == "UNKNOWN"
+                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))):
+            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex QA requires matched original execution parameters")
         findings = body.get("findings")
         if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
                 or any(not isinstance(item, str) or not item.strip() for item in findings)
                 or (event_type == "QA_FAILED" and (not findings or body.get("failure_kind") != "candidate"))):
             raise EngineError(409, "QA_INCONCLUSIVE", "managed Codex QA requires a structured verdict and candidate findings")
-        if (att["workspace_path"] or candidate["repo_ref"]) and (
-            not worktree_manager or not worktree_manager.review_matches(att["workspace_path"], reported_sha)
+        if (att["workspace_path"] or candidate["repo_ref"]) and not self._review_checkout_matches(
+            conn, att, reported_sha, worktree_manager,
         ):
             raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed Codex QA requires a clean checkout of the verified SHA")
         return {
@@ -1925,7 +1969,11 @@ class V1ControlEngine:
                         reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "read-only QA cannot submit a candidate")
                     elif ev_type == "SUBMITTED":
                         sha = _clean_text(commit_sha, "commit_sha", required=False, max_len=64)
-                        if not sha:
+                        if att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now():
+                            reject_info = (409, "INVALID_STATE", "cancelled or expired execution cannot submit")
+                        elif (source == "codex_cli_adapter" or att["client_entrypoint"] == "codex_cli_exec") and not self._matched_codex_params(conn, att):
+                            reject_info = (409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex submission requires matched execution parameters")
+                        elif not sha:
                             reject_info = (422, "INVALID_REQUEST", "SUBMITTED report requires commit_sha")
                         elif (writer or source == "codex_cli_adapter") and (
                             not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
@@ -2003,7 +2051,7 @@ class V1ControlEngine:
                                     else None
                                 )
                                 candidate = conn.execute(
-                                    "SELECT t.active_attempt_id,t.verified_commit_sha,t.repo_ref,a.attempt_id,a.model_id,"
+                                    "SELECT t.active_attempt_id,t.verified_commit_sha,t.repo_ref,a.*,"
                                     "s.external_session_ref FROM tasks t JOIN attempts a ON a.attempt_id=t.verified_attempt_id "
                                     "LEFT JOIN sessions s ON s.session_id=a.session_id WHERE t.task_id=?", (task_id,),
                                 ).fetchone()
@@ -2054,8 +2102,7 @@ class V1ControlEngine:
                                         or not any(isinstance(x, str) and x.strip() for x in body["findings"])))
                                 ):
                                     reject_info = (409, "QA_INCONCLUSIVE", "需要明确的同 SHA 裁决；基础设施故障请回报 FAILED")
-                                elif candidate and (not worktree_manager or not worktree_manager.review_matches(
-                                        att["workspace_path"], reported_sha)):
+                                elif candidate and not self._review_checkout_matches(conn, att, reported_sha, worktree_manager):
                                     reject_info = (409, "QA_CHECKOUT_MISMATCH", "独立复核工作区必须干净且位于当前候选版本")
                                 elif srow is None or not str(srow["external_session_ref"] or "").strip():
                                     reject_info = (
@@ -2474,6 +2521,8 @@ class V1ControlEngine:
                 reject_info = (404, "NOT_FOUND", "task or attempt not found")
             elif att["status"] != "SUBMITTED":
                 reject_info = (409, "INVALID_STATE", f"attempt must be SUBMITTED before verification, got {att['status']}")
+            elif att["cancel_requested"]:
+                reject_info = (409, "INVALID_STATE", "cancelled execution cannot be verified")
             elif att["commit_sha"] != sha:
                 reject_info = (409, "SHA_MISMATCH", f"verifier SHA {sha} != submitted SHA {att['commit_sha']}")
             elif task["verify_cmd_id"] and task["verify_cmd_id"] != cmd_id:

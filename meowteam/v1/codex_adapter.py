@@ -33,6 +33,7 @@ from .engine import EngineError, V1ControlEngine
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{3,128}$")
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _LAUNCHABLE_ATTEMPT_STATUSES = ("QUEUED", "DISPATCHING")
+_FINAL_MESSAGE_LIMIT = 12000
 
 
 def _utc_now_iso() -> str:
@@ -727,7 +728,8 @@ class CodexCliAdapter:
             "entrypoint": entrypoint,
             "thread_id": observed_thread_id,
             "exit_code": proc.returncode,
-            "final_message": final_agent_message[:12000],
+            "final_message": final_agent_message[:_FINAL_MESSAGE_LIMIT],
+            "final_message_truncated": len(final_agent_message) > _FINAL_MESSAGE_LIMIT,
             "launch": rec,
             "param_evidence": ev,
             "param_verification": param_res["param_verification"],
