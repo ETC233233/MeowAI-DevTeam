@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 from pydantic import Field
@@ -618,15 +619,35 @@ def build_hub(
     def _scrypt_hash(pw: str, salt: bytes) -> str:
         return hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
 
+    def password_record() -> dict[str, Any]:
+        try:
+            record = json.loads(pw_file.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("password record is not a mapping")
+            return record
+        except (OSError, ValueError):
+            raise Problem(500, "本机密码文件损坏，请重新设置") from None
+
     async def password_status(r: Request):
-        return JSONResponse({"configured": pw_file.is_file()}, headers={"Cache-Control": "no-store"})
+        configured = pw_file.is_file()
+        owner_ready = configured and password_record().get("owner_confirmation") is not False
+        return JSONResponse({"configured": configured, "owner_ready": owner_ready,
+                             "setup_requires_owner": bool(owner_token)}, headers={"Cache-Control": "no-store"})
 
     async def password_setup(r: Request):
-        if pw_file.is_file():
-            raise Problem(409, "本机工作台密码已设置，请直接输入密码登录")
         body = await payload(r, PasswordLoginInput)
+        owner_setup = bool(owner_token and r.headers.get("authorization"))
+        if owner_setup:
+            owner_only(*resolve_auth(r))
+        if pw_file.is_file() and (
+            not owner_setup or password_record().get("owner_confirmation") is not False
+        ):
+            raise Problem(409, "本机工作台密码已设置，请直接输入密码登录")
         salt = secrets.token_bytes(16)
-        record = {"salt_hex": salt.hex(), "hash_hex": _scrypt_hash(body.password, salt), "created_at": int(time.time())}
+        record = {
+            "salt_hex": salt.hex(), "hash_hex": _scrypt_hash(body.password, salt),
+            "created_at": int(time.time()), "owner_confirmation": owner_setup,
+        }
         pw_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = pw_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(record), encoding="utf-8")
@@ -637,30 +658,34 @@ def build_hub(
         pw_rate["locked_until"] = 0.0
         return _issue_browser_leader_session()
 
-    async def password_login(r: Request):
+    def verify_workbench_password(password: str, *, owner_confirmation: bool = False) -> None:
         now = time.time()
         if pw_rate["locked_until"] > now:
             wait_s = int(pw_rate["locked_until"] - now) + 1
             raise Problem(429, f"密码错误次数过多，请 {wait_s} 秒后再试")
         if not pw_file.is_file():
             raise Problem(404, "尚未设置本机工作台密码，请先设置密码")
-        body = await payload(r, PasswordLoginInput)
+        rec = password_record()
+        if owner_confirmation and rec.get("owner_confirmation") is False:
+            raise Problem(403, "首次启用 Owner 密码确认需使用 Owner 令牌设置密码")
         try:
-            rec = json.loads(pw_file.read_text(encoding="utf-8"))
             salt = bytes.fromhex(str(rec["salt_hex"]))
             expected = str(rec["hash_hex"])
         except (OSError, ValueError, KeyError):
             raise Problem(500, "本机密码文件损坏，请重新设置") from None
-        supplied = _scrypt_hash(body.password, salt)
-        if not secrets.compare_digest(supplied, expected):
+        if not (6 <= len(password) <= 128 and secrets.compare_digest(_scrypt_hash(password, salt), expected)):
             pw_rate["fails"] += 1
             if pw_rate["fails"] >= 5:
                 pw_rate["locked_until"] = now + 60.0
                 pw_rate["fails"] = 0
                 raise Problem(429, "密码连续错误 5 次，已锁定 60 秒")
-            raise Problem(401, "密码错误")
+            raise Problem(403 if owner_confirmation else 401, "密码错误")
         pw_rate["fails"] = 0
         pw_rate["locked_until"] = 0.0
+
+    async def password_login(r: Request):
+        body = await payload(r, PasswordLoginInput)
+        verify_workbench_password(body.password)
         return _issue_browser_leader_session()
 
     async def session_info(r: Request):
@@ -853,12 +878,26 @@ def build_hub(
 
     def owner_only(bearer: str, sess: HubSession | None) -> None:
         if sess is not None:
-            raise Problem(403, "该操作仅限 Owner 令牌，禁止使用本机会话")
+            raise Problem(403, "该操作需要 Owner 二次确认")
         if not bearer:
             raise Problem(401, "需要 Owner 令牌")
         supplied = bearer.partition(" ")[2]
         if not owner_token or not secrets.compare_digest(supplied, owner_token):
             raise Problem(403, "需要已配置的有效 Owner 令牌")
+
+    def confirm_owner(r: Request) -> None:
+        password = r.headers.get("x-owner-password")
+        if owner_token and password is not None and not r.headers.get("authorization"):
+            if r.cookies.get(COOKIE_NAME):
+                resolve_auth(r)  # Preserve CSRF and expiration checks for browser sessions.
+            if r.headers.get("x-owner-password-encoding") == "percent-utf8":
+                try:
+                    password = unquote(password, encoding="utf-8", errors="strict")
+                except UnicodeError:
+                    password = ""
+            verify_workbench_password(password, owner_confirmation=True)
+            return
+        owner_only(*resolve_auth(r))
 
     async def budget_preflight(r: Request):
         _, sess = resolve_auth(r)
@@ -1088,6 +1127,7 @@ def build_hub(
         subscription_view=subscription_view,
         resolve_auth=resolve_auth,
         owner_only=owner_only,
+        confirm_owner=confirm_owner,
         idem_regex=IDEMPOTENCY_KEY,
         orchestrator=v1_orchestrator,
         deepseek_adapter=resolved_dsh_adapter,
@@ -1107,6 +1147,7 @@ def build_hub(
         },
         lifespan=lifespan,
         routes=[
+            Route("/health", lambda _: JSONResponse({"ok": True}), methods=["GET"]),
             Route("/", lambda _: FileResponse(STATIC / "workbench.html")),
             Route("/workbench.js", lambda _: FileResponse(STATIC / "workbench.js", media_type="text/javascript")),
             Route("/workbench.css", lambda _: FileResponse(STATIC / "workbench.css", media_type="text/css")),

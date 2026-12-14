@@ -58,8 +58,10 @@ main { padding-bottom:48px }
 #login-error:empty { display:none }
 #notice { position:sticky; top:10px; z-index:3; padding:12px 16px; border-radius:12px; margin-bottom:14px; box-shadow:0 4px 24px var(--shade) }
 #composer { margin-bottom:20px; padding:14px }
-.compose input { background:transparent; border-color:transparent; font-size:16px }
-.compose select { max-width:240px; background:var(--soft) }
+.compose { flex-wrap:wrap }
+.compose [name="objective"] { flex:2 1 280px; width:auto; font-size:16px }
+.compose [name="repo_ref"],.compose select { flex:1 1 160px; width:auto; background:var(--soft) }
+#options .grid { padding-top:6px }
 .grid,.workspace,.columns { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; align-items:start }
 .wide { grid-column:span 2 }
 .workspace { grid-template-columns:minmax(320px, .85fr) 1.5fr }
@@ -85,6 +87,20 @@ main { padding-bottom:48px }
 #summary { gap:7px }
 #summary h2 { font-size:20px; white-space:pre-wrap }
 #detail > details,#dispatch,#reports,#reports + div { border-top:1px solid var(--line); padding-top:15px }
+#pipeline { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:5px; margin:0 0 8px; padding:0; list-style:none; counter-reset:step }
+#pipeline li { padding:7px 3px; border-radius:8px; color:var(--muted); background:var(--soft); text-align:center; font-size:12px; counter-increment:step }
+#pipeline li::before { content:counter(step) " "; font-weight:700 }
+#pipeline .complete { color:var(--green); background:var(--mint) }
+#pipeline [aria-current="step"] { color:var(--accent); background:var(--tint); font-weight:700 }
+#release-attempt { display:flex; gap:8px; flex-wrap:wrap }
+#release-attempt:empty { display:none }
+.release,.release:hover:not(:disabled) { color:var(--red); background:var(--rose); border-color:var(--red) }
+#release-dialog { width:min(430px,92vw); padding:22px; color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:18px }
+#release-dialog::backdrop { background:#10121899 }
+.owner-credentials { display:grid; gap:8px }
+.owner-fallback summary { color:var(--muted); font-size:12px }
+.check { display:flex; align-items:center }
+.check input { width:auto; margin:0 }
 summary { font-weight:600 }
 details[open] > summary { margin-bottom:12px }
 #dispatch .grid { gap:10px }
@@ -120,9 +136,7 @@ progress::-webkit-progress-value { background:#7166e7; border-radius:6px }
   nav { order:3; width:100%; justify-content:space-between; overflow:auto }
   nav button { font-size:13px; padding:8px 5px }
   .heading { margin:14px 0 }
-  .compose { flex-wrap:wrap }
-  .compose input { flex:1 0 100% }
-  .compose select { flex:1; max-width:none }
+  .compose [name="objective"] { flex-basis:100% }
   .compose button { padding-inline:9px; font-size:13px }
   .workspace,.columns,#settings,#client-cards,.grid,#task-route { grid-template-columns:1fr }
   .wide { grid-column:auto }

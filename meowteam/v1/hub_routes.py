@@ -21,7 +21,7 @@ from starlette.routing import Route
 from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
-from .engine import EngineError, V1ControlEngine
+from .engine import ACTIVE_ATTEMPT_STATUSES, EngineError, V1ControlEngine
 from .worktree import WorktreeError
 from . import team_plan
 from .quota_collector import (
@@ -141,7 +141,8 @@ class V1ApproveMergeInput(StrictModel):
     attempt_id: str = Field(min_length=1, max_length=64)
     commit_sha: str = Field(min_length=1, max_length=64)
     evidence_ref: str = Field(min_length=1, max_length=500)
-    merged_sha: str = Field(min_length=1, max_length=64)
+    merged_sha: str = Field(default="", max_length=64)
+    execute_git_merge: bool = False
     reason: ShortText = "Owner approved merge"
 
 
@@ -161,6 +162,13 @@ class V1ReopenInput(V1ReasonInput):
 class V1ModelToggleInput(StrictModel):
     enabled: bool | None = None
     effort: str | None = Field(default=None, max_length=32)
+
+
+class V1AttemptCancelInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=500)
+    force_release: bool = False
 
 
 class V1ResolveReconcileInput(StrictModel):
@@ -328,12 +336,19 @@ def build_v1_engine_routes(
     resolve_auth: Callable[[Request], tuple[str, Any]],
     owner_only: Callable[[str, Any], None],
     idem_regex,
+    confirm_owner: Callable[[Request], None] | None = None,
     orchestrator=None,
     deepseek_key_file: Path | None = None,
     subscription_view=None,
     deepseek_adapter=None,
     codex_adapter=None,
 ) -> list[Route]:
+    def require_owner(r: Request) -> None:
+        if confirm_owner is not None:
+            confirm_owner(r)
+        else:
+            owner_only(*resolve_auth(r))
+
     def require_verified_read_auth(r: Request) -> tuple[str, Any]:
         bearer, sess = resolve_auth(r)
         if sess is not None:
@@ -403,16 +418,48 @@ def build_v1_engine_routes(
             raise Problem(503, "未接入套餐读数")
         return JSONResponse(await subscription_view(), headers={"Cache-Control": "no-store"})
 
+    def registered_repositories() -> list[dict[str, str]]:
+        if orchestrator is None:
+            return []
+        git = orchestrator.worktree_manager._run_git
+        repos = []
+        for repo_ref, path in sorted(orchestrator.repo_map.items()):
+            head = ""
+            try:
+                top = git(path, "rev-parse", "--show-toplevel").stdout.strip()
+                if Path(top).resolve() == path.resolve():
+                    head = git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+            except (WorktreeError, OSError, subprocess.SubprocessError, RuntimeError):
+                pass
+            repos.append({"repo_ref": repo_ref, "head_sha": head})
+        return repos
+
+    def occupied_slots() -> list[dict[str, Any]]:
+        marks = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        with engine._lock:
+            rows = engine._conn.execute(
+                f"""SELECT a.pool_id, a.attempt_id, a.task_id, a.dispatch_id, a.status, t.objective
+                    FROM attempts a JOIN tasks t ON t.task_id = a.task_id
+                    WHERE a.status IN ({marks}) ORDER BY a.created_at""",
+                ACTIVE_ATTEMPT_STATUSES,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     async def overview_endpoint(r: Request):
         require_verified_read_auth(r)
         tasks = engine.list_tasks(limit=50, with_attempt=True)
-        pools = engine.list_pool_states()
+        with engine._lock:
+            pools = engine.list_pool_states()
+            slots = occupied_slots()
         overrides = engine.list_overrides(limit=25)
         events = engine.list_events(limit=60, latest=True)
         return JSONResponse(
             {
                 "tasks": tasks,
                 "pools": pools,
+                "occupied_slots": slots,
+                "registered_repos": await asyncio.to_thread(registered_repositories),
+                "verify_commands": list(orchestrator.verifier.allowed_commands) if orchestrator else [],
                 "overrides": overrides,
                 "events": events,
                 "profiles": {
@@ -469,6 +516,7 @@ def build_v1_engine_routes(
         return JSONResponse(
             {
                 "task": task,
+                "review": engine.review_constraints(task),
                 "attempts": attempts,
                 "sessions": sessions,
                 "approvals": approvals,
@@ -1587,8 +1635,7 @@ def build_v1_engine_routes(
             task_id = r.query_params.get("task_id") or None
             limit = integer(r, "limit", 50, 1, 200)
             return JSONResponse({"overrides": engine.list_overrides(task_id=task_id, limit=limit)})
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1OverrideInput)
         rec = engine.grant_audit_override(
             actor="owner",
@@ -1607,24 +1654,103 @@ def build_v1_engine_routes(
         limit = integer(r, "limit", 100, 1, 500)
         return JSONResponse({"events": engine.list_events(task_id=task_id, after_seq=after_seq, limit=limit)})
 
+    def fast_forward_and_approve(task_id: str, body: V1ApproveMergeInput) -> dict[str, Any]:
+        # Serialize the preflight, checkout and approval against task/QA state changes.
+        with engine._lock:
+            task = engine.get_task(task_id)
+            if task["status"] != "VERIFIED":
+                raise EngineError(409, "TASK_NOT_VERIFIED", "任务尚未通过自动验证")
+            if (task["verified_attempt_id"], task["verified_commit_sha"], task["verified_evidence_ref"]) != (
+                body.attempt_id, body.commit_sha, body.evidence_ref
+            ):
+                raise EngineError(409, "STALE_APPROVAL", "候选提交或验证证据已改变")
+            if task["active_attempt_id"]:
+                raise EngineError(409, "ATTEMPT_IN_FLIGHT", "独立复核尚未完成")
+            review = engine.review_constraints(task)
+            if review["rejected"]:
+                raise EngineError(409, "QA_REJECTED", "独立复核未通过")
+            if not review["passed"]:
+                raise EngineError(409, "QA_REQUIRED", "当前候选提交尚未通过独立复核")
+            if not body.reason.strip():
+                raise EngineError(422, "INVALID_REQUEST", "请填写审批说明")
+            repo = orchestrator.resolve_repo_path(task["repo_ref"]) if orchestrator else None
+            if repo is None:
+                raise EngineError(409, "REPO_NOT_MAPPED", "任务没有可用的本地映射仓库")
+            manager = orchestrator.worktree_manager
+            git = manager._run_git
+            try:
+                top = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
+                if Path(top).resolve() != repo.resolve():
+                    raise EngineError(409, "REPO_NOT_MAPPED", "映射路径不是仓库根目录")
+                sha = manager.resolve_commit(repo, body.commit_sha)
+                if git(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                       "--porcelain", "--untracked-files=all", "--ignore-submodules=none").stdout:
+                    raise EngineError(409, "DIRTY_WORKTREE", "本地工作区有未提交的改动")
+                if git(repo, "merge-base", "--is-ancestor", "HEAD", sha, check=False).returncode:
+                    raise EngineError(409, "NOT_FAST_FORWARD", "当前 HEAD 无法快进到候选提交")
+                git(repo, "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false",
+                    "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", sha)
+                merged_sha = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+            except (WorktreeError, OSError, subprocess.SubprocessError):
+                raise EngineError(409, "GIT_MERGE_FAILED", "Git 快进操作失败，请核对本地仓库") from None
+            if merged_sha != sha:
+                raise EngineError(409, "HEAD_CHANGED", "本地 HEAD 已改变，请核对仓库")
+            return engine.approve_merge(
+                actor="owner", task_id=task_id, attempt_id=body.attempt_id,
+                commit_sha=body.commit_sha, evidence_ref=body.evidence_ref,
+                merged_sha=merged_sha, reason=body.reason,
+            )
+
     async def approve_merge_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1ApproveMergeInput)
-        task = engine.approve_merge(
-            actor="owner",
-            task_id=r.path_params["task_id"],
-            attempt_id=body.attempt_id,
-            commit_sha=body.commit_sha,
-            evidence_ref=body.evidence_ref,
-            merged_sha=body.merged_sha,
-            reason=body.reason,
-        )
+        task_id = r.path_params["task_id"]
+        if body.execute_git_merge:
+            task = await asyncio.to_thread(fast_forward_and_approve, task_id, body)
+        else:
+            task = engine.approve_merge(
+                actor="owner", task_id=task_id, attempt_id=body.attempt_id,
+                commit_sha=body.commit_sha, evidence_ref=body.evidence_ref,
+                merged_sha=body.merged_sha, reason=body.reason,
+            )
         return JSONResponse(task, status_code=200)
 
+    def cancel_attempt(attempt_id: str, body: V1AttemptCancelInput) -> dict[str, Any]:
+        ids = {"attempt_id": attempt_id, "dispatch_id": body.dispatch_id}
+        reason = body.reason.strip()
+        if not reason:
+            raise EngineError(422, "INVALID_REQUEST", "请填写取消原因")
+
+        def resolve_cancel() -> dict[str, Any]:
+            attempt = engine.resolve_reconciliation(observed_status="CANCELLED", reason=reason, source="owner", **ids)
+            return {"attempt": attempt, "outcome": attempt["status"]}
+
+        with engine._lock:
+            attempt = engine.get_attempt(attempt_id)
+            if attempt["task_id"] != body.task_id or attempt["dispatch_id"] != body.dispatch_id:
+                raise EngineError(404, "NOT_FOUND", "执行记录与任务或派单不匹配")
+            if attempt["status"] == "RECONCILING":
+                return resolve_cancel()
+
+        # request_cancel acquires the attempt lock before the engine lock.
+        result = engine.request_cancel(actor="owner", task_id=body.task_id, reason=reason, **ids)
+        if not body.force_release or result["outcome"] != "CANCEL_REQUESTED":
+            return result
+        with engine._lock:
+            attempt = engine.get_attempt(attempt_id)
+            if attempt["status"] in ("DISPATCHING", "RUNNING"):
+                attempt = engine.hold_uncertain_dispatch(source="owner", **ids)
+            if attempt["status"] == "RECONCILING":
+                return resolve_cancel()
+            return {"attempt": attempt, "outcome": attempt["status"]}
+
+    async def cancel_attempt_endpoint(r: Request):
+        require_owner(r)
+        body = await payload(r, V1AttemptCancelInput)
+        return JSONResponse(await asyncio.to_thread(cancel_attempt, r.path_params["attempt_id"], body))
+
     async def close_task_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1CloseTaskInput)
         task = engine.close_task(
             actor="owner",
@@ -1634,8 +1760,7 @@ def build_v1_engine_routes(
         return JSONResponse(task, status_code=200)
 
     async def unfreeze_task_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1ReasonInput)
         task = engine.unfreeze_task(
             actor="owner",
@@ -1645,8 +1770,7 @@ def build_v1_engine_routes(
         return JSONResponse(task, status_code=200)
 
     async def reopen_task_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1ReopenInput)
         task = engine.reopen_verified_task(
             actor="owner",
@@ -1663,8 +1787,7 @@ def build_v1_engine_routes(
         return JSONResponse({"reconciling": moved})
 
     async def resolve_reconciliation_endpoint(r: Request):
-        bearer, sess = resolve_auth(r)
-        owner_only(bearer, sess)
+        require_owner(r)
         body = await payload(r, V1ResolveReconcileInput)
         att = engine.resolve_reconciliation(
             attempt_id=r.path_params["attempt_id"],
@@ -1936,7 +2059,7 @@ def build_v1_engine_routes(
         return evidence
 
     async def wallet_confirmation(r: Request):
-        owner_only(*resolve_auth(r))
+        require_owner(r)
         body = await payload(r, WalletConfirmation) if r.method == "POST" else None
         state = _get_ds_cred_state(r)
         headers = {"Cache-Control": "no-store"}
@@ -2153,6 +2276,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/pools/{pool_id}/sync", pool_sync_endpoint, methods=["POST"]),
         Route("/api/v1/engine/overrides", overrides_endpoint, methods=["GET", "POST"]),
         Route("/api/v1/engine/events", events_endpoint, methods=["GET"]),
+        Route("/api/v1/engine/attempts/{attempt_id}/cancel", cancel_attempt_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/approve-merge", approve_merge_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/close", close_task_endpoint, methods=["POST"]),
         Route("/api/v1/engine/tasks/{task_id}/unfreeze", unfreeze_task_endpoint, methods=["POST"]),

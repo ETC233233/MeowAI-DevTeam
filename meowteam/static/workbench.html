@@ -34,6 +34,7 @@
       <h1>登录 MeowAI</h1>
       <form id="login" class="stack">
         <label>工作台密码<input id="workbench-password" type="password" autocomplete="current-password" minlength="6" maxlength="128" required placeholder="至少 6 位"></label>
+        <label id="setup-owner" hidden>首次设密需要 Owner 令牌<input id="setup-token" type="password" autocomplete="off" disabled></label>
         <button id="password-login-btn" class="primary" disabled>正在检查会话…</button>
       </form>
       <p id="login-error" role="alert"></p>
@@ -51,17 +52,25 @@
         <form id="composer" class="card stack">
           <div class="row compose">
             <input name="objective" required maxlength="600" placeholder="下一项任务要完成什么？" aria-label="任务目标">
+            <input name="repo_ref" list="registered-repos" maxlength="500" placeholder="选择或输入项目" aria-label="仓库">
+            <datalist id="registered-repos"></datalist>
+            <select name="mode" aria-label="任务模式">
+              <option value="readonly">只读调查</option>
+              <option value="code">改代码（自动隔离工作树）</option>
+            </select>
             <select name="model" aria-label="执行模型"></select>
-            <button type="button" id="expand" aria-expanded="false" aria-controls="options">更多选项</button>
             <button class="primary" id="create">＋ 建单</button>
           </div>
-          <div id="options" class="grid" hidden>
-            <label>仓库或项目目录<input name="repo_ref" maxlength="500"></label>
-            <label>基准 SHA<input name="base_sha" maxlength="64"></label>
-            <label>验证命令 ID<input name="verify_cmd_id" maxlength="128"></label>
-            <label>上下文<textarea name="context" maxlength="12000"></textarea></label>
-            <label class="wide">验收标准<textarea name="acceptance_criteria" placeholder="每行一条，最多 12 条"></textarea></label>
-          </div>
+          <details id="options">
+            <summary>高级选项</summary>
+            <div class="grid">
+              <label>基准 SHA<input name="base_sha" maxlength="64"></label>
+              <label>验证命令 ID<input name="verify_cmd_id" maxlength="128" list="verify-commands"></label>
+              <datalist id="verify-commands"></datalist>
+              <label>上下文<textarea name="context" maxlength="12000"></textarea></label>
+              <label class="wide">验收标准<textarea name="acceptance_criteria" placeholder="每行一条，最多 12 条"></textarea></label>
+            </div>
+          </details>
           <div id="new-route" class="grid" hidden></div>
         </form>
         <div class="workspace">
@@ -76,6 +85,13 @@
             <p id="empty" class="empty">选择左侧任务，查看执行进度和 AI 回复。</p>
             <div id="detail" class="stack" hidden>
               <div id="summary" class="stack"></div>
+              <div>
+                <ol id="pipeline" aria-label="任务进度">
+                  <li>派单</li><li>执行</li><li>自动测试</li><li>独立复核</li><li>待合并</li>
+                </ol>
+                <p id="pipeline-hint"></p>
+              </div>
+              <div id="release-attempt"></div>
               <details id="edit">
                 <summary>任务内容与编辑</summary>
                 <form id="editor" class="stack">
@@ -94,12 +110,13 @@
                 <summary>关闭任务</summary>
                 <form id="close-task" class="stack">
                   <input name="reason" required maxlength="500" placeholder="操作原因" aria-label="操作原因">
-                  <input name="token" type="password" required autocomplete="off" placeholder="一次性使用 Owner 令牌" aria-label="Owner 令牌">
+                  <div class="owner-credentials"></div>
                   <div class="row"><button class="danger" value="close">确认关闭</button><button value="reopen" id="reopen">退回修改</button></div>
                 </form>
               </details>
               <div id="reports" class="stack"></div>
-              <div><h3>执行进度</h3><div id="attempts"></div><div id="timeline"></div></div>
+              <div><h3>执行记录</h3><div id="attempts"></div></div>
+              <details id="task-audit"><summary>查看底层审计事件（0 条）</summary><div id="timeline"></div></details>
             </div>
           </aside>
         </div>
@@ -121,8 +138,9 @@
           <form id="merge" class="stack" hidden>
             <pre id="binding"></pre>
             <input name="merged_sha" required maxlength="64" placeholder="合并 SHA" aria-label="合并 SHA">
+            <label class="check"><input name="execute_git_merge" type="checkbox">同时在本地仓库执行 fast-forward 合并</label>
             <input name="reason" required maxlength="500" placeholder="审批说明" aria-label="审批说明">
-            <input name="token" required type="password" autocomplete="off" placeholder="Owner 令牌" aria-label="合并 Owner 令牌">
+            <div class="owner-credentials"></div>
             <button class="primary">确认批准合并</button>
           </form>
         </div>
@@ -135,7 +153,7 @@
               <input name="pool_id" required maxlength="64" placeholder="额度池 ID" aria-label="额度池 ID">
               <input name="account_ref" required maxlength="600" placeholder="账户引用" aria-label="账户引用">
               <input name="reason" required maxlength="500" placeholder="放行原因" aria-label="放行原因">
-              <input name="token" required type="password" autocomplete="off" placeholder="Owner 令牌" aria-label="放行 Owner 令牌">
+              <div class="owner-credentials"></div>
               <button>确认签发 · 有效期 5 分钟</button>
             </form>
           </details>
@@ -155,6 +173,26 @@
       </section>
     </div>
   </main>
+  <template id="release-confirmation">
+    <form id="release-form" class="stack">
+      <h2 id="release-title">停止并释放槽位</h2>
+      <p id="release-task"></p>
+      <p>工作台会停止接收这次执行的后续结果。客户端进程可能仍在运行。</p>
+      <div class="owner-credentials"></div>
+      <p id="release-error" class="danger" role="alert" hidden></p>
+      <div class="row">
+        <button id="release-back" type="button">返回</button>
+        <button class="danger" id="release-confirm">确认释放</button>
+      </div>
+    </form>
+  </template>
+  <template id="owner-confirmation">
+    <label class="owner-password">工作台密码<input name="owner_password" type="password" required maxlength="128" autocomplete="current-password"></label>
+    <details class="owner-fallback">
+      <summary>改用 Owner 令牌</summary>
+      <label>Owner 令牌<input name="token" type="password" disabled autocomplete="off"></label>
+    </details>
+  </template>
   <template id="route">
     <label>任务类型<select name="kind">
       <option value="bugfix">缺陷修复</option><option value="integration">集成</option>

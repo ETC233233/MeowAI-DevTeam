@@ -16,7 +16,8 @@ const idle = t => ["OPEN", "VERIFIED"].includes(t.status) && !t.active_attempt_i
 
 let csrf = "", view = "board", overview, selected = "", detail, draft, dirty = false;
 let refreshId = 0, detailId = 0, writing = false, polling = false, noticeTimer;
-let configured, candidate, chatId = 0;
+let configured, candidate, releaseTarget, chatId = 0;
+const releasable = ["DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED"];
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -62,11 +63,36 @@ async function api(path, {method = "GET", body, headers = {}, token, login = fal
 }
 const post = (path, body = {}, headers) => api(path, {method:"POST", body, headers});
 
+const releaseDialog = el("dialog");
+releaseDialog.id = "release-dialog";
+releaseDialog.setAttribute("aria-labelledby", "release-title");
+releaseDialog.append($("release-confirmation").content.cloneNode(true));
+document.body.append(releaseDialog);
+
+for (const container of document.querySelectorAll(".owner-credentials")) {
+  container.replaceChildren($("owner-confirmation").content.cloneNode(true));
+  const fallback = container.querySelector("details");
+  const password = container.querySelector("[name=owner_password]");
+  const token = container.querySelector("[name=token]");
+  fallback.ontoggle = () => {
+    password.disabled = container.querySelector(".owner-password").hidden = fallback.open;
+    token.disabled = !fallback.open;
+    token.required = fallback.open;
+    if (fallback.open) password.value = "";
+    else token.value = "";
+  };
+}
+
 function ownerPost(form, path, body) {
-  const token = value(form, "token");
-  if (!token) throw new Error("需要有效的 Owner 令牌");
-  field(form, "token").value = "";
-  return api(path, {method:"POST", body, token});
+  const useToken = form.querySelector(".owner-fallback").open;
+  const input = field(form, useToken ? "token" : "owner_password");
+  const credential = useToken ? input.value.trim() : input.value;
+  input.value = "";
+  if (!credential) throw new Error(useToken ? "请输入 Owner 令牌" : "请输入工作台密码");
+  return api(path, useToken ? {method:"POST", body, token:credential} : {
+    method:"POST", body, headers:{"X-Owner-Password":encodeURIComponent(credential),
+      "X-Owner-Password-Encoding":"percent-utf8"}
+  });
 }
 
 async function run(action) {
@@ -127,7 +153,11 @@ async function boot() {
       err.code === "BOOTSTRAP_EXPIRED_OR_USED" ? "登录链接已过期或已使用" : err.message;
   }
   try {
-    configured = (await api(`${session}/password-status`, {login:true})).configured;
+    const status = await api(`${session}/password-status`, {login:true});
+    configured = status.setup_requires_owner ? status.owner_ready : status.configured;
+    $("setup-owner").hidden = configured || !status.setup_requires_owner;
+    $("setup-token").disabled = $("setup-owner").hidden;
+    $("setup-token").required = !$("setup-owner").hidden;
     $("password-login-btn").textContent = configured ? "密码登录" : "设置密码并登录";
     $("workbench-password").autocomplete = configured ? "current-password" : "new-password";
     $("password-login-btn").disabled = false;
@@ -139,11 +169,12 @@ async function boot() {
 $("login").onsubmit = async event => {
   event.preventDefault();
   const password = $("workbench-password").value;
+  const token = $("setup-token").value.trim();
   $("login").reset();
   $("password-login-btn").disabled = true;
   try {
     await ready(await api(`${session}/password-${configured ? "login" : "setup"}`,
-      {method:"POST", body:{password}, login:true}));
+      {method:"POST", body:{password}, token, login:true}));
   } catch (err) {
     $("login-error").textContent = err.message;
   } finally {
@@ -178,6 +209,7 @@ async function refresh() {
     if (id !== refreshId) return;
     overview = data;
     if (view === "board") {
+      updateComposerLists();
       updateRoute($("composer"));
       if (!selected && data.tasks.length && !dismissed && !matchMedia("(max-width:800px)").matches) {
         selected = (data.tasks.find(t => t.active_attempt_id) || data.tasks[0]).task_id;
@@ -255,7 +287,7 @@ async function selectTask(id, force = false) {
   $("detail").hidden = true;
   $("empty").hidden = false;
   $("empty").textContent = id ? "正在读取任务…" : "选择左侧任务，查看执行进度和 AI 回复。";
-  $("edit").open = $("owner-actions").open = false;
+  $("edit").open = $("owner-actions").open = $("task-audit").open = false;
   $("close-task").reset();
   $("dispatch").reset();
   renderTasks();
@@ -310,7 +342,71 @@ function timeline(container, events, audit = false) {
   container.replaceChildren(...nodes);
 }
 
-function renderDetail({task:t, attempts, events}) {
+function renderPipeline(task, attempt, key, review) {
+  let step = 0, hint = "选择模型并派单后，工作台会跟踪执行进度。";
+  if (task.status === "MERGED") {
+    step = 4;
+    hint = "已记录合并审批。";
+  } else if (task.status === "VERIFIED") {
+    step = review.passed && !task.active_attempt_id ? 4 : 3;
+    hint = review.rejected ? "独立复核未通过，请查看报告。" :
+      step === 4 ? "独立复核已通过，等待 Owner 审批。" :
+      task.active_attempt_id ? "正在独立复核候选提交。" : "自动测试已通过，等待独立复核。";
+  } else if (key === "SUBMITTED") {
+    step = 2;
+    hint = "已收到提交，正在等待自动测试结果。";
+  } else if (key === "READONLY") {
+    step = 1;
+    hint = "只读调查已完成，请查看 AI 回复与报告。";
+  } else if (["RUNNING", "RECONCILING", "FAILED", "CANCELLED"].includes(key)) {
+    step = 1;
+    hint = key === "RECONCILING" ? "执行结果待核对，槽位仍被占用。" :
+      key === "RUNNING" ? "AI 正在执行任务。" : "本次执行已结束，请查看执行记录。";
+  } else if (attempt && task.active_attempt_id) {
+    hint = "正在向选定模型派发。";
+  }
+  if (task.status === "CLOSED") hint = "任务已关闭。";
+  Array.from($("pipeline").children).forEach((node, index) => {
+    node.classList.toggle("complete", index < step);
+    if (index === step) node.setAttribute("aria-current", "step");
+    else node.removeAttribute("aria-current");
+  });
+  $("pipeline-hint").textContent = hint;
+}
+
+function releaseButton(attempt, label) {
+  return button(label, () => {
+    releaseTarget = attempt;
+    $("release-form").reset();
+    $("release-form").querySelector(".owner-fallback").open = false;
+    $("release-task").textContent = attempt.objective;
+    $("release-error").hidden = true;
+    releaseDialog.showModal();
+  }, "danger release");
+}
+
+$("release-back").onclick = () => releaseDialog.close();
+releaseDialog.onclose = () => $("release-form").reset();
+submit("release-form", async form => {
+  const attempt = releaseTarget;
+  $("release-confirm").disabled = true;
+  $("release-error").hidden = true;
+  try {
+    const result = await ownerPost(form, `${engine}/attempts/${encodeURIComponent(attempt.attempt_id)}/cancel`, {
+      task_id:attempt.task_id, dispatch_id:attempt.dispatch_id, reason:"Owner 从工作台请求停止并释放槽位",
+      force_release:true
+    });
+    releaseDialog.close();
+    notify(result.attempt.status === "CANCELLED" ? "已取消执行并释放槽位" : "执行状态已改变，请核对任务详情");
+  } catch (err) {
+    $("release-error").textContent = err.message;
+    $("release-error").hidden = false;
+  } finally {
+    $("release-confirm").disabled = false;
+  }
+});
+
+function renderDetail({task:t, attempts, events, review}) {
   const a = attempts.find(item => item.attempt_id === t.active_attempt_id) || attempts[0];
   const key = status({...t, last_attempt_status:a?.status, last_failure_reason:a?.failure_reason});
   $("empty").hidden = true;
@@ -318,6 +414,9 @@ function renderDetail({task:t, attempts, events}) {
   $("summary").replaceChildren(badge(key), el("h2", t.objective),
     el("p", [nameOf(a?.model_id), t.repo_ref, t.base_sha, t.verify_cmd_id].filter(Boolean).join(" · ")),
     el("code", t.task_id));
+  renderPipeline(t, a, key, review);
+  $("release-attempt").replaceChildren(...attempts.filter(item => releasable.includes(item.status))
+    .map(item => releaseButton({...item, objective:t.objective}, "停止并释放槽位")));
   if (t.close_reason || t.freeze_reason) $("summary").append(el("p", t.close_reason || t.freeze_reason));
   if (!dirty && draft?.updated_at !== t.updated_at) fillEditor(t);
   for (const input of $("editor").querySelectorAll("input,textarea")) input.readOnly = !canEdit(t);
@@ -353,6 +452,7 @@ function renderDetail({task:t, attempts, events}) {
         item.evidence_ref].filter(Boolean).join(" · ")));
     return row;
   }));
+  $("task-audit").querySelector("summary").textContent = `查看底层审计事件（${events.length} 条）`;
   timeline($("timeline"), events);
 }
 
@@ -423,10 +523,26 @@ for (const [id, container] of [["composer","new-route"],["dispatch","task-route"
   $(container).append($("route").content.cloneNode(true));
   field($(id), "model").onchange = () => updateRoute($(id), id === "dispatch" && detail?.task.status === "VERIFIED");
 }
-$("expand").onclick = () => {
-  $("options").hidden = !$("options").hidden;
-  $("expand").setAttribute("aria-expanded", String(!$("options").hidden));
-};
+const composer = $("composer");
+const composerRepo = () => overview?.registered_repos.find(repo =>
+  repo.repo_ref === value(composer, "repo_ref").toLowerCase());
+function fillComposerDefaults() {
+  const code = field(composer, "mode").value === "code";
+  for (const key of ["base_sha","verify_cmd_id"]) field(composer, key).parentElement.hidden = !code;
+  field(composer, "base_sha").value = code ? composerRepo()?.head_sha || "" : "";
+  field(composer, "verify_cmd_id").value = code ? overview?.verify_commands[0] || "" : "";
+  field(composer, "kind").value = code ? "bugfix" : "repo_scan";
+}
+function updateComposerLists() {
+  $("registered-repos").replaceChildren(...overview.registered_repos.map(repo => new Option(repo.repo_ref)));
+  $("verify-commands").replaceChildren(...overview.verify_commands.map(id => new Option(id)));
+}
+for (const key of ["kind","reviewer"]) {
+  $("options").querySelector(".grid").append(field(composer, key).parentElement);
+}
+field(composer, "repo_ref").oninput = fillComposerDefaults;
+field(composer, "mode").onchange = fillComposerDefaults;
+fillComposerDefaults();
 function route(form, qa = false) {
   const model = value(form, "model");
   return {model, conversation:value(form,"conversation_id"), plan:{
@@ -467,8 +583,16 @@ submit("composer", async form => {
   if (!data.acceptance_criteria.length) delete data.acceptance_criteria;
   if (!data.context) delete data.context;
   const target = route(form);
-  const t = await post(`${engine}/tasks`, {...data, base_sha:value(form,"base_sha"), verify_cmd_id:value(form,"verify_cmd_id")});
+  const code = value(form, "mode") === "code";
+  if (code && !composerRepo()) throw new Error("改代码需要选择已登记的仓库");
+  const base_sha = code ? value(form, "base_sha") : composerRepo()?.head_sha || "";
+  const verify_cmd_id = code ? value(form, "verify_cmd_id") : "";
+  if (code && (!base_sha || !overview.verify_commands.includes(verify_cmd_id))) {
+    throw new Error("请在高级选项中核对基准 SHA 和验证命令");
+  }
+  const t = await post(`${engine}/tasks`, {...data, base_sha, verify_cmd_id});
   form.reset();
+  fillComposerDefaults();
   updateRoute(form);
   await selectTask(t.task_id, true);
   notify(`已建单 · ${short(t.task_id)}`);
@@ -566,7 +690,21 @@ async function loadClients(version) {
     const state = el("div", null, "row wrap");
     state.append(el("span", online ? "在线" : clients.length ? "离线" : "未核验", online ? "tag good" : "tag quiet"),
       el("small", `最近心跳 · ${stamp(Math.max(0,...times))}`));
-    card.append(heading, state, ...pools.map(id => quota(id, quotas.value)));
+    card.append(heading, state, ...pools.map(id => {
+      const box = quota(id, quotas.value);
+      const pool = overview.pools.find(item => item.pool_id === (id === "antigravity_claude_gpt" ? "claude" : id));
+      if (!pool) return box;
+      box.append(el("strong", `槽位 ${pool.in_use_slots}/${pool.max_slots}`));
+      for (const attempt of overview.occupied_slots.filter(item =>
+        item.pool_id === pool.pool_id || (pool.pool_id === "claude" && item.pool_id === id))) {
+        const slot = el("div", null, "row spread");
+        const label = attempt.status === "RUNNING" ? "正在执行" : states[attempt.status][0];
+        slot.append(el("span", `${label} · ${attempt.objective}`));
+        if (releasable.includes(attempt.status)) slot.append(releaseButton(attempt, "释放"));
+        box.append(slot);
+      }
+      return box;
+    }));
     const list = el("div");
     for (const model of models.filter(m => m.client_app === app)) {
       const enabled = model.status === "ACTIVE";
@@ -678,6 +816,7 @@ function approvals() {
     const node = button(`${t.objective} · ${short(t.verified_commit_sha)}${idle(t) ? "" : " · 复核中"}`, () => {
       candidate = t;
       $("merge").reset();
+      field($("merge"), "merged_sha").value = t.verified_commit_sha;
       $("binding").textContent = `任务 ${t.task_id}\n执行 ${t.verified_attempt_id}\n提交 ${t.verified_commit_sha}\n证据 ${t.verified_evidence_ref}`;
       approvals();
     }, candidate?.task_id === t.task_id ? "selected" : "");
@@ -699,11 +838,13 @@ submit("merge", async form => {
   const t = candidate;
   await ownerPost(form, `${taskPath(t.task_id)}/approve-merge`, {
     attempt_id:t.verified_attempt_id, commit_sha:t.verified_commit_sha, evidence_ref:t.verified_evidence_ref,
-    reason:value(form,"reason"), merged_sha:value(form,"merged_sha")
+    reason:value(form,"reason"), merged_sha:value(form,"merged_sha"),
+    execute_git_merge:field(form,"execute_git_merge").checked
   });
+  const executed = field(form,"execute_git_merge").checked;
   candidate = null;
   form.reset();
-  notify("已记录合并审批");
+  notify(executed ? "已在本地快进合并并记录审批" : "已记录合并审批");
 });
 submit("override", async form => {
   await ownerPost(form, `${engine}/overrides`, {

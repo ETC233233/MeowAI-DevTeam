@@ -32,12 +32,15 @@ function Open-UnlockedWorkbench {
 }
 
 # 1. If 8770 is already healthy, open unlocked workbench directly without duplicate launch
+$health = $null
 try {
-    $null = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-    Write-Host "[MeowAI 1.0] 8770 hub 已在运行中。"
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
+} catch {
+}
+if ($health.ok -eq $true) {
+    Write-Host "[MeowAI 1.0] Hub is already running on port $Port."
     Open-UnlockedWorkbench -TargetPort $Port -BootDir $BootstrapDir -Repo $RepoRoot
     exit 0
-} catch {
 }
 
 # 2. Prepare state directory and ACL-protected owner token if absent

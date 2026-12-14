@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from urllib.parse import quote
 
 import httpx
 from starlette.testclient import TestClient
@@ -28,6 +32,8 @@ class V1WorkbenchTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.enterContext(patch.dict(os.environ, {"MEOW_V1_REPO_MAP": ""}))
+        self.repo = self.root / "fixture-repo"
         self.state = self.root / "hub"
         self.boot = self.root / "boot"
         self.neon = build_app(self.root / "n", Config(mode="bridge"), port=8766)
@@ -52,6 +58,7 @@ class V1WorkbenchTests(unittest.TestCase):
             bootstrap_dir=self.boot,
             require_default_leader=False,
             owner_token=OWNER_TOKEN,
+            repo_paths={"fixture": self.repo, "missing": self.root / "missing"},
         )
         self.hub = TestClient(self.hub_app, base_url=ORIGIN)
         self.addCleanup(self.hub.close)
@@ -100,6 +107,190 @@ class V1WorkbenchTests(unittest.TestCase):
         css = self.hub.get("/workbench.css").text
         for theme in ("porcelain", "obsidian"):
             self.assertIn(f'html[data-theme="{theme}"]', css)
+
+    def _git(self, *args: str) -> str:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        return subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args],
+            env=env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def _init_repo(self) -> str:
+        self.repo.mkdir()
+        self._git("init", "-b", "fixture-main")
+        self._git("commit", "--allow-empty", "-m", "base")
+        return self._git("rev-parse", "HEAD")
+
+    def test_health_and_registered_repos_for_composer(self) -> None:
+        self.assertEqual(self.hub.get("/health").json(), {"ok": True})
+        base = self._init_repo()
+        overview = self.hub.get("/api/v1/engine/overview", headers=self._owner_headers()).json()
+        self.assertEqual(overview["registered_repos"], [
+            {"repo_ref": "fixture", "head_sha": base}, {"repo_ref": "missing", "head_sha": ""},
+        ])
+        self.assertEqual(overview["verify_commands"],
+                         list(self.hub_app.state.v1_orchestrator.verifier.allowed_commands))
+
+    def test_owner_password_confirmation_requires_password_and_shares_login_rate_limit(self) -> None:
+        leader = self._login_session()
+        session = "/api/hub/session"
+        password = " 本机密码 verified "
+        body = {"password": password}
+        legacy = self.hub.post(session + "/password-setup", headers=leader, json={"password": "leader-only-password"})
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        legacy_csrf = {"Origin": ORIGIN, "X-CSRF-Token": legacy.json()["csrf_token"]}
+        engine = self.hub_app.state.v1_engine
+        tid = engine.create_task(actor="leader", objective="password fixture")["task_id"]
+        path = f"/api/v1/engine/tasks/{tid}/close"
+        command = {"close_reason": "fixture"}
+        self.assertEqual(self.hub.post(path, headers={**legacy_csrf, "X-Owner-Password": "leader-only-password"},
+                                       json=command).status_code, 403)
+        setup = self.hub.post(session + "/password-setup", headers=self._owner_headers(), json=body)
+        self.assertEqual(setup.status_code, 200, setup.text)
+        leader["X-CSRF-Token"] = setup.json()["csrf_token"]
+        proof = {"X-Owner-Password": quote(password, safe=""), "X-Owner-Password-Encoding": "percent-utf8"}
+        self.assertEqual(self.hub.post(path, headers=leader, json=command).status_code, 403)
+        self.assertEqual(self.hub.post(path, headers={"Origin": ORIGIN, **proof}, json=command).status_code, 403)
+        self.assertEqual(self.hub.post(path, headers={**leader, **proof, "Origin": "http://elsewhere.invalid"},
+                                       json=command).status_code, 403)
+        confirmed = self.hub.post(path, headers={**leader, **proof}, json=command)
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        self.assertEqual(confirmed.json()["status"], "CLOSED")
+        for i in range(4):
+            response = self.hub.post(path, headers={**leader, "X-Owner-Password": "incorrect"}, json=command)
+            self.assertEqual(response.status_code, 403, i)
+        locked = self.hub.post(session + "/password-login", headers={"Origin": ORIGIN},
+                               json={"password": "incorrect"})
+        self.assertEqual(locked.status_code, 429)
+        self.assertEqual(self.hub.post(path, headers={**leader, **proof}, json=command).status_code, 429)
+        tid = engine.create_task(actor="leader", objective="bearer fixture")["task_id"]
+        path = f"/api/v1/engine/tasks/{tid}/close"
+        self.assertEqual(self.hub.post(path, headers=self._owner_headers(), json=command).status_code, 200)
+
+    def test_owner_password_header_without_cookie(self) -> None:
+        password = "local-fixture-password"
+        self.assertEqual(self.hub.post("/api/hub/session/password-setup", headers=self._owner_headers(),
+                                       json={"password": password}).status_code, 200)
+        engine = self.hub_app.state.v1_engine
+        tid = engine.create_task(actor="leader", objective="standalone password").get("task_id")
+        self.hub.cookies.clear()
+        response = self.hub.post(f"/api/v1/engine/tasks/{tid}/close",
+                                 headers={"Origin": ORIGIN, "X-Owner-Password": password},
+                                 json={"close_reason": "fixture"})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_force_cancel_releases_each_supported_slot(self) -> None:
+        leader = self._login_session()
+        engine = self.hub_app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        for status in ("DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED"):
+            with self.subTest(status=status):
+                task = engine.create_task(actor="leader", objective=f"{status} fixture")
+                tid = task["task_id"]
+                dispatch_id = f"cancel-{status}"
+                attempt = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id=dispatch_id,
+                                                  model="gemini-neon")["attempt"]
+                aid = attempt["attempt_id"]
+                if status == "RECONCILING":
+                    engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=dispatch_id, source="fixture")
+                elif status != "DISPATCHING":
+                    engine.receive_client_report(
+                        task_id=tid, attempt_id=aid, dispatch_id=dispatch_id, report_id=f"report-{status}",
+                        event_type="SUBMITTED" if status == "SUBMITTED" else "PROGRESS", commit_sha="a" * 40,
+                    )
+                overview = self.hub.get("/api/v1/engine/overview").json()
+                self.assertEqual(overview["occupied_slots"], [
+                    dict(attempt_id=aid, task_id=tid, dispatch_id=dispatch_id, pool_id="gemini",
+                         status=status, objective=task["objective"]),
+                ])
+                path = f"/api/v1/engine/attempts/{aid}/cancel"
+                body = dict(task_id=tid, dispatch_id=dispatch_id, reason="fixture", force_release=True)
+                self.assertEqual(self.hub.post(path, headers=leader, json=body).status_code, 403)
+                wrong = self.hub.post(path, headers=self._owner_headers(), json={**body, "task_id": "wrong"})
+                self.assertEqual(wrong.status_code, 404)
+                self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
+                cancelled = self.hub.post(path, headers=self._owner_headers(), json=body)
+                self.assertEqual(cancelled.status_code, 200, cancelled.text)
+                self.assertEqual(cancelled.json()["attempt"]["status"], "CANCELLED")
+                self.assertIsNone(engine.get_task(tid)["active_attempt_id"])
+                self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 0)
+                owner_events = [e["event_type"] for e in engine.list_events(task_id=tid) if e["source"] == "owner"]
+                expected = {
+                    "DISPATCHING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
+                    "RUNNING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
+                    "RECONCILING": ["attempt.reconciled_cancelled"],
+                    "SUBMITTED": ["attempt.cancel_requested", "attempt.cancelled"],
+                }
+                self.assertEqual(owner_events, expected[status])
+
+    def test_execute_git_merge_checks_review_binding_clean_tree_and_ancestry(self) -> None:
+        base = self._init_repo()
+        self._git("switch", "-c", "candidate")
+        (self.repo / "candidate.txt").write_text("candidate", encoding="utf-8")
+        self._git("add", "candidate.txt")
+        self._git("commit", "-m", "candidate")
+        sha = self._git("rev-parse", "HEAD")
+        self._git("switch", "fixture-main")
+        engine = self.hub_app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        tid = engine.create_task(actor="leader", objective="merge fixture", repo_ref="fixture",
+                                 base_sha=base, verify_cmd_id="fixture")["task_id"]
+        attempt = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="merge-fixture",
+                                          model="gemini-neon")["attempt"]
+        aid = attempt["attempt_id"]
+        evidence = "fixture/evidence.json"
+        engine.receive_client_report(task_id=tid, attempt_id=aid, dispatch_id="merge-fixture", report_id="merge-submit",
+                                     event_type="SUBMITTED", commit_sha=sha)
+        path = f"/api/v1/engine/tasks/{tid}/approve-merge"
+        body = dict(attempt_id=aid, commit_sha=sha, evidence_ref=evidence, execute_git_merge=True)
+
+        def post(**changes):
+            return self.hub.post(path, headers=self._owner_headers(), json={**body, **changes})
+
+        self.assertEqual(post().json()["code"], "TASK_NOT_VERIFIED")
+        engine.record_verification(actor="verifier", task_id=tid, attempt_id=aid, commit_sha=sha,
+                                   verify_cmd_id="fixture", exit_code=0, evidence_ref=evidence, log_summary="passed")
+        self.assertEqual(post().json()["code"], "QA_REQUIRED")
+        self.assertEqual(self._git("rev-parse", "HEAD"), base)
+        # The E2E suite exercises the trusted QA pipeline. Seed its positive decision here.
+        with patch.object(engine, "review_constraints", return_value={"passed": True, "rejected": False}):
+            self.assertEqual(post(evidence_ref="stale").json()["code"], "STALE_APPROVAL")
+            dirty = self.repo / "dirty.txt"
+            dirty.write_text("leave intact", encoding="utf-8")
+            blocked = post()
+            self.assertEqual((blocked.status_code, blocked.json()["code"]), (409, "DIRTY_WORKTREE"))
+            self.assertEqual(self._git("rev-parse", "HEAD"), base)
+            self.assertEqual(dirty.read_text(encoding="utf-8"), "leave intact")
+            self._git("switch", "-c", "diverged")
+            self._git("add", "dirty.txt")
+            self._git("commit", "-m", "diverged")
+            previous = self._git("rev-parse", "HEAD")
+            blocked = post()
+            self.assertEqual((blocked.status_code, blocked.json()["code"]), (409, "NOT_FAST_FORWARD"))
+            self.assertEqual(self._git("rev-parse", "HEAD"), previous)
+            self.assertFalse(engine.list_approvals(task_id=tid))
+            self._git("switch", "fixture-main")
+            merged = post()
+        self.assertEqual(merged.status_code, 200, merged.text)
+        self.assertEqual(self._git("rev-parse", "HEAD"), sha)
+        self.assertEqual(merged.json()["status"], "MERGED")
+        self.assertEqual(merged.json()["merged_sha"], sha)
+        self.assertEqual(engine.list_approvals(task_id=tid)[0]["merged_sha"], sha)
+
+    def test_workbench_ux_controls(self) -> None:
+        html = self.hub.get("/").text
+        js = self.hub.get("/workbench.js").text
+        for label in ("停止并释放槽位", "只读调查", "改代码（自动隔离工作树）", "自动测试", "独立复核", "待合并",
+                      "查看底层审计事件", "同时在本地仓库执行 fast-forward 合并", "改用 Owner 令牌"):
+            self.assertIn(label, html)
+        self.assertIn('<details id="task-audit">', html)
+        self.assertIn('<details id="options">', html)
+        self.assertIn('list="registered-repos"', html)
+        self.assertIn('name="owner_password"', html)
+        for feature in ("X-Owner-Password", "showModal", "occupied_slots", "force_release:true",
+                        "registered_repos", "verify_commands", "verified_commit_sha", "execute_git_merge"):
+            self.assertIn(feature, js)
 
     def test_patch_validates_and_preserves_immutable_history(self) -> None:
         headers = self._login_session()
