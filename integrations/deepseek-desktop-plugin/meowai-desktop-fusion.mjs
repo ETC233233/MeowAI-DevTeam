@@ -1,21 +1,42 @@
 /**
  * MeowAI DevTeam — DeepSeek Harness Desktop Native Fusion Plugin (Cordis)
  *
- * Runs INSIDE the user's running DeepSeek Harness Desktop process so tasks
- * dispatched by MeowAI 8770 execute directly in native desktop sessions:
- *   - 100% reuses the desktop app's existing logged-in DeepSeek account (zero separate CLI login)
- *   - Every dispatched task/rework/QA appears live in the DeepSeek Desktop sidebar (`[MeowAI] ...`)
- *   - Locked to the task's isolated Git Worktree (`cwd`) and sandbox preset (`read-only` / `workspace-write`)
- *   - Model & reasoningEffort set explicitly via `sessionController.selectModel`
- *   - Streams public assistant text back to 8770 on turn completion (ZERO raw reasoning/thinking extracted)
- *   - Authenticates strictly with the Owner-issued scoped MCP binding token read from `config.tokenFile`
+ * Security & correctness guarantees:
+ *   1. Loopback-only hubUrl validation (`http://127.0.0.1:<port>` or `http://localhost:<port>`)
+ *      and `redirect: "error"` so the scoped Bearer token can NEVER leak to a remote host.
+ *   2. Always creates a brand-new native desktop session locked to `cwd: job.worktree_path`
+ *      (never reuses an arbitrary pre-existing session in another directory).
+ *   3. Exact permission preset enforcement (`read-only` or `workspace-write`) with post-set
+ *      verification and NO silent fallback to `"default"`/`"auto"`.
+ *   4. Reads ONLY public assistant `text` blocks from `wait()` (ZERO raw reasoning/thinking).
  */
 import { existsSync, readFileSync } from "node:fs";
 
 export const name = "meowai-desktop-fusion";
 export const inject = ["sessionController", "permissionPresets"];
 
-const PLUGIN_VERSION = "1.2.0";
+const PLUGIN_VERSION = "1.2.1";
+const ALLOWED_PRESETS = new Set(["read-only", "workspace-write"]);
+
+function validateLoopbackHubUrl(rawUrl) {
+  const cleaned = String(rawUrl || "http://127.0.0.1:8770").trim().replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid hubUrl: ${cleaned}`);
+  }
+  if (parsed.protocol !== "http:") {
+    throw new Error(`hubUrl must use http:// on loopback, got ${parsed.protocol}`);
+  }
+  if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+    throw new Error(`hubUrl must target 127.0.0.1 or localhost, got ${parsed.hostname}`);
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new Error("hubUrl must be a bare loopback origin without credentials, path, or query");
+  }
+  return parsed.origin;
+}
 
 function loadBearerToken(config) {
   const tokenFile = String(config?.tokenFile || "").trim();
@@ -30,7 +51,6 @@ function loadBearerToken(config) {
 function extractPublicAssistantText(waitResult) {
   const records = waitResult?.output?.records;
   if (!Array.isArray(records) || records.length === 0) return "";
-  // records are returned newest-first by SessionController.assistantOutput; collect text parts ONLY (never reasoning/thinking)
   const ordered = [...records].reverse();
   const chunks = [];
   for (const rec of ordered) {
@@ -51,24 +71,34 @@ function extractPublicAssistantText(waitResult) {
   return chunks.join("\n\n").slice(0, 58000);
 }
 
-function pickPermissionPreset(permissionPresets, requested) {
+function enforceExactPermissionPreset(permissionPresets, session, requested) {
+  const want = String(requested || "").trim().toLowerCase();
+  if (!ALLOWED_PRESETS.has(want)) {
+    throw new Error(`Unsupported permission_preset: ${want}`);
+  }
   const available = Array.isArray(permissionPresets?.names) ? permissionPresets.names : [];
-  const want = String(requested || "read-only").trim().toLowerCase();
-  if (available.includes(want)) return want;
-  if (want === "read-only") {
-    for (const cand of ["read-only", "readonly", "plan"]) {
-      if (available.includes(cand)) return cand;
+  if (available.length > 0 && !available.includes(want)) {
+    throw new Error(`Required permission preset "${want}" not available (found: ${available.join(", ")})`);
+  }
+  permissionPresets.set(session, want);
+  // Post-set verification: confirm active sandbox/preset matches before sending any prompt!
+  if (typeof permissionPresets.permissionState === "function") {
+    const st = permissionPresets.permissionState(session);
+    const activePreset = String(st?.preset || "").toLowerCase();
+    const activeSandbox = String(st?.sandbox || "").toLowerCase();
+    if (activePreset !== want && activeSandbox !== want) {
+      throw new Error(`Permission verification failed: expected ${want}, observed preset=${activePreset} sandbox=${activeSandbox}`);
     }
-  } else {
-    for (const cand of ["workspace-write", "edit", "default", "auto"]) {
-      if (available.includes(cand)) return cand;
+  } else if (typeof permissionPresets.current === "function") {
+    const cur = String(permissionPresets.current(session) || "").toLowerCase();
+    if (cur !== want) {
+      throw new Error(`Permission verification failed: expected ${want}, observed ${cur}`);
     }
   }
-  return want;
 }
 
 export function apply(ctx, config = {}) {
-  const baseUrl = String(config.hubUrl || "http://127.0.0.1:8770").replace(/\/+$/, "");
+  const baseUrl = validateLoopbackHubUrl(config.hubUrl);
   const origin = baseUrl;
   const heartbeatIntervalMs = Math.max(5000, Number(config.heartbeatIntervalMs) || 15000);
   const pollWaitSeconds = Math.max(5, Math.min(25, Number(config.pollWaitSeconds) || 20));
@@ -101,6 +131,7 @@ export function apply(ctx, config = {}) {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        redirect: "error",
         signal: reqAbort.signal,
       });
       const text = await res.text();
@@ -150,27 +181,28 @@ export function apply(ctx, config = {}) {
   async function runDesktopJob(job) {
     const dispatchId = String(job.dispatch_id || "");
     if (!dispatchId || activeJobs.has(dispatchId)) return;
+    const worktreePath = String(job.worktree_path || "").trim();
     const jobAbort = new AbortController();
     const onGlobalStop = () => jobAbort.abort();
     abortController.signal.addEventListener("abort", onGlobalStop, { once: true });
     const state = { sessionId: "", controller: jobAbort };
     activeJobs.set(dispatchId, state);
 
-    let sessionId = String(job.resume_session_id || "").trim();
+    let sessionId = "";
     let selectedProvider = String(job.provider || "deepseek-account");
     let selectedModel = String(job.dsh_model || "deepseek-flash");
     let selectedEffort = String(job.effort || "low");
     let started = false;
 
     try {
-      // 1. Create (or reuse) a native session inside the running DeepSeek Harness Desktop UI
-      if (!sessionId) {
-        const created = await ctx.sessionController.create({
-          cwd: String(job.worktree_path || ""),
-        });
-        sessionId = String(created?.sessionId || "");
-        if (!sessionId) throw new Error("sessionController.create returned empty sessionId");
+      if (!worktreePath || !existsSync(worktreePath)) {
+        throw new Error(`Assigned worktree_path does not exist: ${worktreePath}`);
       }
+
+      // 1. Always create a brand-new native desktop session strictly bound to the assigned worktree_path
+      const created = await ctx.sessionController.create({ cwd: worktreePath });
+      sessionId = String(created?.sessionId || "");
+      if (!sessionId) throw new Error("sessionController.create returned empty sessionId");
       state.sessionId = sessionId;
 
       // 2. Give it a crisp visible title in the DeepSeek Desktop sidebar
@@ -183,27 +215,22 @@ export function apply(ctx, config = {}) {
       }
 
       // 3. Explicitly select model & reasoningEffort for this session
-      try {
-        const sel = await ctx.sessionController.selectModel({
-          sessionId,
-          provider: selectedProvider,
-          model: selectedModel,
-          reasoningEffort: selectedEffort,
-        });
-        if (sel?.selected?.provider) selectedProvider = String(sel.selected.provider);
-        if (sel?.selected?.model) selectedModel = String(sel.selected.model);
-        if (sel?.selected?.reasoningEffort) selectedEffort = String(sel.selected.reasoningEffort);
-      } catch (err) {
-        throw new Error(`selectModel failed (${selectedProvider}/${selectedModel}/${selectedEffort}): ${err?.message || err}`);
-      }
+      const sel = await ctx.sessionController.selectModel({
+        sessionId,
+        provider: selectedProvider,
+        model: selectedModel,
+        reasoningEffort: selectedEffort,
+      });
+      if (sel?.selected?.provider) selectedProvider = String(sel.selected.provider);
+      if (sel?.selected?.model) selectedModel = String(sel.selected.model);
+      if (sel?.selected?.reasoningEffort) selectedEffort = String(sel.selected.reasoningEffort);
 
-      // 4. Enforce read-only / workspace-write sandbox preset on the live desktop session
+      // 4. Resolve live agent and enforce + verify exact read-only / workspace-write preset BEFORE prompt
       const target = await ctx.sessionController.resolveAgent(sessionId);
       if (!target?.agent?.session) throw new Error("resolveAgent could not bind live desktop session");
-      const preset = pickPermissionPreset(ctx.permissionPresets, job.permission_preset);
-      ctx.permissionPresets.set(target.agent.session, preset);
+      enforceExactPermissionPreset(ctx.permissionPresets, target.agent.session, job.permission_preset);
 
-      // 5. ACK to 8770 so the workbench immediately binds & displays this native desktop session ID
+      // 5. ACK to 8770 (validates attempt lease & cancellation state BEFORE starting execution!)
       await hubFetch("/api/v1/engine/desktop/ack", {
         method: "POST",
         body: {

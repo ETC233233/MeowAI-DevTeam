@@ -316,12 +316,24 @@ def _reserve_deepseek_desktop_budget(
     permission_preset: str,
     override_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str, str]:
-    """Enforce cash-pool BudgetGate preflight + atomic reservation before enqueueing a desktop job.
+    """Fail-closed cash-pool BudgetGate preflight + attested account check + atomic reservation.
 
     Returns `(blocked_gate_or_None, reservation_id, claim_receipt)`.
     """
-    if adapter is None:
-        return None, "", ""
+    if adapter is None or adapter.budget_gate is None:
+        return {
+            "allowed": False,
+            "gate": "budget_gate",
+            "code": "BUDGET_GATE_REQUIRED",
+            "reason": "DeepSeek 桌面原生融合必须启用现金池 BudgetGate，已拒绝未受控派发",
+        }, "", ""
+    if getattr(adapter.engine, "require_attested_quota", False) and not adapter._has_attested_harness_identity():
+        return {
+            "allowed": False,
+            "gate": "execution_admission",
+            "code": "ACCOUNT_UNVERIFIED",
+            "reason": "Harness 登录身份尚未与查询钱包核验，拒绝桌面融合派发",
+        }, "", ""
     gate = adapter.check_cash_pool_gate(
         task_id=task_id,
         execution_id=dispatch_id,
@@ -330,8 +342,6 @@ def _reserve_deepseek_desktop_budget(
     )
     if not gate.get("allowed"):
         return gate, "", ""
-    if adapter.budget_gate is None:
-        return None, "", ""
     launch_digest = hashlib.sha256(
         json.dumps(
             ["deepseek_harness_desktop", task_id, attempt_id, dispatch_id, model_id, effort, workspace_path, permission_preset],
@@ -1571,7 +1581,6 @@ def build_v1_engine_routes(
                         reservation_id=resv_id,
                         claim_receipt=claim_rcpt,
                         override_id=body.override_id,
-                        resume_session_id=(body.conversation_id or ""),
                     )
                     launch_started = True
                     result["attempt"] = engine.get_attempt(attempt["attempt_id"])
@@ -3869,7 +3878,7 @@ def build_v1_engine_routes(
     async def desktop_heartbeat_endpoint(r: Request):
         binding, broker = _require_desktop_fusion_binding(r)
         body = await payload(r, V1DesktopHeartbeatInput)
-        rec = broker.record_heartbeat(
+        ok, rec = broker.record_heartbeat(
             client_app=binding["client_app"],
             binding_id=binding["binding_id"],
             plugin_version=body.plugin_version,
@@ -3878,6 +3887,16 @@ def build_v1_engine_routes(
             model_id=str(binding.get("model_id") or ""),
             session_id=str(binding.get("session_id") or ""),
         )
+        if not ok:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "code": "DESKTOP_HOST_OCCUPIED",
+                    "detail": "该客户端已有另一桌面融合宿主在线，禁止抢占活跃绑定",
+                },
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
         return JSONResponse({"ok": True, "client": rec}, headers={"Cache-Control": "no-store"})
 
     async def desktop_queue_endpoint(r: Request):
@@ -3897,272 +3916,356 @@ def build_v1_engine_routes(
     async def desktop_ack_endpoint(r: Request):
         binding, broker = _require_desktop_fusion_binding(r)
         body = await payload(r, V1DesktopAckInput)
-        job = broker.ack_job(
+        existing_job = broker.get_job(body.dispatch_id)
+        if existing_job is None or existing_job["target_binding_id"] != binding["binding_id"]:
+            raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
+        try:
+            att = engine.get_attempt(existing_job["attempt_id"])
+        except EngineError:
+            raise Problem(404, "对应执行记录不存在")
+        if (
+            att["status"] not in ("QUEUED", "DISPATCHING", "RUNNING")
+            or att["cancel_requested"]
+            or float(att.get("lease_expires_at") or 0.0) <= engine._now()
+        ):
+            broker.request_cancel(body.dispatch_id)
+            raise Problem(409, "任务已取消或租约已过期，拒绝启动桌面会话")
+
+        ack_status, job = broker.ack_job(
             client_app=binding["client_app"],
             binding_id=binding["binding_id"],
             dispatch_id=body.dispatch_id,
             external_session_id=body.external_session_id,
+            selected_provider=body.selected_provider,
+            selected_model=body.selected_model,
+            selected_effort=body.selected_effort,
         )
-        if job is None:
+        if ack_status == "NOT_FOUND" or job is None:
             raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
-        engine.receive_client_report(
-            task_id=job["task_id"],
-            attempt_id=job["attempt_id"],
-            dispatch_id=job["dispatch_id"],
-            report_id=f"dsh-desktop-ack-{job['attempt_id']}",
-            event_type="PROGRESS",
-            payload={
-                "entrypoint": "deepseek_harness_desktop",
-                "external_session_id": body.external_session_id,
-                "selected_provider": body.selected_provider,
-                "selected_model": body.selected_model,
-                "selected_effort": body.selected_effort,
-                "execution_status": "desktop_session_started",
-            },
-            evidence_ref=f"dsh-desktop://{body.external_session_id}",
-            source="deepseek_adapter",
-        )
-        return JSONResponse({"ok": True, "dispatch_id": job["dispatch_id"], "external_session_id": body.external_session_id})
+        if ack_status == "CONFLICT":
+            raise Problem(409, "该派单已取消、已完结或绑定了其他桌面会话")
+        if ack_status == "OK":
+            engine.receive_client_report(
+                task_id=job["task_id"],
+                attempt_id=job["attempt_id"],
+                dispatch_id=job["dispatch_id"],
+                report_id=f"dsh-desktop-ack-{job['attempt_id']}",
+                event_type="PROGRESS",
+                payload={
+                    "entrypoint": "deepseek_harness_desktop",
+                    "external_session_id": body.external_session_id,
+                    "selected_provider": body.selected_provider,
+                    "selected_model": body.selected_model,
+                    "selected_effort": body.selected_effort,
+                    "execution_status": "desktop_session_started",
+                },
+                evidence_ref=f"dsh-desktop://{body.external_session_id}",
+                source="deepseek_adapter",
+            )
+        return JSONResponse({"ok": True, "status": ack_status, "dispatch_id": job["dispatch_id"], "external_session_id": body.external_session_id})
 
     async def desktop_complete_endpoint(r: Request):
         from .deepseek_adapter import extract_deepseek_param_evidence
 
         binding, broker = _require_desktop_fusion_binding(r)
         body = await payload(r, V1DesktopCompleteInput)
-        first, job = broker.mark_completed(
+        comp_status, job = broker.begin_complete(
             client_app=binding["client_app"],
             binding_id=binding["binding_id"],
             dispatch_id=body.dispatch_id,
             external_session_id=body.external_session_id,
         )
-        if job is None:
+        if comp_status == "NOT_FOUND" or job is None:
             raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
-        if not first:
+        if comp_status == "ALREADY_COMPLETED":
             return JSONResponse({"ok": True, "outcome": "ALREADY_COMPLETED", "dispatch_id": job["dispatch_id"]})
+        if comp_status == "IN_FLIGHT":
+            return JSONResponse({"ok": False, "code": "COMPLETION_IN_FLIGHT", "detail": "完结请求正在处理中，请稍后重试"}, status_code=409)
+        if comp_status == "SESSION_MISMATCH":
+            return JSONResponse({"ok": False, "code": "SESSION_MISMATCH", "detail": "完结回包的会话 ID 与 ACK 绑定不一致"}, status_code=409)
 
+        is_cancelled_job = comp_status == "PROCEED_CANCELLED"
         tid = job["task_id"]
         aid = job["attempt_id"]
         did = job["dispatch_id"]
         mode = job["mode"]
-        ext_sid = str(body.external_session_id or job.get("external_session_id") or "").strip()
+        ext_sid = str(job.get("external_session_id") or body.external_session_id or "").strip()
         outcome = str(body.outcome or "COMPLETED").strip().upper()
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
         sessions_dir = getattr(active_dsh_adapter, "sessions_dir", None) if active_dsh_adapter is not None else None
+        wt_path = str(job.get("worktree_path") or "").strip()
+        repo_ref = str(job.get("repo_ref") or "").strip()
 
-        # 1. Extract real parameter & cost evidence from local session.v4.jsonl.zstd when present (ZERO raw reasoning!)
-        ev = (
-            await asyncio.to_thread(extract_deepseek_param_evidence, sessions_dir=sessions_dir, session_id=ext_sid)
-            if ext_sid
-            else {"evidence_found": False}
-        )
-        observed_cost = ev.get("observed_cost_cny") if isinstance(ev, dict) else None
+        settled = False
+        budget_settled = bool(job.get("budget_settled"))
+        try:
+            # Non-cancelled COMPLETED/FAILED outcomes require a prior ACK binding the live desktop session
+            if not is_cancelled_job and outcome != "FAILED_NOT_STARTED" and job.get("acked_at") is None:
+                return JSONResponse(
+                    {"ok": False, "code": "ACK_REQUIRED", "detail": "完结回包前必须先完成桌面会话 ACK 绑定"},
+                    status_code=409,
+                )
 
-        # 2. Settle cash-pool BudgetGate reservation cleanly
-        resv_id = str(job.get("reservation_id") or "").strip()
-        if resv_id and active_dsh_adapter is not None and active_dsh_adapter.budget_gate is not None:
-            try:
-                if outcome == "FAILED_NOT_STARTED" and job.get("claim_receipt"):
-                    active_dsh_adapter.budget_gate.release(
+            # 1. Extract real parameter & cost evidence from local session.v4.jsonl.zstd when present (ZERO raw reasoning!)
+            ev = (
+                await asyncio.to_thread(extract_deepseek_param_evidence, sessions_dir=sessions_dir, session_id=ext_sid)
+                if ext_sid
+                else {"evidence_found": False}
+            )
+            observed_cost = ev.get("observed_cost_cny") if isinstance(ev, dict) else None
+
+            # 2. Settle cash-pool BudgetGate reservation fail-closed
+            resv_id = str(job.get("reservation_id") or "").strip()
+            if resv_id and not budget_settled and active_dsh_adapter is not None and active_dsh_adapter.budget_gate is not None:
+                # NEVER release unstarted_receipt once the job was already ACKed!
+                if outcome == "FAILED_NOT_STARTED" and job.get("acked_at") is None and job.get("claim_receipt"):
+                    rel_res = active_dsh_adapter.budget_gate.release(
                         resv_id,
                         unstarted_receipt=job["claim_receipt"],
                         reason=body.error_detail or "desktop_not_started",
                     )
+                    if not rel_res.get("released"):
+                        engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
+                        settled = True
+                        return JSONResponse(
+                            {"ok": False, "code": "BUDGET_SETTLEMENT_PENDING", "detail": "预扣释放未确认，已转入对账"},
+                            status_code=409,
+                        )
+                    budget_settled = True
                 else:
-                    active_dsh_adapter.budget_gate.commit(
+                    if observed_cost is None and engine.require_attested_quota:
+                        # Strict attested mode: never settle unknown cost as 0.0; hold reservation & reconcile!
+                        engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
+                        settled = True
+                        return JSONResponse(
+                            {"ok": False, "code": "COST_EVIDENCE_MISSING", "detail": "缺少本地会话费用证据，已保留预扣并转入对账"},
+                            status_code=409,
+                        )
+                    commit_res = active_dsh_adapter.budget_gate.commit(
                         resv_id,
                         actual_cost=float(observed_cost) if observed_cost is not None else 0.0,
                     )
-            except Exception:
-                pass
+                    if not commit_res.get("committed"):
+                        engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
+                        settled = True
+                        return JSONResponse(
+                            {"ok": False, "code": "BUDGET_SETTLEMENT_PENDING", "detail": "现金预扣结算失败，已保留预扣并转入对账"},
+                            status_code=409,
+                        )
+                    budget_settled = True
 
-        # 3. Record verified parameter evidence & stop confirmation for managed DeepSeek checks
-        obs_model = str(ev.get("observed_model") or "") if ev.get("evidence_found") else str(body.selected_model or "")
-        obs_effort = str(ev.get("observed_effort") or "") if ev.get("evidence_found") else str(body.selected_effort or "")
-        obs_provider = str(ev.get("observed_provider") or "") if ev.get("evidence_found") else str(body.selected_provider or "deepseek-account")
-        param_ev_ref = (
-            str(ev.get("evidence_ref") or "")
-            if ev.get("evidence_found")
-            else (f"dsh-desktop://{ext_sid}#selectModel" if ext_sid else f"dsh-desktop://{aid}")
-        )
-        if obs_model:
+            # 3. Record verified parameter evidence & stop confirmation
+            if ev.get("evidence_found"):
+                obs_model = str(ev.get("observed_model") or "")
+                obs_effort = str(ev.get("observed_effort") or "")
+                obs_provider = str(ev.get("observed_provider") or "")
+                param_ev_ref = str(ev.get("evidence_ref") or "")
+            elif not engine.require_attested_quota and job.get("acked_at") is not None:
+                # Non-attested offline mode: trust ONLY values locked at ACK time (never forged in /complete)
+                obs_model = str(job.get("acked_selected_model") or "")
+                obs_effort = str(job.get("acked_selected_effort") or "")
+                obs_provider = str(job.get("acked_selected_provider") or "deepseek-account")
+                param_ev_ref = f"dsh-desktop://{ext_sid}#ack"
+            else:
+                obs_model = obs_effort = obs_provider = param_ev_ref = ""
+
+            if obs_model:
+                try:
+                    engine.record_attempt_param_evidence(
+                        attempt_id=aid,
+                        dispatch_id=did,
+                        observed_model=obs_model,
+                        observed_effort=obs_effort or None,
+                        observed_provider=obs_provider,
+                        evidence_ref=param_ev_ref,
+                        source="deepseek_harness_adapter",
+                    )
+                except EngineError:
+                    pass
+
+            stop_ev = f"dsh-desktop-exit://{ext_sid or aid}#{outcome.lower()}"
             try:
-                engine.record_attempt_param_evidence(
+                stop_cred = engine.issue_runner_stop_credential(
+                    adapter_id="deepseek_harness_adapter",
+                    task_id=tid,
                     attempt_id=aid,
                     dispatch_id=did,
-                    observed_model=obs_model,
-                    observed_effort=obs_effort or None,
-                    observed_provider=obs_provider,
-                    evidence_ref=param_ev_ref,
-                    source="deepseek_harness_adapter",
+                )
+                engine.record_attempt_stop_confirmation(
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    client_state="STOPPED" if outcome == "COMPLETED" else "FAILED",
+                    evidence_ref=stop_ev,
+                    adapter_token=stop_cred["adapter_token"],
                 )
             except EngineError:
                 pass
 
-        stop_ev = f"dsh-desktop-exit://{ext_sid or aid}#{outcome.lower()}"
-        try:
-            stop_cred = engine.issue_runner_stop_credential(
-                adapter_id="deepseek_harness_adapter",
-                task_id=tid,
-                attempt_id=aid,
-                dispatch_id=did,
-            )
-            engine.record_attempt_stop_confirmation(
-                attempt_id=aid,
-                dispatch_id=did,
-                client_state="STOPPED" if outcome == "COMPLETED" else "FAILED",
-                evidence_ref=stop_ev,
-                adapter_token=stop_cred["adapter_token"],
-            )
-        except EngineError:
-            pass
-
-        report_id = f"dsh-desktop-{aid}"
-        completion = {
-            "entrypoint": "deepseek_harness_desktop",
-            "external_session_id": ext_sid,
-            "outcome": outcome,
-            "final_message": body.final_message or "",
-            "error_detail": body.error_detail or "",
-        }
-        wt_path = str(job.get("worktree_path") or "").strip()
-        repo_ref = str(job.get("repo_ref") or "").strip()
-
-        if mode == "qa_readonly":
-            try:
-                if outcome == "COMPLETED":
-                    target_sha = str(job.get("target_commit_sha") or "").strip()
-                    try:
-                        verdict = parse_codex_qa_verdict(str(body.final_message or ""), target_sha)
-                        passed = verdict["verdict"] == "PASS"
-                        res = engine.receive_client_report(
-                            task_id=tid,
-                            attempt_id=aid,
-                            dispatch_id=did,
-                            report_id=report_id,
-                            event_type="QA_PASSED" if passed else "QA_FAILED",
-                            payload={
-                                **verdict,
-                                "verdict": "PASSED" if passed else "FAILED",
-                                **({} if passed else {"failure_kind": "candidate"}),
-                                "external_session_id": ext_sid,
-                                "entrypoint": "deepseek_harness_desktop",
-                            },
-                            commit_sha=verdict["checked_sha"],
-                            evidence_ref=stop_ev,
-                            source="deepseek_adapter",
-                            worktree_manager=orchestrator.worktree_manager if orchestrator else None,
-                        )
-                        return JSONResponse({"ok": True, "mode": mode, "result": res})
-                    except (ValueError, RecursionError, EngineError) as exc:
-                        reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
-                        engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
-                        engine.enqueue_pipeline_event(
-                            task_id=tid,
-                            attempt_id=aid,
-                            event_type="PIPELINE_ESCALATED",
-                            idempotency_key=f"escalate-desktop-qa-{aid}",
-                            payload={"code": "QA_VERDICT_INVALID", "stage": "auto_qa", "reason": reason[:300]},
-                        )
-                        return JSONResponse({"ok": False, "mode": mode, "code": "QA_VERDICT_INVALID", "detail": reason[:300]})
-                reason = body.error_detail or f"desktop QA outcome={outcome}"
-                engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
-                return JSONResponse({"ok": False, "mode": mode, "detail": reason[:300]})
-            finally:
-                if wt_path and orchestrator is not None and repo_ref:
+            # 4. If job was cancelled before completion, accept stop + budget settlement ONLY (never submit code/QA!)
+            if is_cancelled_job:
+                if mode == "qa_readonly" and wt_path and orchestrator is not None and repo_ref:
                     await asyncio.to_thread(
                         orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
                     )
+                settled = True
+                return JSONResponse({"ok": True, "outcome": "CANCELLED_SETTLED", "budget_settled": budget_settled})
 
-        if mode == "readonly":
-            if outcome == "COMPLETED":
+            report_id = f"dsh-desktop-{aid}"
+            completion = {
+                "entrypoint": "deepseek_harness_desktop",
+                "external_session_id": ext_sid,
+                "outcome": outcome,
+                "final_message": body.final_message or "",
+                "error_detail": body.error_detail or "",
+            }
+
+            if mode == "qa_readonly":
+                try:
+                    if outcome == "COMPLETED":
+                        target_sha = str(job.get("target_commit_sha") or "").strip()
+                        try:
+                            verdict = parse_codex_qa_verdict(str(body.final_message or ""), target_sha)
+                            passed = verdict["verdict"] == "PASS"
+                            res = engine.receive_client_report(
+                                task_id=tid,
+                                attempt_id=aid,
+                                dispatch_id=did,
+                                report_id=report_id,
+                                event_type="QA_PASSED" if passed else "QA_FAILED",
+                                payload={
+                                    **verdict,
+                                    "verdict": "PASSED" if passed else "FAILED",
+                                    **({} if passed else {"failure_kind": "candidate"}),
+                                    "external_session_id": ext_sid,
+                                    "entrypoint": "deepseek_harness_desktop",
+                                },
+                                commit_sha=verdict["checked_sha"],
+                                evidence_ref=stop_ev,
+                                source="deepseek_adapter",
+                                worktree_manager=orchestrator.worktree_manager if orchestrator else None,
+                            )
+                            settled = True
+                            return JSONResponse({"ok": True, "mode": mode, "result": res})
+                        except (ValueError, RecursionError, EngineError) as exc:
+                            reason = f"{exc.code}: {exc.detail}" if isinstance(exc, EngineError) else str(exc)
+                            engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
+                            engine.enqueue_pipeline_event(
+                                task_id=tid,
+                                attempt_id=aid,
+                                event_type="PIPELINE_ESCALATED",
+                                idempotency_key=f"escalate-desktop-qa-{aid}",
+                                payload={"code": "QA_VERDICT_INVALID", "stage": "auto_qa", "reason": reason[:300]},
+                            )
+                            settled = True
+                            return JSONResponse({"ok": False, "mode": mode, "code": "QA_VERDICT_INVALID", "detail": reason[:300]})
+                    reason = body.error_detail or f"desktop QA outcome={outcome}"
+                    engine.pause_qa_review(attempt_id=aid, dispatch_id=did, reason=reason[:500], source="deepseek_adapter")
+                    settled = True
+                    return JSONResponse({"ok": False, "mode": mode, "detail": reason[:300]})
+                finally:
+                    if wt_path and orchestrator is not None and repo_ref:
+                        await asyncio.to_thread(
+                            orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
+                        )
+
+            if mode == "readonly":
+                if outcome == "COMPLETED":
+                    engine.receive_client_report(
+                        task_id=tid,
+                        attempt_id=aid,
+                        dispatch_id=did,
+                        report_id=report_id,
+                        event_type="PROGRESS",
+                        payload={**completion, "execution_status": "completed_readonly"},
+                        evidence_ref=stop_ev,
+                        source="deepseek_adapter",
+                    )
+                    engine.release_readonly_attempt(
+                        attempt_id=aid,
+                        dispatch_id=did,
+                        evidence_ref=stop_ev,
+                        source="deepseek_adapter",
+                    )
+                    settled = True
+                    return JSONResponse({"ok": True, "mode": mode, "outcome": "COMPLETED_READONLY"})
+                engine.fail_attempt(
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    reason=body.error_detail or f"desktop readonly outcome={outcome}",
+                    source="deepseek_adapter",
+                )
+                settled = True
+                return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
+
+            # mode == "write"
+            if outcome != "COMPLETED":
+                if outcome == "FAILED_NOT_STARTED" and job.get("acked_at") is None and wt_path and orchestrator is not None and repo_ref:
+                    await asyncio.to_thread(
+                        orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
+                    )
                 engine.receive_client_report(
                     task_id=tid,
                     attempt_id=aid,
                     dispatch_id=did,
                     report_id=report_id,
-                    event_type="PROGRESS",
-                    payload={**completion, "execution_status": "completed_readonly"},
+                    event_type="FAILED",
+                    payload={**completion, "reason": body.error_detail or f"desktop write outcome={outcome}"},
                     evidence_ref=stop_ev,
                     source="deepseek_adapter",
                 )
-                engine.release_readonly_attempt(
-                    attempt_id=aid,
-                    dispatch_id=did,
-                    evidence_ref=stop_ev,
-                    source="deepseek_adapter",
+                settled = True
+                return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
+
+            def _submit_desktop_wt() -> str:
+                if orchestrator is None or not wt_path or not job.get("repo_path") or not job.get("base_sha"):
+                    raise WorktreeError("WORKTREE_REQUIRED", "DeepSeek desktop write submission requires an isolated worktree")
+                return orchestrator.worktree_manager.submit_attempt_worktree(
+                    repo_path=Path(job["repo_path"]),
+                    worktree_path=wt_path,
+                    base_sha=str(job["base_sha"]),
                 )
-                return JSONResponse({"ok": True, "mode": mode, "outcome": "COMPLETED_READONLY"})
-            engine.fail_attempt(
-                attempt_id=aid,
-                dispatch_id=did,
-                reason=body.error_detail or f"desktop readonly outcome={outcome}",
-                source="deepseek_adapter",
-            )
-            return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
 
-        # mode == "write"
-        if outcome != "COMPLETED":
-            if outcome == "FAILED_NOT_STARTED" and wt_path and orchestrator is not None and repo_ref:
-                await asyncio.to_thread(
-                    orchestrator.cleanup_attempt_worktree, repo_ref=repo_ref, worktree_path=wt_path
-                )
-            engine.receive_client_report(
-                task_id=tid,
-                attempt_id=aid,
-                dispatch_id=did,
-                report_id=report_id,
-                event_type="FAILED",
-                payload={**completion, "reason": body.error_detail or f"desktop write outcome={outcome}"},
-                evidence_ref=stop_ev,
-                source="deepseek_adapter",
-            )
-            return JSONResponse({"ok": False, "mode": mode, "outcome": outcome})
-
-        def _submit_desktop_wt() -> str:
-            if orchestrator is None or not wt_path or not job.get("repo_path") or not job.get("base_sha"):
-                raise WorktreeError("WORKTREE_REQUIRED", "DeepSeek desktop write submission requires an isolated worktree")
-            return orchestrator.worktree_manager.submit_attempt_worktree(
-                repo_path=Path(job["repo_path"]),
-                worktree_path=wt_path,
-                base_sha=str(job["base_sha"]),
-            )
-
-        try:
-            submitted = await asyncio.to_thread(
-                engine.submit_deepseek_worktree,
-                task_id=tid,
-                attempt_id=aid,
-                dispatch_id=did,
-                report_id=report_id,
-                submit_fn=_submit_desktop_wt,
-                payload=completion,
-                evidence_ref=stop_ev,
-            )
-        except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
-            if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
-                return JSONResponse({"ok": True, "mode": mode, "outcome": "ALREADY_SETTLED"})
-            engine.receive_client_report(
-                task_id=tid,
-                attempt_id=aid,
-                dispatch_id=did,
-                report_id=report_id,
-                event_type="FAILED",
-                payload={**completion, "reason": str(exc)[:500]},
-                evidence_ref=stop_ev,
-                source="deepseek_adapter",
-            )
-            return JSONResponse({"ok": False, "mode": mode, "detail": str(exc)[:300]})
-        active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
-        if submitted.get("outcome") == "RECORDED" and (active_sched is None or not active_sched.is_running):
-            if orchestrator is not None:
-                await asyncio.to_thread(
-                    orchestrator.auto_verify_on_submitted,
+            try:
+                submitted = await asyncio.to_thread(
+                    engine.submit_deepseek_worktree,
                     task_id=tid,
                     attempt_id=aid,
-                    report_result={"status": submitted["outcome"], "attempt": submitted["attempt"]},
-                    event_type="SUBMITTED",
+                    dispatch_id=did,
+                    report_id=report_id,
+                    submit_fn=_submit_desktop_wt,
+                    payload=completion,
+                    evidence_ref=stop_ev,
                 )
-        return JSONResponse({"ok": True, "mode": mode, "submitted": submitted})
+            except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
+                    settled = True
+                    return JSONResponse({"ok": True, "mode": mode, "outcome": "ALREADY_SETTLED"})
+                engine.receive_client_report(
+                    task_id=tid,
+                    attempt_id=aid,
+                    dispatch_id=did,
+                    report_id=report_id,
+                    event_type="FAILED",
+                    payload={**completion, "reason": str(exc)[:500]},
+                    evidence_ref=stop_ev,
+                    source="deepseek_adapter",
+                )
+                settled = True
+                return JSONResponse({"ok": False, "mode": mode, "detail": str(exc)[:300]})
+            active_sched = getattr(r.app.state, "v1_scheduler", None) or scheduler
+            if submitted.get("outcome") == "RECORDED" and (active_sched is None or not active_sched.is_running):
+                if orchestrator is not None:
+                    await asyncio.to_thread(
+                        orchestrator.auto_verify_on_submitted,
+                        task_id=tid,
+                        attempt_id=aid,
+                        report_result={"status": submitted["outcome"], "attempt": submitted["attempt"]},
+                        event_type="SUBMITTED",
+                    )
+            settled = True
+            return JSONResponse({"ok": True, "mode": mode, "submitted": submitted})
+        finally:
+            broker.finish_complete(did, settled=settled, budget_settled=budget_settled, cancelled=is_cancelled_job)
 
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),

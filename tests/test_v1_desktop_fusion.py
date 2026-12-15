@@ -194,6 +194,24 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
             self.assertTrue(wt_path.is_dir())
 
             # 6. Desktop plugin polls queue, receives job locked to isolated Worktree, and ACKs with native session ID
+            # Also verify B1: a second binding for the SAME client_app cannot hijack the active desktop host (409)
+            _bid_ds2, tok_ds2 = self._issue_mcp_binding(
+                client, client_app="deepseek_harness", model_id="deepseek-v4.1-flash-1017", session_id="dsh-hijacker"
+            )
+            hdr_ds2 = {"Origin": ORIGIN, "Authorization": f"Bearer {tok_ds2}"}
+            hijack_hb = client.post("/api/v1/engine/desktop/heartbeat", headers=hdr_ds2, json={"plugin_version": "1.2.1"})
+            self.assertEqual((hijack_hb.status_code, hijack_hb.json()["code"]), (409, "DESKTOP_HOST_OCCUPIED"))
+            # Second binding sees ZERO jobs belonging to host 1
+            self.assertEqual(client.get("/api/v1/engine/desktop/queue?wait_seconds=0", headers=hdr_ds2).json()["jobs"], [])
+
+            # B3: Completing BEFORE ACK is rejected with 409 ACK_REQUIRED (and job remains retryable!)
+            pre_ack_comp = client.post(
+                "/api/v1/engine/desktop/complete",
+                headers=hdr_ds,
+                json={"dispatch_id": "fusion-write-001", "external_session_id": "forged", "outcome": "COMPLETED"},
+            )
+            self.assertEqual((pre_ack_comp.status_code, pre_ack_comp.json()["code"]), (409, "ACK_REQUIRED"))
+
             q = client.get("/api/v1/engine/desktop/queue?wait_seconds=0", headers=hdr_ds)
             self.assertEqual(q.status_code, 200, q.text)
             jobs = q.json()["jobs"]
@@ -212,11 +230,19 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
                     "dispatch_id": "fusion-write-001",
                     "external_session_id": "dsh-native-write-01",
                     "selected_provider": "deepseek-account",
-                    "selected_model": "deepseek-flash",
+                    "selected_model": "deepseek-v4.1-flash-1017",
                     "selected_effort": "medium",
                 },
             )
             self.assertEqual(ack.status_code, 200, ack.text)
+
+            # B3: Completing with a DIFFERENT external_session_id is rejected 409 SESSION_MISMATCH
+            bad_sid_comp = client.post(
+                "/api/v1/engine/desktop/complete",
+                headers=hdr_ds,
+                json={"dispatch_id": "fusion-write-001", "external_session_id": "wrong-sess", "outcome": "COMPLETED"},
+            )
+            self.assertEqual((bad_sid_comp.status_code, bad_sid_comp.json()["code"]), (409, "SESSION_MISMATCH"))
 
             # 7. Native desktop session edits val.py in isolated worktree -> completes -> 8770 commits + auto-verifies!
             (wt_path / "val.py").write_text("X = 2\n", encoding="utf-8")
@@ -302,7 +328,13 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
             client.post(
                 "/api/v1/engine/desktop/ack",
                 headers=hdr_ds,
-                json={"dispatch_id": "fusion-qa-001", "external_session_id": "dsh-native-qa-01"},
+                json={
+                    "dispatch_id": "fusion-qa-001",
+                    "external_session_id": "dsh-native-qa-01",
+                    "selected_provider": "deepseek-account",
+                    "selected_model": "deepseek-v4.1-flash-1017",
+                    "selected_effort": "high",
+                },
             )
             verdict_json = json.dumps({"verdict": "PASS", "checked_sha": target_sha, "findings": []})
             qa_comp = client.post(
@@ -349,6 +381,19 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
                 q_cancel["cancels"],
                 [{"dispatch_id": "fusion-cancel-01", "session_id": "dsh-native-cancel-01"}],
             )
+            # B4: Post-cancel final stop/settlement callback MUST be accepted (CANCELLED_SETTLED) and settle budget!
+            c_settle = client.post(
+                "/api/v1/engine/desktop/complete",
+                headers=hdr_ds,
+                json={
+                    "dispatch_id": "fusion-cancel-01",
+                    "external_session_id": "dsh-native-cancel-01",
+                    "outcome": "CANCELLED",
+                },
+            )
+            self.assertEqual(c_settle.status_code, 200, c_settle.text)
+            self.assertEqual(c_settle.json()["outcome"], "CANCELLED_SETTLED")
+            self.assertTrue(c_settle.json()["budget_settled"])
 
     def test_installer_dry_run_apply_and_plugin_js_syntax(self) -> None:
         cordis = self.root / "cordis.patch.yml"
@@ -356,24 +401,33 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
         tok_file.write_text("mcp-fake-token-never-embedded\n", encoding="utf-8")
         sample = (
             "- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n"
-            "- insert:\n    - id: meowai-team\n      name: '@deepseek-ai/dsh-mcp-client'\n"
+            "- insert:\n"
+            "    - id: meowai-team\n      name: '@deepseek-ai/dsh-mcp-client'\n"
+            "    - id: keep-sibling-plugin\n      name: 'keep-sibling'\n"
             "- insert:\n    - id: dot-meowai-desktop-inbox\n      name: 'old.mjs'\n"
             "- insert:\n    - id: dsh-claude-bridge-wake\n      name: dsh-claude-bridge-wake\n"
         )
         cordis.write_text(sample, encoding="utf-8")
+
+        # B6: Non-loopback --hub-url MUST be rejected (rc=2)
+        rc_evil = installer_main([
+            "--cordis-patch", str(cordis), "--token-file", str(tok_file), "--hub-url", "https://evil.example:8770",
+        ])
+        self.assertEqual(rc_evil, 2)
 
         # Dry-run MUST NOT modify file or create backup
         rc_dry = installer_main(["--cordis-patch", str(cordis), "--token-file", str(tok_file), "--archive-legacy"])
         self.assertEqual(rc_dry, 0)
         self.assertEqual(cordis.read_text(encoding="utf-8"), sample)
 
-        # Apply writes backup, strips legacy blocks, inserts meowai-desktop-fusion with tokenFile (NEVER raw token!)
+        # Apply writes backup, strips ONLY legacy items (preserving sibling!), inserts meowai-desktop-fusion with tokenFile
         rc_apply = installer_main(["--cordis-patch", str(cordis), "--token-file", str(tok_file), "--archive-legacy", "--apply"])
         self.assertEqual(rc_apply, 0)
         backups = list(self.root.glob("cordis.patch.yml.bak-meowai-fusion-*"))
         self.assertEqual(len(backups), 1)
         new_txt = cordis.read_text(encoding="utf-8")
         self.assertIn("id: meowai-desktop-fusion", new_txt)
+        self.assertIn("id: keep-sibling-plugin", new_txt)
         self.assertIn("tokenFile:", new_txt)
         self.assertNotIn("mcp-fake-token-never-embedded", new_txt)
         self.assertNotIn("dot-meowai-desktop-inbox", new_txt)

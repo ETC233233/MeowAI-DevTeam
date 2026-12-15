@@ -1,23 +1,13 @@
 """Native Desktop Client Fusion Broker for MeowAI 1.2+.
 
-Instead of spawning isolated headless CLI subshells with separate auth/config,
-this broker lets running native desktop clients (starting with DeepSeek Harness
-Desktop via its Cordis plugin, and extensible to Antigravity Sidecar) connect
-directly to 8770 over authenticated loopback HTTP:
-
-1. Desktop plugin heartbeats (`POST /api/v1/engine/desktop/heartbeat`) using
-   its Owner-issued scoped MCP binding token (never raw Owner token).
-2. When 8770 dispatches a task / auto-rework / auto-QA to that client, 8770
-   still enforces ALL quota/BudgetGate reservations and creates the isolated
-   Git Worktree, then pushes a structured job into this broker.
-3. Desktop plugin long-polls (`GET /api/v1/engine/desktop/queue?wait_seconds=20`)
-   and immediately wakes via `asyncio.Event`, creates a native session inside the
-   running desktop app bound to the Worktree, sets model/effort & sandbox preset,
-   and sends `POST /api/v1/engine/desktop/ack` with `external_session_id`.
-4. On turn completion (or failure), the plugin calls
-   `POST /api/v1/engine/desktop/complete` with clean assistant output (zero raw
-   reasoning), feeding directly back into 8770's Outbox -> auto-verify -> auto-QA
-   -> Owner merge pipeline.
+Security & convergence guarantees:
+1. Per-binding host lock: a second MCP binding for the same client_app cannot hijack
+   an active online desktop host while its heartbeat is unexpired (409).
+2. Per-binding routing & cancellation: jobs and cancel notifications are keyed strictly
+   by `(client_app, target_binding_id)` and delivered only to the owning binding.
+3. Retryable completion state machine: jobs transition `QUEUED -> ACKED -> COMPLETING -> COMPLETED`
+   (or `CANCELLED -> CANCELLED_SETTLED`), so mid-completion errors remain safely retryable
+   and post-cancel stop/settlement callbacks are still accepted without allowing code/QA submission.
 """
 from __future__ import annotations
 
@@ -40,21 +30,24 @@ class DesktopFusionBroker:
         self._clock = clock or time.time
         self._heartbeat_ttl = float(heartbeat_ttl_seconds)
         self._lock = threading.RLock()
-        # client_app -> {binding_id, plugin_version, capabilities, active_sessions, last_heartbeat_at, session_id, model_id}
+        # client_app -> {binding_id, plugin_version, capabilities, active_sessions, last_heartbeat_at, expires_at, ...}
         self._clients: dict[str, dict[str, Any]] = {}
         # dispatch_id -> job dict
         self._jobs: dict[str, dict[str, Any]] = {}
-        # client_app -> list of (dispatch_id, external_session_id) cancel notifications
-        self._pending_cancels: dict[str, list[dict[str, str]]] = {}
-        # client_app -> set of (loop, asyncio.Event) waiting long-pollers
-        self._waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+        # (client_app, binding_id) -> list of {dispatch_id, session_id}
+        self._pending_cancels: dict[tuple[str, str], list[dict[str, str]]] = {}
+        # (client_app, binding_id) -> set of (loop, asyncio.Event)
+        self._waiters: dict[tuple[str, str], set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 
     def _now(self) -> float:
         return float(self._clock())
 
-    def _wake_waiters(self, client_app: str) -> None:
+    def _wake_waiters(self, client_app: str, binding_id: str = "") -> None:
         with self._lock:
-            waiters = list(self._waiters.get(client_app, ()))
+            waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+            for (app_k, bid_k), wset in self._waiters.items():
+                if app_k == client_app and (not binding_id or bid_k == binding_id):
+                    waiters.extend(wset)
         for loop, ev in waiters:
             try:
                 loop.call_soon_threadsafe(ev.set)
@@ -71,13 +64,22 @@ class DesktopFusionBroker:
         active_sessions: list[str] | None = None,
         model_id: str = "",
         session_id: str = "",
-    ) -> dict[str, Any]:
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record heartbeat. Returns `(False, active_owner)` if another binding holds an unexpired lease."""
         app_key = str(client_app or "").strip().lower()
+        clean_bid = str(binding_id or "").strip()
         now = self._now()
         with self._lock:
+            existing = self._clients.get(app_key)
+            if (
+                existing is not None
+                and existing.get("binding_id") != clean_bid
+                and float(existing.get("expires_at") or 0.0) > now
+            ):
+                return False, deepcopy(existing)
             rec = {
                 "client_app": app_key,
-                "binding_id": str(binding_id or "").strip(),
+                "binding_id": clean_bid,
                 "plugin_version": str(plugin_version or "1.0").strip()[:64],
                 "capabilities": [str(c).strip() for c in (capabilities or []) if str(c).strip()][:20],
                 "active_sessions": [str(s).strip() for s in (active_sessions or []) if str(s).strip()][:20],
@@ -87,7 +89,7 @@ class DesktopFusionBroker:
                 "expires_at": now + self._heartbeat_ttl,
             }
             self._clients[app_key] = rec
-            return deepcopy(rec)
+            return True, deepcopy(rec)
 
     def is_online(self, client_app: str) -> bool:
         app_key = str(client_app or "").strip().lower()
@@ -112,8 +114,9 @@ class DesktopFusionBroker:
             for app_key, rec in sorted(self._clients.items()):
                 online = float(rec.get("expires_at") or 0.0) > now
                 queued = sum(
-                    1 for j in self._jobs.values()
-                    if j["client_app"] == app_key and j["state"] in ("QUEUED", "ACKED")
+                    1
+                    for j in self._jobs.values()
+                    if j["client_app"] == app_key and j["state"] in ("QUEUED", "ACKED", "COMPLETING")
                 )
                 clients_out[app_key] = {
                     "online": online,
@@ -154,7 +157,6 @@ class DesktopFusionBroker:
         reservation_id: str = "",
         claim_receipt: str = "",
         override_id: str | None = None,
-        resume_session_id: str = "",
     ) -> dict[str, Any]:
         app_key = str(client_app or "").strip().lower()
         now = self._now()
@@ -163,7 +165,9 @@ class DesktopFusionBroker:
             if existing is not None:
                 return deepcopy(existing)
             client_rec = self._clients.get(app_key)
-            target_binding = str(client_rec["binding_id"]) if client_rec else ""
+            if client_rec is None or float(client_rec.get("expires_at") or 0.0) <= now:
+                raise RuntimeError(f"desktop fusion host offline for {app_key}")
+            target_binding = str(client_rec["binding_id"])
             job = {
                 "dispatch_id": dispatch_id,
                 "client_app": app_key,
@@ -187,16 +191,19 @@ class DesktopFusionBroker:
                 "reservation_id": reservation_id,
                 "claim_receipt": claim_receipt,
                 "override_id": override_id,
-                "resume_session_id": resume_session_id,
                 "state": "QUEUED",
                 "external_session_id": "",
+                "acked_selected_provider": "",
+                "acked_selected_model": "",
+                "acked_selected_effort": "",
+                "budget_settled": False,
                 "created_at": now,
                 "acked_at": None,
                 "completed_at": None,
             }
             self._jobs[dispatch_id] = job
             out = deepcopy(job)
-        self._wake_waiters(app_key)
+        self._wake_waiters(app_key, target_binding)
         return out
 
     def _public_job_view(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -214,7 +221,6 @@ class DesktopFusionBroker:
             "provider": job["provider"],
             "dsh_model": job["dsh_model"],
             "timeout_ms": job["timeout_ms"],
-            "resume_session_id": job["resume_session_id"],
         }
 
     def _collect_poll_payload(self, app_key: str, binding_id: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
@@ -224,9 +230,9 @@ class DesktopFusionBroker:
                 for j in self._jobs.values()
                 if j["client_app"] == app_key
                 and j["state"] == "QUEUED"
-                and (not j["target_binding_id"] or j["target_binding_id"] == binding_id)
+                and j["target_binding_id"] == binding_id
             ]
-            cancels = list(self._pending_cancels.pop(app_key, []))
+            cancels = list(self._pending_cancels.pop((app_key, binding_id), []))
         return jobs, cancels
 
     async def poll_jobs(
@@ -237,36 +243,36 @@ class DesktopFusionBroker:
         wait_seconds: float = 0.0,
     ) -> dict[str, Any]:
         app_key = str(client_app or "").strip().lower()
-        # Refresh heartbeat implicitly when the fused plugin polls
+        clean_bid = str(binding_id or "").strip()
         with self._lock:
             rec = self._clients.get(app_key)
-            if rec and rec.get("binding_id") == binding_id:
+            if rec and rec.get("binding_id") == clean_bid:
                 now = self._now()
                 rec["last_heartbeat_at"] = now
                 rec["expires_at"] = now + self._heartbeat_ttl
-        jobs, cancels = self._collect_poll_payload(app_key, binding_id)
+        jobs, cancels = self._collect_poll_payload(app_key, clean_bid)
         if jobs or cancels or wait_seconds <= 0:
             return {"jobs": jobs, "cancels": cancels}
 
         loop = asyncio.get_running_loop()
         ev = asyncio.Event()
+        key = (app_key, clean_bid)
         entry = (loop, ev)
         with self._lock:
-            self._waiters.setdefault(app_key, set()).add(entry)
+            self._waiters.setdefault(key, set()).add(entry)
         try:
-            # Re-check after registering waiter to prevent lost wakeup
-            jobs, cancels = self._collect_poll_payload(app_key, binding_id)
+            jobs, cancels = self._collect_poll_payload(app_key, clean_bid)
             if jobs or cancels:
                 return {"jobs": jobs, "cancels": cancels}
             try:
                 await asyncio.wait_for(ev.wait(), timeout=min(max(float(wait_seconds), 0.1), 25.0))
             except asyncio.TimeoutError:
                 pass
-            jobs, cancels = self._collect_poll_payload(app_key, binding_id)
+            jobs, cancels = self._collect_poll_payload(app_key, clean_bid)
             return {"jobs": jobs, "cancels": cancels}
         finally:
             with self._lock:
-                self._waiters.get(app_key, set()).discard(entry)
+                self._waiters.get(key, set()).discard(entry)
 
     def ack_job(
         self,
@@ -275,65 +281,101 @@ class DesktopFusionBroker:
         binding_id: str,
         dispatch_id: str,
         external_session_id: str,
-    ) -> dict[str, Any] | None:
+        selected_provider: str = "",
+        selected_model: str = "",
+        selected_effort: str = "",
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically ACK a QUEUED job. Returns `(status, job)` where status in ('OK', 'IDEMPOTENT', 'NOT_FOUND', 'CONFLICT')."""
         app_key = str(client_app or "").strip().lower()
+        clean_bid = str(binding_id or "").strip()
+        clean_sid = str(external_session_id or "").strip()[:128]
         now = self._now()
         with self._lock:
             job = self._jobs.get(dispatch_id)
-            if job is None or job["client_app"] != app_key:
-                return None
-            if job["target_binding_id"] and job["target_binding_id"] != binding_id:
-                return None
-            if job["state"] == "QUEUED":
-                job["state"] = "ACKED"
-                job["acked_at"] = now
-            if external_session_id:
-                job["external_session_id"] = str(external_session_id).strip()[:128]
-            return deepcopy(job)
+            if job is None or job["client_app"] != app_key or job["target_binding_id"] != clean_bid:
+                return "NOT_FOUND", None
+            if job["state"] in ("CANCELLED", "CANCELLED_SETTLED", "COMPLETED", "COMPLETING"):
+                return "CONFLICT", deepcopy(job)
+            if job["state"] == "ACKED":
+                if job["external_session_id"] == clean_sid:
+                    return "IDEMPOTENT", deepcopy(job)
+                return "CONFLICT", deepcopy(job)
+            job["state"] = "ACKED"
+            job["acked_at"] = now
+            job["external_session_id"] = clean_sid
+            job["acked_selected_provider"] = str(selected_provider or "").strip()[:64]
+            job["acked_selected_model"] = str(selected_model or "").strip()[:128]
+            job["acked_selected_effort"] = str(selected_effort or "").strip()[:32]
+            return "OK", deepcopy(job)
 
     def get_job(self, dispatch_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(dispatch_id)
             return deepcopy(job) if job is not None else None
 
-    def mark_completed(
+    def begin_complete(
         self,
         *,
         client_app: str,
         binding_id: str,
         dispatch_id: str,
         external_session_id: str = "",
-    ) -> tuple[bool, dict[str, Any] | None]:
-        """Atomically transition a desktop job to COMPLETED. Returns (first_completion, job)."""
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Acquire exclusive completion lock for a job.
+
+        Returns `(status, job)`:
+          - `'PROCEED'`: caller owns completion processing (`state` -> `'COMPLETING'`)
+          - `'PROCEED_CANCELLED'`: job was cancelled; caller should record stop/budget settlement ONLY
+          - `'ALREADY_COMPLETED'`: already finalized
+          - `'IN_FLIGHT'`: another completion request is currently running
+          - `'NOT_FOUND'`: unknown dispatch_id or binding mismatch
+          - `'SESSION_MISMATCH'`: external_session_id does not match ACKed session
+        """
         app_key = str(client_app or "").strip().lower()
-        now = self._now()
+        clean_bid = str(binding_id or "").strip()
+        clean_sid = str(external_session_id or "").strip()[:128]
         with self._lock:
             job = self._jobs.get(dispatch_id)
-            if job is None or job["client_app"] != app_key:
-                return False, None
-            if job["target_binding_id"] and job["target_binding_id"] != binding_id:
-                return False, None
-            if external_session_id and not job.get("external_session_id"):
-                job["external_session_id"] = str(external_session_id).strip()[:128]
-            if job["state"] in ("COMPLETED", "CANCELLED"):
-                return False, deepcopy(job)
-            job["state"] = "COMPLETED"
-            job["completed_at"] = now
-            return True, deepcopy(job)
+            if job is None or job["client_app"] != app_key or job["target_binding_id"] != clean_bid:
+                return "NOT_FOUND", None
+            if job["state"] in ("COMPLETED", "CANCELLED_SETTLED"):
+                return "ALREADY_COMPLETED", deepcopy(job)
+            if job["state"] == "COMPLETING":
+                return "IN_FLIGHT", deepcopy(job)
+            if job["acked_at"] is not None and job["external_session_id"] and clean_sid and clean_sid != job["external_session_id"]:
+                return "SESSION_MISMATCH", deepcopy(job)
+            prev_state = job["state"]
+            job["prev_state"] = prev_state
+            job["state"] = "COMPLETING"
+            return ("PROCEED_CANCELLED" if prev_state == "CANCELLED" else "PROCEED"), deepcopy(job)
+
+    def finish_complete(self, dispatch_id: str, *, settled: bool, budget_settled: bool = False, cancelled: bool = False) -> None:
+        with self._lock:
+            job = self._jobs.get(dispatch_id)
+            if job is None:
+                return
+            if budget_settled:
+                job["budget_settled"] = True
+            if settled:
+                job["state"] = "CANCELLED_SETTLED" if cancelled else "COMPLETED"
+                job["completed_at"] = self._now()
+            else:
+                # Roll back to prior state so caller can safely retry after transient failure
+                job["state"] = str(job.get("prev_state") or "ACKED")
 
     def request_cancel(self, dispatch_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(dispatch_id)
-            if job is None or job["state"] in ("COMPLETED", "CANCELLED"):
+            if job is None or job["state"] in ("COMPLETED", "CANCELLED", "CANCELLED_SETTLED"):
                 return None
             job["state"] = "CANCELLED"
-            job["completed_at"] = self._now()
             app_key = job["client_app"]
+            target_bid = job["target_binding_id"]
             ext_sid = str(job.get("external_session_id") or "").strip()
-            if ext_sid:
-                self._pending_cancels.setdefault(app_key, []).append(
+            if ext_sid and target_bid:
+                self._pending_cancels.setdefault((app_key, target_bid), []).append(
                     {"dispatch_id": dispatch_id, "session_id": ext_sid}
                 )
             out = deepcopy(job)
-        self._wake_waiters(app_key)
+        self._wake_waiters(app_key, target_bid)
         return out
