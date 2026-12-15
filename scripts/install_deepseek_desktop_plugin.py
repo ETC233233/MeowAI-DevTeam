@@ -48,6 +48,9 @@ def default_cordis_patch_path() -> Path:
 
 def default_token_file() -> Path:
     local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    preferred = local_app / "MeowAI" / "live-1.0" / "tokens" / "deepseek-dev.token"
+    if preferred.is_file():
+        return preferred
     return local_app / "MeowAI" / "live-1.0" / "mcp_deepseek_harness.token.local.txt"
 
 
