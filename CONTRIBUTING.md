@@ -59,6 +59,6 @@ A useful pull request should include:
 
 Do not claim a feature is complete when only its interface, mock or offline path has been implemented.
 
-## License status
+## License
 
-The repository currently has no LICENSE file. Until the maintainers add an explicit license after reviewing code provenance and dependency obligations, public visibility should not be interpreted as permission to reuse, redistribute or submit contributions under an assumed open-source license. Please discuss proposed contributions with the maintainers before investing substantial work.
+Unless a file or component states otherwise, original MeowAI DevTeam source code and project documentation are licensed under the [Apache License 2.0](LICENSE). Contributions intentionally submitted for inclusion are offered under Apache-2.0, subject to any separate written agreement. Third-party dependencies and external client software remain under their respective licenses and terms. Please preserve existing copyright and attribution notices and identify any third-party code included in a contribution.
