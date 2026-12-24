@@ -191,11 +191,11 @@ MeowAI 会接触开发任务、仓库路径、提交信息、客户端会话元�
 
 第三方依赖及外部客户端仍受各自许可证和服务条款约束。Apache-2.0 不授予使用 MeowAI、第三方或模型厂商商标的权利，也不代表项目与相关厂商存在官方背书关系。
 
-## 许可证状态
+## 许可证
 
-**License: Not yet specified.**
+除另有说明的第三方组件外，MeowAI DevTeam 的原创代码与项目文档采用 [Apache License 2.0](LICENSE)。该许可证允许商业使用、修改、再分发及创建闭源扩展，并提供明确的贡献者专利授权；再分发时须遵守许可证中的版权、许可证副本和修改声明等条件。
 
-仓库当前没有 LICENSE 文件，因此尚未正式声明项目采用 MIT、Apache-2.0、GPL-3.0 或其他开源许可证。我们不会仅为了申请或宣传而擅自标注许可证。正式开放外部复用和贡献前，维护者需要先核对代码来源、第三方依赖及贡献者权利，再选择并添加合适的许可证。
+第三方依赖及外部客户端仍受各自许可证和服务条款约束。Apache-2.0 不授予使用 MeowAI、第三方或模型厂商商标的权利，也不代表项目与相关厂商存在官方背书关系。
 
 ## English overview
 
@@ -207,4 +207,4 @@ MeowAI focuses on orchestration and accountability rather than aggregating model
 
 The project is in an early public development stage. Some local workbench, MCP, task-record and test infrastructure is implemented; fully unattended real-client dispatch, automatic rework and end-to-end independent review are not yet claimed as generally production-ready. See the status table and [release acceptance notes](docs/RELEASE.md) for current limitations.
 
-**License status: no LICENSE file has been added yet.** Public visibility should not be interpreted as a grant of open-source reuse rights.
+**License: Apache-2.0.** Original project code and documentation are licensed under Apache License 2.0, except where a file or third-party component states otherwise.
