@@ -1,3 +1,7 @@
+> **本项目已终止开发。建议使用更为完善的同类项目，继续本项目的研究与开发已无太大意义。**
+
+---
+
 # MeowAI DevTeam
 
 **A Local-First Multi-Agent Software Development Platform**
