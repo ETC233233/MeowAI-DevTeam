@@ -88,6 +88,13 @@ def _canonical_hash(obj: Any) -> str:
 
 
 @dataclass(frozen=True)
+class ReadonlyTarget:
+    member_id: str
+    binding_id: str
+    revision: str
+
+
+@dataclass(frozen=True)
 class DispatchIntent:
     """Digest of caller input, independent of a subsequently changed live route."""
 
@@ -1212,6 +1219,67 @@ class V1ControlEngine:
                 )
             return self._recover_dispatch_tx(conn, existing, intent)
 
+    def _open_readonly_session(self, conn, target, task, profile, effort, now, lease_seconds):
+        """Allocate an L2 session with no writer token and no runner, inside dispatch's transaction."""
+        if task["updated_at"] != target.revision:
+            raise EngineError(409, "STALE_PREVIEW", "任务已更新，请先核对最新范围")
+        if (task["lane"] != "L0_READONLY" or task["task_kind"] not in ("", "repo_scan")
+                or task["preapproved_reviewer_model"] or task["max_auto_reworks"]
+                or profile.pool != "gemini" or profile.client_app != "antigravity"
+                or "repo_scan" not in profile.allowed_task_types):
+            raise EngineError(403, "READONLY_REQUIRED", "MCP 领取只支持已开放的仓库只读检查，不可写入或复核")
+        binding = conn.execute(
+            "SELECT * FROM cockpit_mcp_bindings WHERE binding_id=? AND client_app=? AND model_id=? "
+            "AND status='ACTIVE' AND (expires_at IS NULL OR expires_at>?)",
+            (target.binding_id, profile.client_app, profile.model_id, now + lease_seconds),
+        ).fetchone()
+        if not binding:
+            raise EngineError(403, "SESSION_MISMATCH", "凭据不匹配或将在任务租约内到期，需重新核对目标")
+        if conn.execute(
+            "SELECT 1 FROM sessions s JOIN attempts a ON a.session_id=s.session_id "
+            "JOIN tasks t ON t.active_attempt_id=a.attempt_id WHERE s.mcp_binding_id=? OR "
+            "(s.adapter_id=? AND s.external_session_ref=?) LIMIT 1",
+            (target.binding_id, profile.client_app + "-mcp", binding["session_id"]),
+        ).fetchone():
+            raise EngineError(409, "SESSION_BUSY", "该成员仍有未结束的执行")
+        sid = uuid4().hex
+        stamp = _iso_from_ts(now)
+        conn.execute(
+            "INSERT INTO sessions(session_id,adapter_id,external_session_ref,status,trust_level,"
+            "requested_model,requested_effort,verification_basis,token_expires_at,created_at,updated_at,"
+            "mcp_binding_id,mcp_member_id) VALUES(?,?,?,'ACTIVE','L2',?,?,'mcp:readonly',?,?,?,?,?)",
+            (sid, profile.client_app + "-mcp", binding["session_id"], profile.model_id, effort,
+             binding["expires_at"], stamp, stamp, target.binding_id, target.member_id),
+        )
+        self._append_event(
+            conn, event_type="session.bound", source="mcp:readonly", session_id=sid, task_id=task["task_id"],
+            payload_summary={"member_id": target.member_id, "binding_id": target.binding_id,
+                             "trust_level": "L2", "requested_model": profile.model_id},
+        )
+        return sid
+
+    def my_readonly_assignments(self, binding_id: str) -> list[dict[str, Any]]:
+        """Read-only retrieval does not acknowledge, execute or extend a lease."""
+        with self._lock:
+            now = self._now()
+            attempts = self._conn.execute(
+                "SELECT a.* FROM attempts a JOIN sessions s ON s.session_id=a.session_id "
+                "JOIN tasks t ON t.active_attempt_id=a.attempt_id AND t.task_id=a.task_id "
+                "WHERE s.mcp_binding_id=? AND a.client_entrypoint='mcp_readonly' ORDER BY a.created_at",
+                (binding_id,),
+            ).fetchall()
+            result = []
+            for att in attempts:
+                sess = self.get_session(att["session_id"])
+                self._check_mcp_session(self._conn, sess, binding_id, att["model_id"], now)
+                result.append({
+                    "task": self.get_task(att["task_id"]), "attempt": self._attempt_dict(att),
+                    "member_id": sess["mcp_member_id"],
+                    "stop_required": bool(att["cancel_requested"] or att["status"] == "RECONCILING"
+                                          or (att["lease_expires_at"] or 0) <= now),
+                })
+        return result
+
     def dispatch_attempt(
         self,
         *,
@@ -1229,6 +1297,7 @@ class V1ControlEngine:
         task_kind: str | None = None,
         leader_binding_id: str | None = None,
         leader_epoch: int | None = None,
+        readonly_target: ReadonlyTarget | None = None,
         http_intent: DispatchIntent | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader", "scheduler"):
@@ -1248,6 +1317,9 @@ class V1ControlEngine:
             raise EngineError(status, code, msg) from exc
 
         clean_entrypoint = _clean_text(client_entrypoint, "client_entrypoint", required=False, max_len=64)
+        if readonly_target and (clean_entrypoint or session_id or workspace_path or override_id or rework_from
+                                or not http_intent or actor == "scheduler"):
+            raise EngineError(403, "READONLY_REQUIRED", "只读领取不可指定执行入口、工作区、覆盖凭证或自动返工")
         if clean_entrypoint:
             req_caps: tuple[str, ...] = ("active_wake", "select_model")
             if effort is not None and effort.strip():
@@ -1404,6 +1476,11 @@ class V1ControlEngine:
                     if reject_info is None and session_id is not None:
                         self._check_dispatch_session(conn, srow, profile.model_id, now)
                     if reject_info is None:
+                        if readonly_target:
+                            session_id = self._open_readonly_session(
+                                conn, readonly_target, task_row, profile, resolved_effort, now, lease_seconds,
+                            )
+                            clean_entrypoint = "mcp_readonly"
                         attempt_id = uuid4().hex
                         conn.execute(
                             """
@@ -1451,6 +1528,8 @@ class V1ControlEngine:
                             dispatch_id=clean_dispatch_id,
                             payload_summary={
                                 **({"selection_hash": http_intent.selection_hash} if http_intent else {}),
+                                **({"mode": "mcp_readonly", "member_id": readonly_target.member_id,
+                                    "mcp_binding_id": readonly_target.binding_id} if readonly_target else {}),
                                 "task_kind": task_kind, "rework_from": rework_from,
                                 "pool_id": profile.pool,
                                 "model_id": profile.model_id,
@@ -1879,6 +1958,8 @@ class V1ControlEngine:
                 sess = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
                 if sess is None or sess["status"] != "ACTIVE":
                     reject_info = (403, "SESSION_MISMATCH", "session not found or not ACTIVE")
+                elif att["client_entrypoint"] == "mcp_readonly" or sess["mcp_member_id"] is not None:
+                    reject_info = (403, "SESSION_MISMATCH", "MCP 只读领取不可改绑会话")
                 elif att["session_id"] is not None and att["session_id"] != session_id:
                     reject_info = (403, "SESSION_MISMATCH", "attempt already bound to a different session")
                 else:
@@ -2060,6 +2141,25 @@ class V1ControlEngine:
                 },
             }
 
+    @staticmethod
+    def _finish_readonly(conn, att, clean_ev, now_iso):
+        attempt_id = att["attempt_id"]
+        conn.execute(
+            """
+            UPDATE attempts
+            SET status='CANCELLED',
+                failure_reason='readonly_completed_slot_released',
+                evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref),
+                updated_at=?
+            WHERE attempt_id=?
+            """,
+            (clean_ev, now_iso, attempt_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+            (now_iso, att["task_id"], attempt_id),
+        )
+
     def release_readonly_attempt(
         self,
         *,
@@ -2083,21 +2183,7 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "attempt/dispatch_id not found")
             if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                 return self._attempt_dict(att)
-            conn.execute(
-                """
-                UPDATE attempts
-                SET status='CANCELLED',
-                    failure_reason='readonly_completed_slot_released',
-                    evidence_ref=COALESCE(NULLIF(?, ''), evidence_ref),
-                    updated_at=?
-                WHERE attempt_id=?
-                """,
-                (clean_ev, now_iso, attempt_id),
-            )
-            conn.execute(
-                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                (now_iso, att["task_id"], attempt_id),
-            )
+            self._finish_readonly(conn, att, clean_ev, now_iso)
             self._append_event(
                 conn,
                 event_type="attempt.readonly_completed",
@@ -2418,6 +2504,41 @@ class V1ControlEngine:
             "observed_effort": att["observed_effort"],
         }
 
+    def _readonly_report(self, conn, att, ev_type, body, commit_sha, evidence_ref, now):
+        """Return True if this transition is complete, otherwise use ordinary progress/stop handling."""
+        if commit_sha or ev_type not in ("ACCEPTED", "PROGRESS", "COMPLETED_READONLY", "FAILED", "CANCELLED"):
+            raise EngineError(403, "READONLY_REQUIRED", "只读成员不能提交代码、QA 结论或更改任务状态")
+        allowed = {"mcp_binding_id", "mcp_client_app", "mcp_session_id", "summary", "note", "reason", "checked_sha"}
+        if set(body) - allowed or any(not isinstance(v, str) or len(v) > 4000 for v in body.values()):
+            raise EngineError(422, "INVALID_REQUEST", "只读任务仅接收公开文字摘要、说明、原因和核对的基线")
+        if ev_type == "CANCELLED":
+            return False
+        if att["cancel_requested"] or att["status"] == "RECONCILING" or (att["lease_expires_at"] or 0) <= now:
+            raise EngineError(409, "INVALID_STATE", "已取消或已过期，须停止处理并确认取消")
+        if ev_type == "FAILED":
+            return False
+        if ev_type == "ACCEPTED":
+            if att["status"] != "DISPATCHING":
+                raise EngineError(409, "ALREADY_CLAIMED", "该只读单已领取，请核对原领取回执")
+            conn.execute(
+                "UPDATE attempts SET status='RUNNING',task_progress_at=?,updated_at=? WHERE attempt_id=?",
+                (now, _iso_from_ts(now), att["attempt_id"]),
+            )
+            return True
+        if att["status"] != "RUNNING":
+            raise EngineError(409, "NOT_CLAIMED", "须先使用 ACCEPTED 明确领取该只读单")
+        if ev_type == "PROGRESS":
+            return False
+        _clean_text(body.get("summary"), "summary", max_len=4000)
+        evidence = _clean_text(evidence_ref, "evidence_ref", max_len=500)
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (att["task_id"],)).fetchone()
+        if task["active_attempt_id"] != att["attempt_id"] or task["lane"] != "L0_READONLY":
+            raise EngineError(409, "INVALID_STATE", "只读任务已变更")
+        if task["base_sha"] and task["base_sha"] != body.get("checked_sha"):
+            raise EngineError(409, "BASE_MISMATCH", "检查的 SHA 与任务基线不一致")
+        self._finish_readonly(conn, att, evidence, _iso_from_ts(now))
+        return True
+
     def receive_client_report(
         self,
         *,
@@ -2440,7 +2561,9 @@ class V1ControlEngine:
         ev_type = _clean_text(event_type, "event_type", max_len=64).upper()
         body = payload if isinstance(payload, dict) else {}
 
-        if ev_type not in FORBIDDEN_CLIENT_STATUSES and ev_type not in ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED", "QA_PASSED", "QA_FAILED"):
+        if (ev_type not in FORBIDDEN_CLIENT_STATUSES and ev_type not in
+                ("PROGRESS", "SUBMITTED", "FAILED", "CANCELLED", "QA_PASSED", "QA_FAILED",
+                 "ACCEPTED", "COMPLETED_READONLY")):
             raise EngineError(422, "INVALID_REQUEST", f"unsupported client report event_type: {ev_type}")
 
         payload_hash = _canonical_hash(
@@ -2462,6 +2585,13 @@ class V1ControlEngine:
                     raise EngineError(403, "SESSION_MISMATCH", "不属于当前执行的 MCP 回报")
                 session = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
                 self._check_mcp_session(conn, session, mcp_binding_id, att["model_id"], self._now())
+            readonly_pull = att is not None and att["client_entrypoint"] == "mcp_readonly"
+            if readonly_pull and not mcp_binding_id:
+                raise EngineError(403, "SESSION_MISMATCH", "只读任务仅接受指定成员的 MCP 回报")
+            if not readonly_pull and ev_type in ("ACCEPTED", "COMPLETED_READONLY"):
+                raise EngineError(403, "READONLY_REQUIRED", "此回报仅用于 MCP 只读领取")
+            if ev_type in ("CANCELLED", "FAILED") and body.get("reason") == "readonly_completed_slot_released":
+                raise EngineError(422, "RESERVED_REASON", "只读完成标记由服务端保留")
             writer = None
             if writer_token is not None or source in ("bridge_client", "antigravity-8766") or self._writer_binding(conn, att):
                 writer = self._authenticate_writer(conn, att, task_id, session_id, writer_token,
@@ -2501,6 +2631,9 @@ class V1ControlEngine:
                         self._require_live_writer(conn, att, cancelling=ev_type == "CANCELLED")
                     if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                         reject_info = (409, "INVALID_STATE", f"attempt already terminal: {att['status']}")
+                    elif readonly_pull and self._readonly_report(
+                            conn, att, ev_type, body, commit_sha, evidence_ref, self._now()):
+                        pass  # Transition written. Audit below is shared with other reports.
                     elif ev_type == "SUBMITTED" and conn.execute(
                         "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
                         "AND event_type='qa.dispatched'", (task_id, attempt_id, dispatch_id),

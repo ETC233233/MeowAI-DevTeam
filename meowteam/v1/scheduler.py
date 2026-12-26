@@ -926,6 +926,8 @@ class PipelineScheduler:
 
         if latest_attempt is not None and latest_attempt["status"] in ("COMPLETED_READONLY", "FAILED", "CANCELLED"):
             reason = str(latest_attempt["status"])
+            if reason == "CANCELLED" and latest_attempt["failure_reason"] == "readonly_completed_slot_released":
+                reason = "COMPLETED_READONLY"
             summary["settled_reason"] = reason
             return True, reason, summary
 

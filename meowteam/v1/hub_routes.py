@@ -25,7 +25,7 @@ from ..server import Problem, integer, payload
 from .engine import ACTIVE_ATTEMPT_STATUSES, DispatchIntent, EngineError, V1ControlEngine
 from .scheduler import PipelineScheduler
 from .worktree import WorktreeError
-from . import team_plan
+from . import mcp_readonly, team_plan
 from .quota_collector import (
     DEEPSEEK_API_KEY_ENV,
     DEEPSEEK_BALANCE_URL,
@@ -2961,6 +2961,8 @@ def build_v1_engine_routes(
         ext_ref = str(sess_rec.get("external_session_ref") or "").strip()
         if not ext_ref or ext_ref != str(binding.get("session_id") or "").strip():
             raise Problem(403, "当前 MCP 绑定会话与被派发尝试的独占会话不一致，拒绝回报")
+        if sess_rec.get("mcp_member_id"):
+            mcp_readonly.enrolled(r.app, engine, sess_rec["mcp_member_id"], binding["binding_id"])
         raw_payload = dict(body.payload or {})
         forbidden_keys = sorted(k for k in raw_payload if k in _RESERVED_MCP_REPORT_KEYS)
         if forbidden_keys:
@@ -4297,6 +4299,8 @@ def build_v1_engine_routes(
 
     return [
         *team_plan.routes(engine, require_control_auth, resolve_auth, orchestrator),
+        *mcp_readonly.routes(engine, require_leader_or_control_with_binding, _effective_leader_binding_id,
+                             resolve_scoped_mcp_binding, idem_regex),
         Route("/api/v1/engine/subscriptions", subscriptions_endpoint, methods=["GET"]),
         Route("/api/v1/engine/overview", overview_endpoint, methods=["GET"]),
         Route("/api/v1/engine/desktop/status", desktop_status_endpoint, methods=["GET"]),
