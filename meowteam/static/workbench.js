@@ -317,6 +317,7 @@ async function loadTask(id) {
       }
     }
     if (data.task.task_id !== selected) throw new Error("任务标识不匹配");
+    if (!detail) field($("dispatch"), "kind").value = data.task.verify_cmd_id ? "bugfix" : "repo_scan";
     detail = data;
     renderDetail(data);
   } catch (err) {
@@ -541,8 +542,12 @@ for (const key of ["kind","reviewer"]) {
   $("options").querySelector(".grid").append(field(composer, key).parentElement);
 }
 field(composer, "repo_ref").oninput = fillComposerDefaults;
-field(composer, "mode").onchange = fillComposerDefaults;
-fillComposerDefaults();
+function resetComposerMode() {
+  field(composer, "kind").value = value(composer, "mode") === "code" ? "bugfix" : "repo_scan";
+  fillComposerDefaults();
+}
+field(composer, "mode").onchange = resetComposerMode;
+resetComposerMode();
 function route(form, qa = false) {
   const model = value(form, "model");
   return {model, conversation:value(form,"conversation_id"), plan:{
@@ -597,16 +602,16 @@ submit("composer", async form => {
   }
   const t = await post(`${engine}/tasks`, {...data, base_sha, verify_cmd_id}, leaderEpochHeader());
   form.reset();
-  fillComposerDefaults();
+  resetComposerMode();
   updateRoute(form);
   await selectTask(t.task_id, true);
+  if (selected === t.task_id) field($("dispatch"), "kind").value = target.plan.kind;
   notify(`已建单 · ${short(t.task_id)}`);
   if (target.model) {
     const form = $("dispatch");
     field(form, "model").value = target.model;
     updateRoute(form);
     field(form, "reviewer").value = target.plan.reviewer;
-    field(form, "kind").value = target.plan.kind;
     field(form, "conversation_id").value = target.conversation;
     try { await dispatch(t, target); }
     catch (err) { throw new Error(`任务 ${short(t.task_id)} 已创建，请在详情核对派发 · ${err.message}`); }
