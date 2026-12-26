@@ -402,6 +402,13 @@ CREATE TABLE task_registrations (
 CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(created_at DESC, task_id DESC);
 """
 
+_MIGRATION_V11_SQL = """
+ALTER TABLE sessions ADD COLUMN mcp_binding_id TEXT REFERENCES cockpit_mcp_bindings(binding_id);
+ALTER TABLE sessions ADD COLUMN mcp_member_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_sessions_mcp ON sessions(mcp_binding_id, status);
+CREATE INDEX IF NOT EXISTS idx_attempts_session ON attempts(session_id, status);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
@@ -413,6 +420,7 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (8, "v1_1_pipeline_outbox_and_preapproval", _MIGRATION_V8_SQL),
     (9, "v1_1_p2_leader_lease", _MIGRATION_V9_SQL),
     (10, "durable_task_registration", _MIGRATION_V10_SQL),
+    (11, "scoped_mcp_sessions", _MIGRATION_V11_SQL),
 )
 
 

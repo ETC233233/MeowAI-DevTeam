@@ -992,6 +992,29 @@ class V1ControlEngine:
 
     # ------------------------------------------------------------ Sessions
 
+    @staticmethod
+    def _check_mcp_session(conn, session, binding_id, model, now):
+        """Check both credentials in the same transaction that will consume the report."""
+        if (not session or session["status"] != "ACTIVE" or session["trust_level"] not in ("L2", "L3")
+                or not binding_id or session["mcp_binding_id"] != binding_id
+                or session["requested_model"] != model
+                or (session["token_expires_at"] is not None and session["token_expires_at"] <= now)):
+            raise EngineError(403, "SESSION_MISMATCH", "MCP 专属执行会话不匹配、失效或已过期")
+        binding = conn.execute(
+            "SELECT client_app, model_id, session_id FROM cockpit_mcp_bindings WHERE binding_id=? "
+            "AND status='ACTIVE' AND (expires_at IS NULL OR expires_at>?)", (binding_id, now),
+        ).fetchone()
+        if (not binding or binding["model_id"] != model
+                or session["adapter_id"] != binding["client_app"] + "-mcp"
+                or session["external_session_ref"] != binding["session_id"]):
+            raise EngineError(403, "SESSION_MISMATCH", "原 MCP 凭据已撤销、过期或与当前会话不匹配")
+
+    def _check_dispatch_session(self, conn, session, model, now):
+        if session["mcp_member_id"] is not None:
+            raise EngineError(403, "SESSION_MISMATCH", "只读派单会话不可复用")
+        if session["adapter_id"].endswith("-mcp"):
+            self._check_mcp_session(conn, session, session["mcp_binding_id"], model, now)
+
     def bind_session(
         self,
         *,
@@ -1034,14 +1057,24 @@ class V1ControlEngine:
         token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest() if session_token else None
         token_exp = (now + float(token_ttl_seconds)) if token_hash or adapter_id == "antigravity-8766" else None
         with self._tx() as conn:
+            binding_id = None
+            if adapter_id.strip().endswith("-mcp"):
+                active = conn.execute(
+                    "SELECT binding_id FROM cockpit_mcp_bindings WHERE client_app=? AND model_id=? "
+                    "AND session_id=? AND status='ACTIVE' AND (expires_at IS NULL OR expires_at>?) LIMIT 2",
+                    (adapter_id.strip()[:-4], requested_model.strip().lower(), external_session_ref.strip(), self._now()),
+                ).fetchall()
+                if len(active) != 1:
+                    raise EngineError(403, "SESSION_MISMATCH", "MCP 会话需要唯一有效的专属凭据")
+                binding_id = active[0]["binding_id"]
             conn.execute(
                 """
                 INSERT INTO sessions(
                     session_id, adapter_id, provider_account_ref, external_session_ref,
                     status, trust_level, requested_model, requested_effort,
                     verified_model, verified_effort, verification_basis,
-                    session_token_hash, token_expires_at, last_heartbeat_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    session_token_hash, token_expires_at, last_heartbeat_at, created_at, updated_at, mcp_binding_id
+                ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1059,6 +1092,7 @@ class V1ControlEngine:
                     now,
                     now_iso,
                     now_iso,
+                    binding_id,
                 ),
             )
             self._append_event(
@@ -1367,6 +1401,8 @@ class V1ControlEngine:
                         if srow is None or srow["status"] != "ACTIVE":
                             reject_info = (403, "SESSION_MISMATCH", "session missing or not ACTIVE")
 
+                    if reject_info is None and session_id is not None:
+                        self._check_dispatch_session(conn, srow, profile.model_id, now)
                     if reject_info is None:
                         attempt_id = uuid4().hex
                         conn.execute(
@@ -1613,6 +1649,8 @@ class V1ControlEngine:
                         elif original_executor_ext_ref and str(srow["external_session_ref"] or "") == original_executor_ext_ref:
                             reject_info = (403, "SELF_REVIEW_FORBIDDEN", "QA session cannot share conversation with original executor")
 
+                    if reject_info is None and session_id is not None:
+                        self._check_dispatch_session(conn, srow, profile.model_id, now)
                     if reject_info is None:
                         attempt_id = uuid4().hex
                         conn.execute(
@@ -2395,6 +2433,7 @@ class V1ControlEngine:
         source: str = "client",
         brain_dir: Path | str | None = None,
         writer_token: str | None = None,
+        mcp_binding_id: str | None = None,
         worktree_manager=None,
     ) -> dict[str, Any]:
         clean_report_id = _clean_text(report_id, "report_id", max_len=128)
@@ -2418,6 +2457,11 @@ class V1ControlEngine:
                 "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
                 (attempt_id, task_id, dispatch_id),
             ).fetchone()
+            if mcp_binding_id is not None:
+                if att is None or not session_id or att["session_id"] != session_id:
+                    raise EngineError(403, "SESSION_MISMATCH", "不属于当前执行的 MCP 回报")
+                session = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                self._check_mcp_session(conn, session, mcp_binding_id, att["model_id"], self._now())
             writer = None
             if writer_token is not None or source in ("bridge_client", "antigravity-8766") or self._writer_binding(conn, att):
                 writer = self._authenticate_writer(conn, att, task_id, session_id, writer_token,

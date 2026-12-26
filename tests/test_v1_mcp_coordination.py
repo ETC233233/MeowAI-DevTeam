@@ -287,6 +287,70 @@ class V1McpCoordinationTests(unittest.TestCase):
         )
         self.assertEqual(r_forge_ver.status_code, 403)
 
+    def _scoped_attempt(self):
+        binding_id, token = self._issue_and_register(
+            member_id="engineer", name="Engineer", provider="antigravity", client_app="antigravity",
+            model_id="gemini-neon", role="implementer", session_id="worker",
+        )
+        eng = self.hub_app.state.v1_engine
+        eng.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        session = eng.bind_session(
+            adapter_id="antigravity-mcp", provider_account_ref="test", external_session_ref="worker",
+            trust_level="L2", requested_model="gemini-neon", requested_effort="high",
+            session_token="short-lived", token_ttl_seconds=300,
+        )
+        task = eng.create_task(actor="owner", objective="Audit the task board")
+        attempt = eng.dispatch_attempt(
+            actor="owner", task_id=task["task_id"], model="gemini-neon",
+            dispatch_id="pinned-dispatch", session_id=session["session_id"],
+        )["attempt"]
+        body = {key: attempt[key] for key in ("task_id", "dispatch_id", "attempt_id")}
+        body.update(event_type="PROGRESS", report_id="progress-one")
+        return eng, session["session_id"], binding_id, token, body
+
+    def _post_scoped(self, token, body):
+        return self.hub.post(
+            "/api/v1/engine/mcp/reports", headers={"Authorization": f"Bearer {token}", "Origin": ORIGIN},
+            json=body,
+        )
+
+    def test_report_pins_original_mcp_credential_even_if_same_external_session_is_reissued(self):
+        eng, sid, binding_id, token, body = self._scoped_attempt()
+        replacement = self.hub_app.state.cockpit.issue_mcp_binding(
+            client_app="antigravity", model_id="gemini-neon", session_id="worker"
+        )
+        self.assertEqual(self._post_scoped(replacement["mcp_token"], body).status_code, 403)
+        self.assertEqual(self._post_scoped(token, {**body, "session_id": "another"}).status_code, 403)
+        self.assertEqual(self._post_scoped(token, {**body, "payload": {"model_verification": {}}}).status_code, 422)
+        self.assertEqual(self._post_scoped(token, body).status_code, 200)
+        self.assertEqual(eng.get_session(sid)["mcp_binding_id"], binding_id)
+        self.hub_app.state.cockpit.revoke_mcp_binding(binding_id)
+        self.assertEqual(self._post_scoped(replacement["mcp_token"], {**body, "report_id": "new"}).status_code, 403)
+        self.assertEqual(self._post_scoped(token, body).status_code, 403)
+
+    def test_report_rechecks_lost_and_expired_platform_sessions_in_transaction(self):
+        eng, sid, _, token, body = self._scoped_attempt()
+        with eng._tx() as conn:
+            conn.execute("UPDATE sessions SET token_expires_at=? WHERE session_id=?", (eng._now() - 2, sid))
+        self.assertEqual(self._post_scoped(token, body).status_code, 403)
+        with eng._tx() as conn:
+            conn.execute("UPDATE sessions SET token_expires_at=? WHERE session_id=?", (eng._now() + 300, sid))
+        eng.mark_session_lost(session_id=sid, reason="disconnect")
+        self.assertEqual(self._post_scoped(token, body).status_code, 403)
+        self.assertEqual(eng.get_attempt(body["attempt_id"])["status"], "DISPATCHING")
+
+    def test_report_rechecks_mcp_revocation_after_http_authentication(self):
+        eng, _, binding_id, token, body = self._scoped_attempt()
+        receive = eng.receive_client_report
+
+        def revoke_then_report(**kwargs):
+            self.hub_app.state.cockpit.revoke_mcp_binding(binding_id)
+            return receive(**kwargs)
+
+        with patch.object(eng, "receive_client_report", side_effect=revoke_then_report):
+            self.assertEqual(self._post_scoped(token, body).status_code, 403)
+        self.assertEqual(eng.get_attempt(body["attempt_id"])["status"], "DISPATCHING")
+
     def test_empty_token_file_fails_closed_without_env_fallback(self) -> None:
         empty_tok = self.root / "empty.token"
         empty_tok.write_text("   \n", encoding="utf-8")

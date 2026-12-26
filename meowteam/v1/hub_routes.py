@@ -2930,6 +2930,10 @@ def build_v1_engine_routes(
             "mcp_binding_id",
             "mcp_client_app",
             "mcp_session_id",
+            "model_verification",
+            "session_id",
+            "event_type",
+            "commit_sha",
             "actor",
             "member",
             "client",
@@ -2951,6 +2955,8 @@ def build_v1_engine_routes(
         bound_session_id = str(att.get("session_id") or "").strip()
         if not bound_session_id:
             raise Problem(403, "该尝试未绑定独占派发会话，拒绝经 MCP 通道回报")
+        if body.session_id is not None and body.session_id != bound_session_id:
+            raise Problem(403, "回报声明的会话与实际派发会话不一致")
         sess_rec = engine.get_session(bound_session_id)
         ext_ref = str(sess_rec.get("external_session_ref") or "").strip()
         if not ext_ref or ext_ref != str(binding.get("session_id") or "").strip():
@@ -2975,6 +2981,7 @@ def build_v1_engine_routes(
             commit_sha=body.commit_sha,
             evidence_ref=body.evidence_ref,
             session_id=bound_session_id,
+            mcp_binding_id=binding["binding_id"],
             source=f"mcp:{binding['client_app']}:{binding['session_id']}",
         )
         if orchestrator is not None and res.get("outcome") == "RECORDED":
