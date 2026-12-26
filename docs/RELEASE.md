@@ -12,3 +12,15 @@
 | G04 | 独立 QA 核查恢复和额度 | 受控断连、重复回报、重启后仍可追溯，不重复派发。额度未知或不足时遵守门禁 |
 
 以上均为计划。仅在对应前提满足时派发，G01-A 和 G01-B 需单独明确写入范围。每次验收追加日期、基线、实际环境、任务与尝试、证据位置、结论及未验证项。不要把一次通道成功推广到其他模型。业务项目接入另行授权。
+
+## 可重复的本机浏览器验收
+
+在仓库根目录、隔离的 Python 环境运行。浏览器测试额外依赖 Playwright。若系统已有 Chromium，可省略第二行并使用 `--chromium` 指定可执行文件。
+
+```sh
+python -m pip install -r requirements-dev.txt playwright
+python -m playwright install chromium
+python tests/workbench_browser.py
+```
+
+可选参数 `--screenshots <目录>` 保存临时测试数据的页面截图。测试启动真实的本地 Python 服务和浏览器，使用随机回环端口和一次性测试目录。第一组覆盖本地登记、首次设密、建单、编辑、搜索、重载、窄屏和重新登录。第二组使用隔离 Hub 和合成 MCP 消息，覆盖会话摘要、取消选择、断网与恢复。测试不会加载厂商账号或发起模型请求。独立的 `tests/test_launcher.py` 检查端口冲突、重复启动和重启保留数据。以上均不构成 Windows 原生启动器或厂商执行验收。
