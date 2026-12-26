@@ -346,9 +346,10 @@ class V1McpCoordinationTests(unittest.TestCase):
         secret_dir = self.root / "acl-fail"
         secret_dir.mkdir()
         dest = secret_dir / "member.token"
-        with patch.object(setup_mcp_bindings.os, "name", "nt"), patch.object(
+        with patch.object(setup_mcp_bindings, "os", wraps=setup_mcp_bindings.os) as platform_os, patch.object(
             setup_mcp_bindings, "_protect_windows_acl", side_effect=PermissionError("acl failed")
         ):
+            platform_os.name = "nt"
             with self.assertRaises(PermissionError):
                 _write_atomic(dest, "secret-token-value\n", secret=True)
         self.assertFalse(dest.exists())
