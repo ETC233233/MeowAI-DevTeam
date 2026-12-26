@@ -18,8 +18,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import httpx
-from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+import mcp.server
+if hasattr(mcp.server, "MCPServer"):
+    from mcp.server import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    SERVER_OPTIONS = {"version": "2.1"}
+else:
+    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp.exceptions import ToolError
+    SERVER_OPTIONS = {}
 from mcp.types import ToolAnnotations
 
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -84,7 +91,7 @@ class CockpitHubClient:
 def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
     mcp = MCPServer(
         f"meowai-cockpit-{hub.client_app}",
-        version="2.1",
+        **SERVER_OPTIONS,
         log_level="WARNING",
         instructions=(
             "Scoped MeowAI 8770 Live Cockpit MCP bridge. "
