@@ -308,6 +308,69 @@ class V1EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(ctx.exception.code, "IDEMPOTENCY_CONFLICT")
 
+    def test_progress_cannot_revive_expired_attempt(self) -> None:
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        task = self._new_task()
+        att = self.engine.dispatch_attempt(
+            actor="owner", task_id=task["task_id"], dispatch_id="late", lease_seconds=30.0
+        )["attempt"]
+        self.clock.advance(30.0)
+        for status in ("DISPATCHING", "RECONCILING"):
+            with self.subTest(status=status):
+                with self.assertRaises(EngineError) as ctx:
+                    self.engine.receive_client_report(
+                        task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id="late",
+                        report_id=status, event_type="PROGRESS",
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_STATE")
+                self.assertEqual(self.engine.get_attempt(att["attempt_id"])["status"], status)
+                self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
+            self.clock.advance(1.0)
+            self.engine.reconcile_timeouts()
+
+    def test_cancel_blocks_new_progress_but_allows_retry_and_stop_confirmation(self) -> None:
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        task = self._new_task()
+        att = self.engine.dispatch_attempt(actor="owner", task_id=task["task_id"], dispatch_id="stop")["attempt"]
+        ids = dict(task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id="stop")
+        progress = dict(**ids, report_id="first", event_type="PROGRESS")
+        self.engine.receive_client_report(**progress)
+        self.engine.request_cancel(**ids, actor="owner", reason="stop")
+        self.assertEqual(self.engine.receive_client_report(**progress)["outcome"], "DUPLICATE")
+        with self.assertRaises(EngineError) as ctx:
+            self.engine.receive_client_report(**ids, report_id="late", event_type="PROGRESS")
+        self.assertEqual(ctx.exception.code, "INVALID_STATE")
+        self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
+        self.engine.receive_client_report(**ids, report_id="stopped", event_type="CANCELLED")
+        self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 0)
+
+    def test_duplicate_report_checks_bound_session_first(self) -> None:
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        t1 = self._new_task()
+        att = self.engine.dispatch_attempt(actor="owner", task_id=t1["task_id"], dispatch_id="disp-rep-01")["attempt"]
+
+        sess = self.engine.bind_session(
+            adapter_id="antigravity-8766",
+            provider_account_ref="google-pro-1",
+            external_session_ref="conv-002",
+            trust_level="L2",
+            requested_model="gemini-neon",
+            requested_effort="high",
+            verified_model=None,
+            verified_effort=None,
+            verification_basis="short-lived bridge session token",
+            session_token="s1-short-lived-token-001",
+        )
+        self.engine.attach_attempt_session(
+            attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"], session_id=sess["session_id"]
+        )
+        report = dict(task_id=t1["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                      report_id="progress", event_type="PROGRESS")
+        self.engine.receive_client_report(**report, session_id=sess["session_id"])
+        with self.assertRaises(EngineError) as ctx:
+            self.engine.receive_client_report(**report, session_id="wrong-session")
+        self.assertEqual(ctx.exception.code, "SESSION_MISMATCH")
+
     def test_client_report_dedup_payload_conflict_and_role_boundary(self) -> None:
         self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
         t1 = self._new_task()

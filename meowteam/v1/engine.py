@@ -2344,6 +2344,8 @@ class V1ControlEngine:
                 reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "客户端不能宣布验证通过或合并")
             elif att is None:
                 reject_info = (404, "NOT_FOUND", "attempt/task/dispatch triplet not found")
+            elif att["session_id"] is not None and session_id is not None and att["session_id"] != session_id:
+                reject_info = (403, "SESSION_MISMATCH", "report session_id does not match attempt session_id")
             elif att["status"] == "RECONCILING" and (writer or source == "bridge_client") and conn.execute(
                 "SELECT 1 FROM events WHERE attempt_id=? AND dispatch_id=?"
                 " AND event_type='attempt.dispatch_uncertain' LIMIT 1",
@@ -2363,9 +2365,6 @@ class V1ControlEngine:
                     if dup["payload_hash"] == payload_hash:
                         return {"outcome": "DUPLICATE", "attempt": self._attempt_dict(att)}
                     reject_info = (409, "IDEMPOTENCY_CONFLICT", "report_id reused with different payload")
-
-                if reject_info is None and att["session_id"] is not None and session_id is not None and att["session_id"] != session_id:
-                    reject_info = (403, "SESSION_MISMATCH", "report session_id does not match attempt session_id")
 
                 if reject_info is None:
                     if writer:
@@ -2401,7 +2400,9 @@ class V1ControlEngine:
                                 (sha, evidence_ref, now, now_iso, attempt_id),
                             )
                     elif ev_type == "PROGRESS":
-                        if att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
+                        if att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now():
+                            reject_info = (409, "INVALID_STATE", "cancelled or expired execution cannot report progress")
+                        elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
                             reject_info = (409, "INVALID_STATE", f"cannot report progress from {att['status']}")
                         else:
                             conn.execute(
