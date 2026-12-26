@@ -4,8 +4,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 8
-
 _MIGRATION_V1_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
@@ -405,6 +403,9 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (8, "v1_1_pipeline_outbox_and_preapproval", _MIGRATION_V8_SQL),
     (9, "v1_1_p2_leader_lease", _MIGRATION_V9_SQL),
 )
+
+
+CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 
 def _utc_now_iso() -> str:
