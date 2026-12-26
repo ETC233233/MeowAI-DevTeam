@@ -139,6 +139,10 @@ python -m pip install -r requirements.txt -r requirements-mcp.txt
 
 `http://127.0.0.1:8770/`
 
+首次启动若缺少执行桥配置，启动器会进入**本地登记模式**。你可以先创建、编辑和查阅任务，后台调度、客户端连接与派单均已关闭。配好执行桥后，停止原服务，再用 `.\Start-MeowAI.cmd -Mode connected` 显式切换。启动器会记住上一次模式。
+
+也可使用 `python -m meowteam.launcher --mode local --no-browser` 在独立私有目录运行。默认数据目录为 Windows 的 `%LOCALAPPDATA%\MeowAI\live-1.0` 或 Linux 的 `~/.local/share/MeowAI/live-1.0`。首次设置密码需使用此目录内的 `owner_token.local.txt`，请勿向他人发送。
+
 首次部署、恢复现有实例或升级前，请先阅读[使用手册](MEOWAI-1.0-使用手册.md)。不要在不了解数据目录和服务版本的情况下覆盖现有数据库或凭据。
 
 ### 配置 MCP 客户端

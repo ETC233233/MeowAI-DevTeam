@@ -1426,7 +1426,7 @@ class CockpitClosureTests(unittest.TestCase):
         self.assertNotIn('style="', html)
         self.assertIn("unlock-badge", html)
         self.assertIn("unlock-guide", html)
-        self.assertIn("fresh_preview_url.local.txt", html)
+        self.assertIn("owner_token.local.txt", html)
 
         js_text = self.hub.get("/workbench.js").text
         self.assertIn("cockpit-recipient-bar", js_text)

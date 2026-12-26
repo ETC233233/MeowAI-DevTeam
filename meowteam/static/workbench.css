@@ -56,6 +56,9 @@ main { padding-bottom:48px }
 #lock { width:min(420px,100%); margin:13vh auto 0; padding:32px }
 #unlock-badge { color:var(--accent); font-weight:700 }
 #login-error:empty { display:none }
+.mode-note { margin-bottom:16px; padding:10px 15px; border-radius:12px; background:var(--tint); color:var(--accent) }
+.mode-note button { padding:5px 10px; color:inherit; border-color:transparent }
+#connection-guide ol { margin:0; padding-left:22px; line-height:2 }
 #notice { position:sticky; top:10px; z-index:3; padding:12px 16px; border-radius:12px; margin-bottom:14px; box-shadow:0 4px 24px var(--shade) }
 #composer { margin-bottom:20px; padding:14px }
 .compose { flex-wrap:wrap }

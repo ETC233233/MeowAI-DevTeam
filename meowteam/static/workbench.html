@@ -38,7 +38,7 @@
         <button id="password-login-btn" class="primary" disabled>正在检查会话…</button>
       </form>
       <p id="login-error" role="alert"></p>
-      <p id="unlock-guide">也可使用当前实例在 fresh_preview_url.local.txt 中生成的一次性登录链接。</p>
+      <p id="unlock-guide">首次设密请从本机数据目录读取 owner_token.local.txt。也可重新运行启动器，用一次性链接进入。</p>
     </section>
     <div id="app" hidden>
       <div class="row spread heading">
@@ -46,6 +46,10 @@
         <div class="row"><small id="sync" role="status"></small>
           <button class="icon" id="refresh" aria-label="刷新" title="刷新"><svg viewBox="0 0 20 20"><path d="M17 8a7 7 0 1 0-.5 5M17 3v5h-5"/></svg></button>
         </div>
+      </div>
+      <div class="mode-note row spread wrap" id="local-mode" hidden>
+        <span><strong>本地登记</strong>　仅在本机保存任务，不会调用模型或自动执行。</span>
+        <button id="local-help" type="button">连接指南</button>
       </div>
       <div id="notice" role="status" hidden></div>
       <section id="board" class="view" aria-label="任务看板">
@@ -82,7 +86,7 @@
           </div>
           <aside id="drawer" class="card stack" aria-label="任务详情">
             <div class="row spread"><h2>任务详情</h2><button id="dismiss" aria-label="收起任务详情">收起</button></div>
-            <p id="empty" class="empty">选择左侧任务，查看执行进度和 AI 回复。</p>
+            <p id="empty" class="empty">选择任务，查看执行进度和 AI 回复。</p>
             <div id="detail" class="stack" hidden>
               <div id="summary" class="stack"></div>
               <div>
@@ -122,12 +126,22 @@
         </div>
       </section>
       <section id="clients" class="view stack" aria-label="客户端与模型" hidden>
+        <article class="card stack" id="connection-guide" hidden>
+          <h2>在本机启用派发</h2>
+          <p>当前实例没有启动执行服务。任务已保存在本机，切换模式不会自动派发已登记的任务。</p>
+          <ol>
+            <li>核对工作台与执行桥使用同一份 V1 数据库、工作区和仓库映射。</li>
+            <li>确认 Neon 桥已配置独立的 Leader 凭据。请勿将 Owner 令牌用作成员凭据。</li>
+            <li>正常停止当前服务，在原数据目录使用 <code>Start-MeowAI.cmd -Mode connected</code> 重新启动。</li>
+            <li>核对客户端心跳、模型与额度，再从任务详情预览派发。</li>
+          </ol>
+        </article>
         <div id="client-cards" class="grid"></div>
-        <p>在线状态来自已核验的 MCP 心跳。开关影响后续派发，实际执行仍需通过额度、授权和独立复核检查。Claude 需 Owner 逐单确认。</p>
+        <p id="client-note">在线状态来自已核验的 MCP 心跳。开关影响后续派发，实际执行仍需通过额度、授权和独立复核检查。Claude 需 Owner 逐单确认。</p>
         <details class="card" id="messages">
           <summary>客户端会话</summary>
           <div class="row"><select id="chat-model" aria-label="会话模型"></select><button id="read-chat">读取会话</button></div>
-          <label><input id="cockpit-progress-toggle" type="checkbox" disabled> 显示当前会话的进度摘要</label>
+          <label class="check"><input id="cockpit-progress-toggle" type="checkbox" disabled> 显示当前会话的进度摘要</label>
           <div id="feed"></div>
         </details>
       </section>
@@ -147,7 +161,7 @@
         </div>
         <div class="card stack">
           <h2>额度放行记录</h2>
-          <details>
+          <details id="issue-override">
             <summary>签发一次性放行</summary>
             <form id="override" class="stack">
               <input name="task_id" required maxlength="64" placeholder="任务 ID" aria-label="任务 ID">
@@ -166,7 +180,8 @@
           <div class="card stack">
             <h2>工作台</h2>
             <label>外观<select id="appearance"><option value="porcelain">白瓷 · Porcelain</option><option value="obsidian">黑曜 · Obsidian</option></select></label>
-            <p>每 8 秒自动更新。检查超时将把符合条件的执行移入待核对状态。</p>
+            <p id="runtime"></p>
+            <p id="reconcile-note">检查超时将把符合条件的执行移入待核对状态。</p>
             <button id="reconcile">检查超时任务</button>
           </div>
         </div>

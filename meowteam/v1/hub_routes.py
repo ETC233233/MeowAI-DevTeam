@@ -1294,6 +1294,8 @@ def build_v1_engine_routes(
         return JSONResponse(
             {
                 "tasks": tasks,
+                "local_only": r.app.state.local_only,
+                "schema_version": engine.schema_version,
                 "pools": pools,
                 "occupied_slots": slots,
                 "registered_repos": await asyncio.to_thread(registered_repositories),

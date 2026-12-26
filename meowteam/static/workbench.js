@@ -208,6 +208,7 @@ async function refresh() {
     const data = await api(`${engine}/overview`);
     if (id !== refreshId) return;
     overview = data;
+    showOperatingMode(data);
     if (view === "board") {
       updateComposerLists();
       updateRoute($("composer"));
@@ -217,7 +218,7 @@ async function refresh() {
       renderTasks();
       if (selected) await loadTask(selected);
     } else if (view === "clients") {
-      await loadClients(id);
+      if (!data.local_only) await loadClients(id);
     } else if (view === "approval") {
       approvals();
     } else {
@@ -229,6 +230,17 @@ async function refresh() {
   }
 }
 $("refresh").onclick = refresh;
+$("local-help").onclick = () => navigate(document.querySelector('[data-view="clients"]'));
+
+function showOperatingMode(data) {
+  const local = data.local_only;
+  $("local-mode").hidden = $("connection-guide").hidden = !local;
+  $("local-help").hidden = view === "clients";
+  for (const id of ["client-cards", "client-note", "messages", "issue-override", "reconcile", "reconcile-note"]) {
+    $(id).hidden = local;
+  }
+  $("runtime").textContent = `${local ? "本地登记" : "协作模式"} · 数据库版本 ${data.schema_version} · 每 8 秒自动更新`;
+}
 setInterval(async () => {
   if (document.hidden || polling || writing || !csrf) return;
   polling = true;
@@ -286,7 +298,7 @@ async function selectTask(id, force = false) {
   dirty = false;
   $("detail").hidden = true;
   $("empty").hidden = false;
-  $("empty").textContent = id ? "正在读取任务…" : "选择左侧任务，查看执行进度和 AI 回复。";
+  $("empty").textContent = id ? "正在读取任务…" : "选择任务，查看执行进度和 AI 回复。";
   $("edit").open = $("owner-actions").open = $("task-audit").open = false;
   $("close-task").reset();
   $("dispatch").reset();
@@ -366,6 +378,9 @@ function renderPipeline(task, attempt, key, review) {
   } else if (attempt && task.active_attempt_id) {
     hint = "正在向选定模型派发。";
   }
+  if (overview.local_only && task.status === "OPEN") {
+    hint = task.active_attempt_id ? "这里仅显示上次记录，请回到执行实例核对进度。" : "任务已保存在本机。连接客户端后可在这里选择执行者。";
+  }
   if (task.status === "CLOSED") hint = "任务已关闭。";
   Array.from($("pipeline").children).forEach((node, index) => {
     node.classList.toggle("complete", index < step);
@@ -416,7 +431,7 @@ function renderDetail({task:t, attempts, events, review}) {
     el("p", [nameOf(a?.model_id), t.repo_ref, t.base_sha, t.verify_cmd_id].filter(Boolean).join(" · ")),
     el("code", t.task_id));
   renderPipeline(t, a, key, review);
-  $("release-attempt").replaceChildren(...attempts.filter(item => releasable.includes(item.status))
+  $("release-attempt").replaceChildren(...attempts.filter(item => !overview.local_only && releasable.includes(item.status))
     .map(item => releaseButton({...item, objective:t.objective}, "停止并释放槽位")));
   if (t.close_reason || t.freeze_reason) $("summary").append(el("p", t.close_reason || t.freeze_reason));
   if (!dirty && draft?.updated_at !== t.updated_at) fillEditor(t);
@@ -426,8 +441,8 @@ function renderDetail({task:t, attempts, events, review}) {
     dirty && draft.updated_at !== t.updated_at ? "任务已更新，请重新载入" : dirty ? "尚未保存" : "";
   $("owner-actions").hidden = !idle(t);
   $("owner-actions").querySelector("summary").textContent = t.status === "VERIFIED" ? "关闭或退回任务" : "关闭任务";
-  $("reopen").hidden = t.status !== "VERIFIED";
-  $("dispatch").hidden = !idle(t) || t.dispatch_frozen;
+  $("reopen").hidden = overview.local_only || t.status !== "VERIFIED";
+  $("dispatch").hidden = overview.local_only || !idle(t) || t.dispatch_frozen;
   $("send").textContent = t.status === "VERIFIED" ? "派发复核" : a ? "重派" : "派发";
   $("send").disabled = dirty;
   updateRoute($("dispatch"), t.status === "VERIFIED");
@@ -510,9 +525,12 @@ function updateRoute(form, qa = false) {
   options(model, qa ? reviewers : active.filter(m => profiles.active_route_models.includes(m.model_id)),
     create ? "仅建单 · 选择模型派发" : qa ? "选择复核模型" : "选择执行模型");
   model.required = !create;
+  model.hidden = model.disabled = overview.local_only;
+  if (overview.local_only) model.value = "";
   const reviewer = field(form, "reviewer");
   options(reviewer, reviewers.filter(m => m.model_id !== model.value), "自动匹配");
-  reviewer.parentElement.hidden = qa;
+  reviewer.parentElement.hidden = qa || overview.local_only;
+  if (create && overview.local_only) field(form, "kind").parentElement.hidden = true;
   const target = field(form, "conversation_id");
   target.parentElement.hidden = profile(model.value)?.pool === "work_codex";
   if (create) {
@@ -859,7 +877,7 @@ function approvals() {
       $("binding").textContent = `任务 ${t.task_id}\n执行 ${t.verified_attempt_id}\n提交 ${t.verified_commit_sha}\n证据 ${t.verified_evidence_ref}`;
       approvals();
     }, candidate?.task_id === t.task_id ? "selected" : "");
-    node.disabled = !idle(t);
+    node.disabled = overview.local_only || !idle(t);
     return node;
   });
   $("candidates").replaceChildren(...(nodes.length ? nodes : [el("p","暂无已验证候选","empty")]));

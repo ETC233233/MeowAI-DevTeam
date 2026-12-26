@@ -332,7 +332,16 @@ def build_hub(
     enable_codex_dispatch: bool | None = None,
     enable_flagship_models: bool | None = None,
     enable_claude_dispatch: bool | None = None,
+    local_only: bool = False,
 ):
+    if local_only:
+        # No live bridge, supplier probes or background scheduling in registration mode.
+        mounts = ()
+        bridge_tokens = {}
+        require_default_leader = False
+        quota_reader = None
+        enable_deepseek_dispatch = enable_codex_dispatch = False
+        enable_flagship_models = enable_claude_dispatch = False
     by_id = {m.id: m for m in mounts}
     leader_tokens, owner_conflict = _load_leader_tokens(
         mounts, bridge_tokens, require_default_leader=require_default_leader, owner_token=owner_token,
@@ -449,7 +458,7 @@ def build_hub(
         if gate is not None:
             gate.direct_rows = quota_reader.signed
     resolved_dsh_adapter = deepseek_adapter
-    if v1_engine is not None and resolved_dsh_adapter is None:
+    if not local_only and resolved_dsh_adapter is None:
         import subprocess as _dsh_subproc
 
         from .direct_quota import read_wallet
@@ -472,7 +481,7 @@ def build_hub(
             harness_identity_probe=read_wallet if (use_dsh_runner and dsh_pinned_harness) else None,
         )
     resolved_codex_adapter = codex_adapter
-    if v1_engine is not None and resolved_codex_adapter is None:
+    if not local_only and resolved_codex_adapter is None:
         import subprocess
         from .v1.codex_adapter import CodexCliAdapter, CodexWakeStore
 
@@ -602,21 +611,7 @@ def build_hub(
             )
         if record.get("role") != "leader":
             raise Problem(403, "本机引导仅允许签发 leader 会话")
-        sid = secrets.token_urlsafe(32)
-        csrf = secrets.token_urlsafe(32)
-        def _issue_leader_cookie() -> JSONResponse:
-            sid = secrets.token_urlsafe(32)
-            csrf = secrets.token_urlsafe(32)
-            sess_ttl = SESSION_TTL
-            raw_ttl = os.environ.get("MEOW_HUB_SESSION_TTL", "").strip()
-            if raw_ttl.isdigit():
-                sess_ttl = max(SESSION_TTL, min(43200, int(raw_ttl)))
-            sessions[sid] = HubSession(session_id=sid, role="leader", csrf_token=csrf, expires_at=time.time() + sess_ttl)
-            res = JSONResponse({"authenticated": True, "role": "leader", "csrf_token": csrf, "expires_in": sess_ttl})
-            res.set_cookie(COOKIE_NAME, sid, max_age=sess_ttl, httponly=True, samesite="strict", path="/")
-            return res
-
-        return _issue_leader_cookie()
+        return _issue_browser_leader_session()
 
     pw_file = hub_state_dir / "workbench_password.local.json"
     pw_rate: dict[str, Any] = {"fails": 0, "locked_until": 0.0}
@@ -1136,26 +1131,28 @@ def build_hub(
 
     @asynccontextmanager
     async def lifespan(_app):
-        if v1_engine is not None:
+        if not local_only:
             try:
                 moved = v1_engine.reconcile_timeouts()
                 if moved:
                     logger.info("Startup reconciled %d expired V1 attempt lease(s).", len(moved))
             except Exception:
                 logger.exception("Failed to reconcile expired V1 attempt leases on startup.")
-        if resolved_dsh_adapter is not None:
+        if not local_only and resolved_dsh_adapter is not None:
             try:
                 dsh_moved = resolved_dsh_adapter.reconcile_after_restart()
                 if dsh_moved:
                     logger.info("Startup reconciled %d interrupted DeepSeek launch(es).", len(dsh_moved))
             except Exception:
                 logger.exception("Failed to reconcile interrupted DeepSeek launches on startup.")
-        v1_scheduler.start(reclaim_on_startup=True)
+        if not local_only:
+            v1_scheduler.start(reclaim_on_startup=True)
         worker = asyncio.create_task(quota_reader.refresh_loop()) if v1_engine.direct_reader else None
         try:
             yield
         finally:
-            await v1_scheduler.stop()
+            if not local_only:
+                await v1_scheduler.stop()
             if worker is not None:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
@@ -1188,6 +1185,13 @@ def build_hub(
         port=port,
         on_mcp_heartbeat=sync_org_heartbeat,
     )
+    async def health(request: Request):
+        response = JSONResponse({"ok": True})
+        instance = getattr(request.app.state, "launcher_instance", None)
+        if instance:
+            response.headers["X-MeowAI-Instance"] = instance
+        return response
+
     app = Starlette(
         exception_handlers={
             Problem: lambda _, e: JSONResponse({"detail": e.detail}, status_code=e.status),
@@ -1195,7 +1199,7 @@ def build_hub(
         },
         lifespan=lifespan,
         routes=[
-            Route("/health", lambda _: JSONResponse({"ok": True}), methods=["GET"]),
+            Route("/health", health, methods=["GET"]),
             Route("/", lambda _: FileResponse(STATIC / "workbench.html")),
             Route("/workbench.js", lambda _: FileResponse(STATIC / "workbench.js", media_type="text/javascript")),
             Route("/workbench.css", lambda _: FileResponse(STATIC / "workbench.css", media_type="text/css")),
@@ -1224,6 +1228,27 @@ def build_hub(
             *cockpit_routes,
         ],
     )
+    if local_only:
+        # Select registered routes, not request path prefixes. New write endpoints
+        # must be explicitly considered before becoming available in this mode.
+        allowed = {
+            "/health", "/", "/workbench.js", "/workbench.css",
+            "/api/hub/session", "/api/hub/session/exchange", "/api/hub/session/logout",
+            "/api/hub/session/password-status", "/api/hub/session/password-setup",
+            "/api/hub/session/password-login",
+            "/api/v1/engine/overview", "/api/v1/engine/events",
+            "/api/v1/engine/tasks", "/api/v1/engine/tasks/{task_id}",
+            "/api/v1/engine/tasks/{task_id}/close",
+        }
+
+        async def unavailable(_request):
+            return JSONResponse(
+                {"code": "LOCAL_ONLY", "detail": "本地登记模式仅支持建单、编辑、关闭和查阅记录"},
+                status_code=409,
+            )
+
+        app.router.routes[:] = [route for route in app.routes if route.path in allowed]
+        app.router.routes.append(Route("/api/{path:path}", unavailable, methods=["GET", "POST", "PATCH", "DELETE"]))
     local = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     async def guard(req: Request, call_next):
@@ -1251,7 +1276,8 @@ def build_hub(
     app.state.v1_engine = v1_engine
     app.state.v1_orchestrator = v1_orchestrator
     app.state.v1_scheduler = v1_scheduler
-    app.state.cockpit = cockpit
+    app.state.local_only = local_only
+    app.state.cockpit = None if local_only else cockpit
     app.state.deepseek_key_file = hub_state_dir / "deepseek_api_key.local.txt"
     app.state.deepseek_balance_url = None
     app.state.deepseek_cred_state = {"lock": threading.Lock(), "generation": 0}
@@ -1262,27 +1288,13 @@ def build_hub(
     return app
 
 
-def main(argv=()):
-    import argparse
+def configured_hub(
+    *, port: int, state_dir: Path | None, bootstrap_dir: Path | None,
+    v1_db: Path | None, owner_token: str | None, local_only: bool = False,
+):
+    """Shared production configuration for the CLI and desktop launcher."""
     from dataclasses import replace
 
-    import uvicorn
-
-    parser = argparse.ArgumentParser(description="Run the local MeowAI 8770 workbench.")
-    parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--bootstrap-dir", type=Path)
-    parser.add_argument("--v1-db", type=Path)
-    parser.add_argument("--owner-token-file", type=Path)
-    parser.add_argument("--port", type=int, default=8770)
-    args = parser.parse_args(argv)
-    if not 1024 <= args.port <= 65535:
-        parser.error("--port must be between 1024 and 65535")
-    if args.v1_db is not None and (not args.v1_db.is_absolute() or not args.v1_db.is_file()):
-        parser.error("--v1-db must be an existing absolute file path")
-
-    owner_token = _load_owner_token(args.owner_token_file)
-    if args.owner_token_file is not None and not owner_token:
-        parser.error("Invalid Owner credential file")
     mounts = []
     for mount in MOUNTS:
         configured = os.environ.get(f"MEOW_HUB_{mount.id.upper()}_DATA_DIR")
@@ -1299,13 +1311,41 @@ def main(argv=()):
         pool: ref for pool in IDENTITY_BASES
         if (ref := os.getenv(f"MEOW_QUOTA_{pool.upper()}_ACCOUNT_REF", "").strip())
     }
-    app = build_hub(
-        tuple(mounts), port=args.port, v1_expected_pool_accounts=accounts, require_attested_quota=True,
-        quota_reader=DirectReadings() if os.name == "nt" else None,
-        state_dir=args.state_dir,
-        bootstrap_dir=args.bootstrap_dir,
-        v1_db_path=args.v1_db,
+    return build_hub(
+        tuple(mounts), port=port, v1_expected_pool_accounts=accounts, require_attested_quota=True,
+        quota_reader=DirectReadings() if os.name == "nt" and not local_only else None,
+        state_dir=state_dir,
+        bootstrap_dir=bootstrap_dir,
+        v1_db_path=v1_db,
         owner_token=owner_token,
+        local_only=local_only,
+    )
+
+
+def main(argv=()):
+    import argparse
+
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="Run the local MeowAI 8770 workbench.")
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--bootstrap-dir", type=Path)
+    parser.add_argument("--v1-db", type=Path)
+    parser.add_argument("--owner-token-file", type=Path)
+    parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--local-only", action="store_true", help="Register tasks without starting execution services")
+    args = parser.parse_args(argv)
+    if not 1024 <= args.port <= 65535:
+        parser.error("--port must be between 1024 and 65535")
+    if args.v1_db is not None and (not args.v1_db.is_absolute() or not args.v1_db.is_file()):
+        parser.error("--v1-db must be an existing absolute file path")
+
+    owner_token = _load_owner_token(args.owner_token_file)
+    if args.owner_token_file is not None and not owner_token:
+        parser.error("Invalid Owner credential file")
+    app = configured_hub(
+        port=args.port, state_dir=args.state_dir, bootstrap_dir=args.bootstrap_dir,
+        v1_db=args.v1_db, owner_token=owner_token, local_only=args.local_only,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 

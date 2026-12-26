@@ -21,3 +21,8 @@ neon-acceptance/
 *.lock
 quota-observations.json
 quota_observations.json
+owner_token.local.txt
+collector_secret.local.txt
+deepseek_api_key.local.txt
+fresh_preview_url.local.txt
+launcher.env.json
