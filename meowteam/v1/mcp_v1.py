@@ -305,10 +305,15 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         in_scope_paths: list[str] | None = None,
         out_of_scope_paths: list[str] | None = None,
         leader_epoch: int | None = None,
+        idempotency_key: str | None = None,
+        task_kind: str = "",
     ) -> dict[str, Any]:
-        """Create a V1 engineering task on 8770 (requires Owner-registered Leader MCP binding)."""
+        """Register a task as Leader. Reuse the same idempotency_key on uncertain retries.
+        A creation_replayed result refers to the existing task, including subsequent edits.
+        """
         body: dict[str, Any] = {
             "objective": objective,
+            "task_kind": task_kind,
             "context": context,
             "repo_ref": repo_ref,
             "base_sha": base_sha,
@@ -325,7 +330,9 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
             body["in_scope_paths"] = in_scope_paths
         if out_of_scope_paths is not None:
             body["out_of_scope_paths"] = out_of_scope_paths
-        extra = {"X-Leader-Epoch": str(leader_epoch)} if leader_epoch is not None else None
+        extra = {"X-Leader-Epoch": str(leader_epoch)} if leader_epoch is not None else {}
+        if idempotency_key is not None:
+            extra["Idempotency-Key"] = idempotency_key
         return await hub.request("engine/tasks", method="POST", body=body, extra_headers=extra)
 
     @mcp.tool(annotations=READ)

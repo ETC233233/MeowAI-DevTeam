@@ -329,7 +329,9 @@ async function loadTask(id) {
       }
     }
     if (data.task.task_id !== selected) throw new Error("任务标识不匹配");
-    if (!detail) field($("dispatch"), "kind").value = data.task.verify_cmd_id ? "bugfix" : "repo_scan";
+    if (!detail) {
+      field($("dispatch"), "kind").value = data.task.task_kind || (data.task.verify_cmd_id ? "bugfix" : "repo_scan");
+    }
     detail = data;
     renderDetail(data);
   } catch (err) {
@@ -550,7 +552,6 @@ function fillComposerDefaults() {
   for (const key of ["base_sha","verify_cmd_id"]) field(composer, key).parentElement.hidden = !code;
   field(composer, "base_sha").value = code ? composerRepo()?.head_sha || "" : "";
   field(composer, "verify_cmd_id").value = code ? overview?.verify_commands[0] || "" : "";
-  field(composer, "kind").value = code ? "bugfix" : "repo_scan";
 }
 function updateComposerLists() {
   $("registered-repos").replaceChildren(...overview.registered_repos.map(repo => new Option(repo.repo_ref)));
@@ -605,6 +606,26 @@ async function dispatch(t, {model, conversation, plan}) {
   else notify("派发请求已记录，客户端接收情况请核对执行进度，避免重复提交", true);
 }
 
+// Keep only a random key and a digest across reloads. Never persist form contents.
+let pendingRegistration;
+async function registerTask(body) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(body)));
+  const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  if (!pendingRegistration) {
+    try { pendingRegistration = JSON.parse(sessionStorage.getItem("meow.registration")); } catch {}
+  }
+  if (pendingRegistration?.fingerprint !== fingerprint || !pendingRegistration.key) {
+    pendingRegistration = {fingerprint, key:"new-" + crypto.randomUUID()};
+    try { sessionStorage.setItem("meow.registration", JSON.stringify(pendingRegistration)); } catch {}
+  }
+  const task = await post(`${engine}/tasks`, body, {
+    "Idempotency-Key":pendingRegistration.key, ...leaderEpochHeader()
+  });
+  pendingRegistration = null;
+  try { sessionStorage.removeItem("meow.registration"); } catch {}
+  return task;
+}
+
 submit("composer", async form => {
   if (dirty && !confirm("新建任务会放弃当前任务未保存的编辑，继续吗？")) return;
   const data = fields(form);
@@ -618,12 +639,16 @@ submit("composer", async form => {
   if (code && (!base_sha || !overview.verify_commands.includes(verify_cmd_id))) {
     throw new Error("请在高级选项中核对基准 SHA 和验证命令");
   }
-  const t = await post(`${engine}/tasks`, {...data, base_sha, verify_cmd_id}, leaderEpochHeader());
+  const t = await registerTask({...data, base_sha, verify_cmd_id, task_kind:target.plan.kind,
+    lane:code ? "L1_STANDARD" : "L0_READONLY"});
   form.reset();
   resetComposerMode();
   updateRoute(form);
   await selectTask(t.task_id, true);
-  if (selected === t.task_id) field($("dispatch"), "kind").value = target.plan.kind;
+  if (t.creation_replayed) {
+    notify(`已找回原任务 · ${short(t.task_id)}。未重复建单或派发，请核对任务详情。`);
+    return;
+  }
   notify(`已建单 · ${short(t.task_id)}`);
   if (target.model) {
     const form = $("dispatch");

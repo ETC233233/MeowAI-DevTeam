@@ -32,6 +32,7 @@ from .handoff import (
 from .migrations import apply_migrations
 from .profiles import (
     DSH_EXECUTION_PROVIDER,
+    TASK_KINDS,
     ModelProfilesRegistry,
     apply_model_toggles,
     effort_rank,
@@ -419,6 +420,8 @@ class V1ControlEngine:
         base_sha: str = "",
         verify_cmd_id: str = "",
         task_id: str | None = None,
+        task_kind: str = "",
+        idempotency_key: str | None = None,
         lane: str = "L1_STANDARD",
         preapproved_reviewer_model: str = "",
         preapproved_reviewer_effort: str = "",
@@ -459,7 +462,31 @@ class V1ControlEngine:
 
         clean_in_scope = _clean_scope_list(in_scope_paths, "in_scope_paths")
         clean_out_scope = _clean_scope_list(out_of_scope_paths, "out_of_scope_paths")
-        tid = _clean_text(task_id, "task_id", required=False, max_len=64) or uuid4().hex
+        if task_kind and task_kind not in TASK_KINDS:
+            raise EngineError(422, "INVALID_REQUEST", "不支持的任务类型")
+        requested_id = _clean_text(task_id, "task_id", required=False, max_len=64)
+        tid = requested_id or uuid4().hex
+        values = {
+            "objective": obj, "context": ctx,
+            "acceptance_criteria_json": json.dumps([c.strip() for c in criteria], ensure_ascii=False),
+            "repo_ref": _clean_text(repo_ref, "repo_ref", required=False, max_len=500),
+            "base_sha": _clean_text(base_sha, "base_sha", required=False, max_len=64),
+            "verify_cmd_id": _clean_text(verify_cmd_id, "verify_cmd_id", required=False, max_len=128),
+            "lane": clean_lane, "task_kind": task_kind,
+            "preapproved_reviewer_model": clean_reviewer,
+            "preapproved_reviewer_effort": clean_rev_effort,
+            "max_auto_reworks": effective_max_reworks,
+            "in_scope_paths_json": json.dumps(clean_in_scope, ensure_ascii=False),
+            "out_of_scope_paths_json": json.dumps(clean_out_scope, ensure_ascii=False),
+        }
+        if idempotency_key is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", idempotency_key):
+                raise EngineError(422, "INVALID_REQUEST", "建单 Idempotency-Key 格式无效")
+            # Web logins rotate on restart. Do not persist session IDs or raw keys.
+            binding = leader_binding_id or ""
+            caller = "web" if binding.startswith("web:") else binding
+            key_hash = _canonical_hash(idempotency_key)
+            request_hash = _canonical_hash([actor, caller, requested_id, values])
         with self._tx() as conn:
             now = self._now()
             now_iso = _iso_from_ts(now)
@@ -467,36 +494,37 @@ class V1ControlEngine:
                 self._verify_leader_fencing_tx(
                     conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=now
                 )
+            if idempotency_key is not None:
+                prior = conn.execute(
+                    "SELECT request_hash, task_id FROM task_registrations WHERE key_hash=?", (key_hash,)
+                ).fetchone()
+                if prior:
+                    if prior["request_hash"] != request_hash:
+                        raise EngineError(409, "IDEMPOTENCY_CONFLICT", "建单请求编号已用于其他任务内容或身份")
+                    return {**self.get_task(prior["task_id"]), "creation_replayed": True}
             conn.execute(
                 """
                 INSERT INTO tasks(
                     task_id, objective, context, acceptance_criteria_json,
-                    repo_ref, base_sha, verify_cmd_id, status,
-                    active_attempt_id, dispatch_frozen,
-                    lane, preapproved_reviewer_model, preapproved_reviewer_effort,
-                    max_auto_reworks, auto_rework_count,
-                    in_scope_paths_json, out_of_scope_paths_json,
+                    repo_ref, base_sha, verify_cmd_id, status, lane, task_kind,
+                    preapproved_reviewer_model, preapproved_reviewer_effort,
+                    max_auto_reworks, in_scope_paths_json, out_of_scope_paths_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                ) VALUES (
+                    :task_id, :objective, :context, :acceptance_criteria_json,
+                    :repo_ref, :base_sha, :verify_cmd_id, 'OPEN', :lane, :task_kind,
+                    :preapproved_reviewer_model, :preapproved_reviewer_effort,
+                    :max_auto_reworks, :in_scope_paths_json, :out_of_scope_paths_json,
+                    :now, :now
+                )
                 """,
-                (
-                    tid,
-                    obj,
-                    ctx,
-                    json.dumps([c.strip() for c in criteria], ensure_ascii=False),
-                    _clean_text(repo_ref, "repo_ref", required=False, max_len=500),
-                    _clean_text(base_sha, "base_sha", required=False, max_len=64),
-                    _clean_text(verify_cmd_id, "verify_cmd_id", required=False, max_len=128),
-                    clean_lane,
-                    clean_reviewer,
-                    clean_rev_effort,
-                    effective_max_reworks,
-                    json.dumps(clean_in_scope, ensure_ascii=False),
-                    json.dumps(clean_out_scope, ensure_ascii=False),
-                    now_iso,
-                    now_iso,
-                ),
+                {**values, "task_id": tid, "now": now_iso},
             )
+            if idempotency_key is not None:
+                conn.execute(
+                    "INSERT INTO task_registrations(key_hash,request_hash,task_id) VALUES (?,?,?)",
+                    (key_hash, request_hash, tid),
+                )
             self._append_event(
                 conn,
                 event_type="task.created",
@@ -508,6 +536,7 @@ class V1ControlEngine:
                     "base_sha": base_sha,
                     "verify_cmd_id": verify_cmd_id,
                     "lane": clean_lane,
+                    "task_kind": task_kind,
                     "preapproved_reviewer_model": clean_reviewer,
                     "max_auto_reworks": effective_max_reworks,
                 },

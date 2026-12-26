@@ -392,6 +392,16 @@ CREATE TABLE IF NOT EXISTS leader_lease (
 );
 """
 
+_MIGRATION_V10_SQL = """
+ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT '';
+CREATE TABLE task_registrations (
+    key_hash TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_board ON tasks(created_at DESC, task_id DESC);
+"""
+
 MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_core_four_tables_and_gate", _MIGRATION_V1_SQL),
     (2, "p2_live_model_cockpit_tables", _MIGRATION_V2_SQL),
@@ -402,6 +412,7 @@ MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (7, "v1_cockpit_reply_delivery_link", _MIGRATION_V7_SQL),
     (8, "v1_1_pipeline_outbox_and_preapproval", _MIGRATION_V8_SQL),
     (9, "v1_1_p2_leader_lease", _MIGRATION_V9_SQL),
+    (10, "durable_task_registration", _MIGRATION_V10_SQL),
 )
 
 
@@ -428,11 +439,18 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
     applied = {
         int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
     }
+    if applied and max(applied) > CURRENT_SCHEMA_VERSION:
+        raise RuntimeError(f"Database schema {max(applied)} is newer than supported {CURRENT_SCHEMA_VERSION}")
     for version, name, sql in MIGRATIONS:
         if version in applied:
             continue
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # A concurrent bridge or Hub may have finished this migration while
+            # we were waiting for its write lock (ALTER TABLE is not repeatable).
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE version=?", (version,)).fetchone():
+                conn.commit()
+                continue
             for statement in _split_sql_statements(sql):
                 conn.execute(statement)
             now_iso = _utc_now_iso()

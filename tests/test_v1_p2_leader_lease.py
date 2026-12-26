@@ -30,6 +30,7 @@ from meowteam.unified import build_hub
 from meowteam.v1.codex_adapter import CodexCliAdapter, CodexWakeStore
 from meowteam.v1.engine import EngineError, V1ControlEngine
 from meowteam.v1.hub_routes import build_scheduler_dispatchers
+from meowteam.v1.migrations import CURRENT_SCHEMA_VERSION
 from meowteam.v1.mcp_v1 import CockpitHubClient, build_v1_mcp
 from meowteam.v1.orchestrator import V1Orchestrator
 from meowteam.v1.scheduler import PipelineScheduler
@@ -109,7 +110,8 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
     def test_schema_v9_singleton_constraint_and_client_badges(self) -> None:
         engine = V1ControlEngine(self.root / "v9.sqlite", clock=lambda: self.now)
         self.addCleanup(engine.close)
-        self.assertEqual(engine.schema_version, 9)
+        self.assertGreaterEqual(CURRENT_SCHEMA_VERSION, 9)
+        self.assertEqual(engine.schema_version, CURRENT_SCHEMA_VERSION)
 
         # Singleton CHECK constraint prevents inserting a second lease row
         engine.get_leader_lease()

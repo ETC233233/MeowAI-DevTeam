@@ -8,6 +8,8 @@ from typing import Any
 
 DEFAULT_PROFILES_PATH = Path(__file__).with_name("model_profiles.json")
 
+TASK_KINDS = ("core_engine", "bridge", "integration", "bugfix", "regression_test", "unit_test", "repo_scan")
+
 REQUIRED_MODEL_FIELDS = (
     "provider",
     "model_id",

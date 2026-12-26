@@ -71,6 +71,7 @@ def parse_codex_qa_verdict(final_message: str, expected_sha: str) -> dict[str, A
 
 
 class V1TaskCreateInput(StrictModel):
+    task_kind: str = Field(default="", max_length=40)
     objective: ShortText
     context: LongText | None = None
     acceptance_criteria: list[ShortText] = Field(
@@ -1330,6 +1331,8 @@ def build_v1_engine_routes(
         task = engine.create_task(
             actor=actor,
             objective=body.objective,
+            task_kind=body.task_kind,
+            idempotency_key=r.headers.get("idempotency-key"),
             context=body.context or "",
             acceptance_criteria=body.acceptance_criteria,
             repo_ref=body.repo_ref,
@@ -1344,7 +1347,7 @@ def build_v1_engine_routes(
             leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
             leader_epoch=claimed_epoch,
         )
-        return JSONResponse(task, status_code=201)
+        return JSONResponse(task, status_code=200 if task.get("creation_replayed") else 201)
 
     async def task_detail(r: Request):
         tid = r.path_params["task_id"]

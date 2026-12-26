@@ -11,7 +11,7 @@ from starlette.routing import Route
 from ..protocol import StrictModel
 from ..server import Problem, payload
 from ..subscriptions import pool_pacing
-from .profiles import resolve_stage_effort
+from .profiles import TASK_KINDS as KINDS, resolve_stage_effort
 
 NEON = "https://deepmind.google/models/model-cards/gemini-4-neon/"
 HYDROGEN = "https://deepmind.google/models/model-cards/gemini-4-hydrogen/"
@@ -25,7 +25,6 @@ BENCH = {
     "claude-opus-5.5": (65.8, NEON),
     "claude-sonnet-5.5": (63.9, HYDROGEN),
 }
-KINDS = ("core_engine", "bridge", "integration", "bugfix", "regression_test", "unit_test", "repo_scan")
 
 
 # Adjustable priorities, not probabilities. Agent / Vals / terminal scores, Dec 2026.
