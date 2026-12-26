@@ -52,15 +52,16 @@ OTHER_SID = "S-1-5-21-1000-2000-3000-1002"
 
 class AntigravityWin32Tests(unittest.TestCase):
     def test_assert_local_path_rejects_reparse_and_missing(self) -> None:
-        assert_local_path(Path(r"C:\Users\demo\hub.json"), _get_attrs=lambda _p: 0x20)
+        path = Path("Users") / "demo" / "hub.json"
+        assert_local_path(path, _get_attrs=lambda _p: 0x20)
         with self.assertRaises(NativeQuotaError) as ctx:
             assert_local_path(
-                Path(r"C:\Users\demo\hub.json"),
-                _get_attrs=lambda p: FILE_ATTRIBUTE_REPARSE_POINT if p.endswith("demo") else 0x20,
+                path,
+                _get_attrs=lambda p: FILE_ATTRIBUTE_REPARSE_POINT if Path(p) == path.absolute().parent else 0x20,
             )
         self.assertEqual(str(ctx.exception), "unsafe_path")
         with self.assertRaises(NativeQuotaError) as ctx:
-            assert_local_path(Path(r"C:\Users\demo\hub.json"), _get_attrs=lambda _p: INVALID_FILE_ATTRIBUTES)
+            assert_local_path(path, _get_attrs=lambda _p: INVALID_FILE_ATTRIBUTES)
         self.assertEqual(str(ctx.exception), "unsafe_path")
 
     def test_assert_google_binary_binds_signer_to_same_wvt_state_before_close(self) -> None:
