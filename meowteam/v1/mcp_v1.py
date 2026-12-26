@@ -314,7 +314,7 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         body: dict[str, Any] = {
             "objective": objective,
             "task_kind": task_kind,
-            "context": context,
+            "context": context if context.strip() else None,
             "repo_ref": repo_ref,
             "base_sha": base_sha,
             "verify_cmd_id": verify_cmd_id,
