@@ -2366,11 +2366,7 @@ class V1ControlEngine:
                 raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "read-only QA cannot submit a candidate")
             if not self._matched_deepseek_params(self._conn, att):
                 raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed DeepSeek submission requires matched execution parameters")
-            if not self._conn.execute(
-                "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
-                "AND event_type='attempt.stop_confirmed' AND source='deepseek_harness_adapter' LIMIT 1",
-                (task_id, attempt_id, dispatch_id),
-            ).fetchone():
+            if not self._current_stop_proof(self._conn, att, adapter="deepseek_harness_adapter"):
                 raise EngineError(409, "STOP_CONFIRMATION_REQUIRED", "managed DeepSeek submission requires confirmed process exit")
 
     def submit_deepseek_worktree(
@@ -2421,8 +2417,7 @@ class V1ControlEngine:
         ).fetchall()
         if not any(event["event_type"] == "qa.dispatched" for event in events):
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "managed Codex QA requires a QA dispatch")
-        stopped = any(event["event_type"] == "attempt.stop_confirmed" and event["source"] == "codex_cli_adapter"
-                      for event in events)
+        stopped = self._current_stop_proof(conn, att, adapter="codex_cli_adapter")
         if not self._matched_codex_params(conn, att) or not stopped:
             raise EngineError(409, "QA_EVIDENCE_PENDING", "managed Codex QA requires matched parameters and confirmed exit")
         executor_model = normalize_observed_model_family(candidate["observed_model"])
@@ -2475,8 +2470,7 @@ class V1ControlEngine:
         ).fetchall()
         if not any(event["event_type"] == "qa.dispatched" for event in events):
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "managed DeepSeek QA requires a QA dispatch")
-        stopped = any(event["event_type"] == "attempt.stop_confirmed" and event["source"] == "deepseek_harness_adapter"
-                      for event in events)
+        stopped = self._current_stop_proof(conn, att, adapter="deepseek_harness_adapter")
         if not self._matched_deepseek_params(conn, att) or not stopped:
             raise EngineError(409, "QA_EVIDENCE_PENDING", "managed DeepSeek QA requires matched parameters and confirmed exit")
         executor_model = normalize_observed_model_family(candidate["observed_model"])
@@ -3085,22 +3079,62 @@ class V1ControlEngine:
                 moved.append(self._attempt_dict(updated))
         return moved
 
+    @staticmethod
+    def _current_stop_proof(conn, att, *, event_id="", adapter=""):
+        """Return only the most recent, non-retracted stop observation for this execution.
+
+        Credential lifetime controls when an attestation can be made. Revocation also
+        invalidates its use later. Never fall back to an older proof on rejection.
+        """
+        ev = conn.execute(
+            "SELECT * FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type IN ('attempt.stop_confirmed','attempt.stop_unconfirmed',"
+            "'attempt.reconciled_running','client.progress','client.accepted',"
+            "'attempt.session_attached','bridge.writer_bound') ORDER BY seq DESC LIMIT 1",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        if (not ev or ev["event_type"] != "attempt.stop_confirmed"
+                or (event_id and event_id != ev["event_id"])
+                or (adapter and adapter != ev["source"])
+                or ev["source"] not in TRUSTED_STOP_SOURCES
+                or (ev["session_id"] or "") != (att["session_id"] or "")
+                or not str(ev["evidence_ref"] or "").strip()):
+            return None
+        body = json.loads(ev["payload_summary"] or "{}")
+        if body.get("client_state") != "STOPPED" or not body.get("credential_id"):
+            return None
+        cred = conn.execute(
+            "SELECT 1 FROM runner_stop_credentials WHERE credential_id=? AND revoked_at IS NULL "
+            "AND adapter_id=? AND task_id=? AND attempt_id=? AND dispatch_id=?",
+            (body["credential_id"], ev["source"], att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        return ev if cred else None
+
+    def _finish_cancel_tx(self, conn, att, reason, source, basis, stop_event=None):
+        stamp = self._now_iso()
+        conn.execute("UPDATE attempts SET status='CANCELLED',cancel_requested=1,failure_reason=?,updated_at=? "
+                     "WHERE attempt_id=?", (reason, stamp, att["attempt_id"]))
+        conn.execute("UPDATE tasks SET active_attempt_id=NULL,updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                     (stamp, att["task_id"], att["attempt_id"]))
+        audit = {"reason": reason, "previous_status": att["status"], "slot_released": True}
+        if basis != "submitted":
+            audit["basis"] = basis
+        if stop_event:
+            audit["stop_evidence_event_id"] = stop_event["event_id"]
+        self._append_event(conn, event_type="attempt.cancelled", source=source, task_id=att["task_id"],
+                           attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"], session_id=att["session_id"],
+                           payload_summary=audit)
+
     def request_cancel(
-        self,
-        *,
-        actor: str,
-        task_id: str,
-        attempt_id: str,
-        dispatch_id: str,
-        reason: str,
+        self, *, actor: str, task_id: str, attempt_id: str, dispatch_id: str, reason: str,
+        release_after_stop: bool = False,
     ) -> dict[str, Any]:
-        """Request a running attempt to stop, or cancel a submitted attempt immediately."""
-        if actor not in ("owner", "leader", "engine"):
+        """Fence further work immediately. A release request is not itself a stop receipt."""
+        if actor not in ("owner", "leader", "engine") or (release_after_stop and actor != "owner"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized cancel request", source=actor, task_id=task_id, attempt_id=attempt_id)
             raise EngineError(403, "AUTH_FAILED", "无权请求取消")
         clean_reason = _clean_text(reason, "reason", max_len=500)
         with self._attempt_lock(attempt_id), self._tx() as conn:
-            now_iso = self._now_iso()
             att = conn.execute(
                 "SELECT * FROM attempts WHERE attempt_id=? AND task_id=? AND dispatch_id=?",
                 (attempt_id, task_id, dispatch_id),
@@ -3109,47 +3143,29 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "attempt not found")
             if att["status"] in TERMINAL_ATTEMPT_STATUSES:
                 return {"outcome": att["status"], "attempt": self._attempt_dict(att)}
-            submitted = att["status"] == "SUBMITTED"
-            cancel_payload = {"reason": clean_reason}
-            if submitted:
-                conn.execute(
-                    "UPDATE attempts SET status='CANCELLED', cancel_requested=1, failure_reason=?, updated_at=? "
-                    "WHERE attempt_id=?",
-                    (clean_reason, now_iso, attempt_id),
-                )
-                conn.execute(
-                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                    (now_iso, task_id, attempt_id),
-                )
-                cancel_payload.update(previous_status="SUBMITTED", slot_released=True)
+            audit = {"reason": clean_reason}
+            if att["status"] == "SUBMITTED":
+                audit.update(previous_status="SUBMITTED", slot_released=True)
+            elif release_after_stop:
+                audit["release_after_stop"] = True
+            self._append_event(conn, event_type="attempt.cancel_requested", source=actor, task_id=task_id,
+                               attempt_id=attempt_id, session_id=att["session_id"], dispatch_id=dispatch_id,
+                               payload_summary=audit)
+            # Unlike an externally launched process, MCP pull cannot start without a server-acknowledged claim.
+            unclaimed = att["client_entrypoint"] == "mcp_readonly" and not conn.execute(
+                "SELECT 1 FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                "AND event_type='client.accepted' LIMIT 1", (task_id, attempt_id, dispatch_id)).fetchone()
+            proof = self._current_stop_proof(conn, att) if release_after_stop else None
+            if att["status"] == "SUBMITTED" or (release_after_stop and unclaimed) or proof:
+                basis = "submitted" if att["status"] == "SUBMITTED" else (
+                    "unclaimed_offer" if unclaimed else "trusted_adapter_stop_event")
+                self._finish_cancel_tx(conn, att, clean_reason, actor, basis, proof)
             else:
-                conn.execute(
-                    "UPDATE attempts SET cancel_requested=1, updated_at=? WHERE attempt_id=?",
-                    (now_iso, attempt_id),
-                )
-            self._append_event(
-                conn,
-                event_type="attempt.cancel_requested",
-                source=actor,
-                task_id=task_id,
-                attempt_id=attempt_id,
-                session_id=att["session_id"],
-                dispatch_id=dispatch_id,
-                payload_summary=cancel_payload,
-            )
-            if submitted:
-                self._append_event(
-                    conn,
-                    event_type="attempt.cancelled",
-                    source=actor,
-                    task_id=task_id,
-                    attempt_id=attempt_id,
-                    session_id=att["session_id"],
-                    dispatch_id=dispatch_id,
-                    payload_summary=cancel_payload,
-                )
+                conn.execute("UPDATE attempts SET cancel_requested=1,updated_at=? WHERE attempt_id=?",
+                             (self._now_iso(), attempt_id))
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
-        return {"outcome": "CANCELLED" if submitted else "CANCEL_REQUESTED", "attempt": self._attempt_dict(updated)}
+            return {"outcome": "CANCELLED" if updated["status"] == "CANCELLED" else "CANCEL_REQUESTED",
+                    "attempt": self._attempt_dict(updated)}
 
     def resolve_reconciliation(
         self,
@@ -3177,6 +3193,11 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "attempt not found")
             if att["status"] != "RECONCILING":
                 raise EngineError(409, "INVALID_STATE", f"attempt is {att['status']}, not RECONCILING")
+            if obs == "SUBMITTED" and (att["cancel_requested"] or (att["lease_expires_at"] or 0) <= now):
+                raise EngineError(409, "INVALID_STATE", "cancelled or expired execution cannot submit")
+            if (source == "owner" and obs in ("FAILED", "CANCELLED") and att["cancel_requested"]
+                    and not self._current_stop_proof(conn, att)):
+                raise EngineError(409, "SOURCE_STOP_UNCONFIRMED", "取消中的执行须先取得原成员或适配器的停止确认")
             if obs == "UNKNOWN":
                 # Keep RECONCILING and hold slot; never auto-redispatch.
                 self._append_event(
@@ -4170,6 +4191,19 @@ class V1ControlEngine:
                             "evidence_ref": clean_ev,
                         },
                     )
+                    # Persist the Owner's explicit request across disconnects/restarts. Validate in
+                    # the same transaction that consumes the proof and releases the writer slot.
+                    if att["cancel_requested"] and att["status"] not in TERMINAL_ATTEMPT_STATUSES:
+                        release = conn.execute(
+                            "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                            "AND event_type='attempt.cancel_requested' AND source='owner' "
+                            "AND json_extract(payload_summary,'$.release_after_stop')=1 ORDER BY seq DESC LIMIT 1",
+                            (att["task_id"], attempt_id, clean_did),
+                        ).fetchone()
+                        proof = self._current_stop_proof(conn, att, event_id=ev_id) if release else None
+                        if proof:
+                            reason = json.loads(release["payload_summary"])["reason"]
+                            self._finish_cancel_tx(conn, att, reason, verified_adapter, "trusted_adapter_stop_event", proof)
                     result_payload = {
                         "confirmed": True,
                         "client_state": "STOPPED",
@@ -4253,57 +4287,8 @@ class V1ControlEngine:
                     "terminal_status": str(att["status"]),
                 }
             else:
-                if clean_ev_id:
-                    ev_row = conn.execute("SELECT * FROM events WHERE event_id=?", (clean_ev_id,)).fetchone()
-                else:
-                    ev_row = conn.execute(
-                        """
-                        SELECT * FROM events
-                        WHERE task_id=? AND attempt_id=? AND dispatch_id=? AND event_type='attempt.stop_confirmed'
-                        ORDER BY seq DESC LIMIT 1
-                        """,
-                        (ho["task_id"], from_att_id, str(att["dispatch_id"])),
-                    ).fetchone()
-
-                ev_valid = False
-                ev_payload: dict[str, Any] = {}
-                if ev_row is not None:
-                    try:
-                        ev_payload = json.loads(ev_row["payload_summary"] or "{}")
-                    except json.JSONDecodeError:
-                        ev_payload = {}
-                    bound_sid = str(att["session_id"] or "").strip()
-                    ev_sid = str(ev_row["session_id"] or "").strip()
-                    ev_cred_id = str(ev_payload.get("credential_id") or "").strip()
-                    cred_row = (
-                        conn.execute(
-                            "SELECT * FROM runner_stop_credentials WHERE credential_id=?",
-                            (ev_cred_id,),
-                        ).fetchone()
-                        if ev_cred_id
-                        else None
-                    )
-                    cred_ok = (
-                        cred_row is not None
-                        and cred_row["revoked_at"] is None
-                        and str(cred_row["adapter_id"]) == str(ev_row["source"])
-                        and str(cred_row["task_id"]) == str(ho["task_id"])
-                        and str(cred_row["attempt_id"]) == from_att_id
-                        and str(cred_row["dispatch_id"]) == str(att["dispatch_id"])
-                    )
-                    ev_valid = (
-                        str(ev_row["event_type"]) == "attempt.stop_confirmed"
-                        and str(ev_row["source"]) in TRUSTED_STOP_SOURCES
-                        and str(ev_row["task_id"] or "") == str(ho["task_id"])
-                        and str(ev_row["attempt_id"] or "") == from_att_id
-                        and str(ev_row["dispatch_id"] or "") == str(att["dispatch_id"])
-                        and (not bound_sid or ev_sid == bound_sid)
-                        and str(ev_payload.get("client_state") or "").upper() == "STOPPED"
-                        and bool(str(ev_row["evidence_ref"] or "").strip())
-                        and cred_ok
-                    )
-
-                if not ev_valid:
+                ev_row = self._current_stop_proof(conn, att, event_id=clean_ev_id)
+                if ev_row is None:
                     detail = (
                         f"原 Attempt {from_att_id} 尚未达到可信终态（当前 {att['status']}），"
                         f"且服务端事件表中无匹配原 (attempt_id, dispatch_id, session_id) 的可信停写确认事件"

@@ -699,7 +699,9 @@ class P1DeepSeekHeadlessAutoPipelineTests(unittest.TestCase):
             stdout = "\n".join(
                 [
                     json.dumps({"type": "thread.started", "thread_id": "codex-qa-thr-01"}),
+                    json.dumps({"type": "turn.started"}),
                     json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": msg}}),
+                    json.dumps({"type": "turn.completed"}),
                 ]
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")

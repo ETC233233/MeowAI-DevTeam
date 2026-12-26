@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -107,6 +108,51 @@ class PullReadonlyTests(unittest.TestCase):
         self.engine.set_pool_state(pool_id="gemini", availability="UNKNOWN")
         self.assertEqual(self.send().json()["outcome"], "ALREADY_ACCEPTED")
         self.assertEqual(len(self.engine.list_attempts()), 1)
+
+    def test_withdraw_before_and_after_a_readonly_claim(self):
+        self.pulse()
+        def cancel(att):
+            path = "/api/v1/engine/attempts/" + att["attempt_id"] + "/cancel"
+            return self.client.post(path, headers=self.owner, json={
+                "task_id": att["task_id"], "dispatch_id": att["dispatch_id"],
+                "reason": "withdraw", "force_release": True})
+        att = self.send().json()["attempt"]
+        self.assertEqual(cancel(att).json()["outcome"], "CANCELLED")
+        self.assertEqual(self.report(att).status_code, 409)
+        t2 = self.engine.create_task(actor="owner", objective="just claimed", lane="L0_READONLY")
+        att = self.send(task=t2, key="cancel-after-claim").json()["attempt"]
+        self.report(att).raise_for_status()
+        self.assertEqual(cancel(att).json()["outcome"], "CANCEL_REQUESTED")
+        self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
+        self.assertEqual(self.report(att, "COMPLETED_READONLY", "late", payload={"summary": "late"},
+                                     evidence_ref="readme.txt").status_code, 409)
+        self.report(att, "CANCELLED", "stopped").raise_for_status()
+        self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 0)
+
+    def test_simultaneous_claim_and_withdraw_never_release_a_claimed_worker(self):
+        self.pulse()
+        att = self.send().json()["attempt"]
+        gate = Barrier(2, timeout=10)
+        def claim():
+            gate.wait()
+            return self.report(att)
+        def cancel():
+            gate.wait()
+            return self.client.post(ENGINE + "/attempts/" + att["attempt_id"] + "/cancel",
+                                    headers=self.owner, json={"task_id": att["task_id"],
+                                    "dispatch_id": att["dispatch_id"], "reason": "race", "force_release": True})
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            a, b = workers.submit(claim), workers.submit(cancel)
+            taken, withdrawn = a.result(timeout=15), b.result(timeout=15)
+        withdrawn.raise_for_status()
+        if taken.status_code == 200:
+            self.assertEqual(withdrawn.json()["outcome"], "CANCEL_REQUESTED")
+            self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
+            self.report(att, "CANCELLED", "worker-stopped").raise_for_status()
+        else:
+            self.assertEqual(taken.status_code, 409, taken.text)
+            self.assertEqual(withdrawn.json()["outcome"], "CANCELLED")
+        self.assertIsNone(self.engine.get_task(att["task_id"])["active_attempt_id"])
 
     def test_expired_lease_requires_stop_and_cannot_be_extended_by_a_late_report(self):
         self.pulse()

@@ -304,7 +304,10 @@ async function selectTask(id, force = false) {
   $("dispatch").reset();
   renderTasks();
   if (id) {
-    await loadTask(id);
+    // A manual selection participates in the same sync/error status as polling.
+    // During registration run() suspends polling and refresh; load it directly.
+    if (writing) await loadTask(id);
+    else await refresh();
     if (selected === id && matchMedia("(max-width:800px)").matches) $("drawer").scrollIntoView();
   }
 }
@@ -336,8 +339,11 @@ async function loadTask(id) {
     renderDetail(data);
   } catch (err) {
     if (version !== detailId) return;
+    // Preserve the form/draft in place, but never expose stale task actions.
+    $("detail").hidden = true;
     $("empty").textContent = `任务详情同步失败 · ${err.message}`;
     $("empty").hidden = false;
+    throw err;
   }
 }
 
@@ -415,7 +421,8 @@ submit("release-form", async form => {
       force_release:true
     });
     releaseDialog.close();
-    notify(result.attempt.status === "CANCELLED" ? "已取消执行并释放槽位" : "执行状态已改变，请核对任务详情");
+    notify(result.attempt.status === "CANCELLED" ? "已取消执行并释放槽位" :
+      result.outcome === "CANCEL_REQUESTED" ? "已请求停止，等待执行端确认后释放槽位" : "执行状态已改变，请核对任务详情");
   } catch (err) {
     $("release-error").textContent = err.message;
     $("release-error").hidden = false;
@@ -644,7 +651,11 @@ submit("composer", async form => {
   form.reset();
   resetComposerMode();
   updateRoute(form);
-  await selectTask(t.task_id, true);
+  try {
+    await selectTask(t.task_id, true);
+  } catch (err) {
+    throw new Error(`任务 ${short(t.task_id)} 已登记，详情未同步，本次未派发 · ${err.message}`);
+  }
   if (t.creation_replayed) {
     notify(`已找回原任务 · ${short(t.task_id)}。未重复建单或派发，请核对任务详情。`);
     return;

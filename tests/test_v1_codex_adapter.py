@@ -147,7 +147,9 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         def fake_runner(cmd, **kwargs):
             called.append(list(cmd))
             tid = f"01999999-aaaa-bbbb-cccc-{len(called):012d}"
-            stdout = json.dumps({"type": "thread.started", "thread_id": tid}) + "\n"
+            stdout = "\n".join(map(json.dumps, [
+                {"type": "thread.started", "thread_id": tid}, {"type": "turn.started"}, {"type": "turn.completed"},
+            ]))
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
         adapter = CodexCliAdapter(
@@ -353,6 +355,75 @@ class CodexAdapterFixtureTests(unittest.TestCase):
         self.assertFalse(replay_gate["allowed"])
         self.assertEqual(replay_gate["code"], "OVERRIDE_INVALID")
 
+    def test_exec_receipt_must_bind_one_completed_turn_to_the_requested_thread(self):
+        self._enable_codex_pool_in_fixture()
+        tid = "thread-receipt-123"
+        other = "thread-receipt-234"
+        started = {"type": "thread.started", "thread_id": tid}
+        turn = {"type": "turn.started"}
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": "fixture"}}
+        done = {"type": "turn.completed"}
+        failed = {"type": "turn.failed", "error": {"message": "fixture"}}
+        for i, (name, events, resume_id, rc, success) in enumerate([
+            ("empty-resume", [], tid, 0, False),
+            ("incomplete", [started, turn, message], "", 0, False),
+            ("failed", [started, turn, message, failed], "", 0, False),
+            ("mismatched-resume", [started, turn, message, done], other, 0, False),
+            ("ambiguous-session", [started, {"type": "thread.started", "thread_id": other}, turn, done], "", 0, False),
+            ("missing-start", [started, done], "", 0, False),
+            ("truncated-json", [started, turn, "truncated", done], "", 0, False),
+            ("nonzero-exit", [started, turn, message, done], tid, 1, False),
+            ("good-resume", [started, turn, message, done], tid, 0, True),
+        ]):
+            with self.subTest(name=name):
+                task, att = self._create_codex_attempt(dispatch_id=f"receipt-{i}")
+                stdout = "\n".join(json.dumps(event) if isinstance(event, dict) else "{" for event in events)
+                adapter = CodexCliAdapter(
+                    engine=self.engine, state_store=self.store, codex_exe=Path("fixture-codex"),
+                    sessions_dir=self.sessions_dir,
+                    runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=""),
+                )
+                result = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                    dispatch_id=att["dispatch_id"], prompt="fixture", resume_thread_id=resume_id)
+                self.engine.fail_attempt(attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                                         reason="release fixture slot", source="fixture")
+                self.assertEqual(result["outcome"], "COMPLETED" if success else "UNCERTAIN")
+                self.assertEqual(result["launch"]["state"], "completed" if success else "uncertain")
+                self.assertEqual(result["final_message"], "fixture" if success else "")
+                self.assertEqual(bool(result["stop_confirmation"]), rc == 0)
+                if name in ("empty-resume", "mismatched-resume", "ambiguous-session"):
+                    self.assertEqual(result["thread_id"], "")
+                    self.assertFalse(result["param_evidence"]["evidence_found"])
+
+    def test_resume_keeps_workspace_sandbox_and_requires_new_parameter_evidence(self):
+        self._enable_codex_pool_in_fixture()
+        tid = "resume-receipt-123"
+        rollout = self.sessions_dir / f"rollout-{tid}.jsonl"
+        context = json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "medium"}}) + "\n"
+        rollout.write_text(context, encoding="utf-8")
+        for i, fresh in enumerate((False, True)):
+            with self.subTest(fresh=fresh):
+                task, att = self._create_codex_attempt(dispatch_id=f"resume-params-{i}")
+                def runner(cmd, **kwargs):
+                    prefix = cmd[cmd.index("exec") + 1:cmd.index("resume")]
+                    self.assertEqual(prefix, ["--sandbox", "read-only", "-C", str(self.root)])
+                    self.assertEqual(cmd[-3:], ["--", tid, "fixture"])
+                    if fresh:
+                        with rollout.open("a", encoding="utf-8") as out:
+                            out.write(context)
+                    stdout = "\n".join(map(json.dumps, [
+                        {"type": "thread.started", "thread_id": tid}, {"type": "turn.started"}, {"type": "turn.completed"},
+                    ]))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+                adapter = CodexCliAdapter(engine=self.engine, state_store=self.store, codex_exe=Path("fixture-codex"),
+                                          sessions_dir=self.sessions_dir, runner=runner)
+                result = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                    dispatch_id=att["dispatch_id"], prompt="fixture", workspace_path=str(self.root), resume_thread_id=tid)
+                self.assertEqual(result["outcome"], "COMPLETED")
+                self.assertEqual(result["param_verification"]["status"], "MATCHED" if fresh else "UNKNOWN")
+                self.engine.fail_attempt(attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                                         reason="release fixture slot", source="fixture")
+
     def test_green_quota_rejects_invalid_and_non_launchable_attempts_without_spawning(self) -> None:
         self._enable_codex_pool_in_fixture()
         called = []
@@ -532,7 +603,9 @@ class CodexAdapterFixtureTests(unittest.TestCase):
             stdout = "\n".join(
                 [
                     json.dumps({"type": "thread.started", "thread_id": tid}),
+                    json.dumps({"type": "turn.started"}),
                     json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"OK {model_arg}/{eff_arg}"}}),
+                    json.dumps({"type": "turn.completed"}),
                 ]
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")

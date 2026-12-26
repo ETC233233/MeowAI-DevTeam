@@ -4,7 +4,7 @@ import os
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -133,6 +133,42 @@ class UnifiedGateTests(unittest.TestCase):
         gemini = quotas["budget"]["pools"]["gemini"]
         self.assertGreater(gemini["committed"], 0)
         self.assertEqual(gemini["reserved"], 0)
+
+    def test_shared_quota_cannot_spend_same_observation_after_settlement(self):
+        path = self.state / "quota-observations.json"
+        row = {"source": "collector:antigravity_usage", "five_hour_pct": 1,
+               "weekly_pct": 20, "checked_at": datetime.now(timezone.utc).isoformat()}
+        write_snapshot(path, gemini=row)
+        session = self._session()
+        self.assertEqual(self._dispatch(session, key="shared-first").status_code, 201)
+        # Both Neon and Hydrogen draw from the same pool, irrespective of member budget.
+        response = self.hub.get("/api/hub/budget/preflight?assignee=gemini-hydrogen", headers=session)
+        self.assertEqual(response.json()["code"], "QUOTA_EXHAUSTED", response.text)
+        response = self._dispatch(session, key="shared-second", objective="second distinct task")
+        self.assertEqual(response.json()["code"], "QUOTA_EXHAUSTED", response.text)
+        self.assertEqual(self.task_sends, 1)
+        # A genuinely later reading includes the earlier settlement. No permanent double deduction.
+        row["checked_at"] = datetime.now(timezone.utc).isoformat()
+        write_snapshot(path, gemini=row)
+        self.assertTrue(self.hub.get("/api/hub/budget/preflight?assignee=gemini-hydrogen",
+                                     headers=session).json()["allow"])
+
+    def test_provider_restrictions_reach_budget_preflight(self):
+        path = self.state / "quota-observations.json"
+        session = self._session()
+        now = datetime.now(timezone.utc)
+        base = {"source": "collector:deepseek_wallet", "balance_cny": 50, "checked_at": now.isoformat()}
+        for fields, code in (({"is_available": False}, "QUOTA_EXHAUSTED"),
+                             ({"is_available": "false"}, "QUOTA_UNKNOWN"),
+                             ({"error": "collector could not refresh"}, "QUOTA_UNKNOWN"),
+                             ({"cooldown_until": (now + timedelta(minutes=1)).isoformat()}, "QUOTA_COOLDOWN"),
+                             ({"cooldown_until": "not-a-date"}, "CONFIG_INVALID")):
+            with self.subTest(fields=fields):
+                write_snapshot(path, deepseek={**base, **fields})
+                response = self.hub.get("/api/hub/budget/preflight?assignee=deepseek", headers=session)
+                self.assertFalse(response.json()["allow"], response.text)
+                self.assertEqual(response.json()["code"], code)
+        self.assertEqual(self.task_sends, 0)
 
     def test_unknown_legacy_receipt_holds_budget_and_denies_fresh_key(self):
         write_snapshot(self.state / "quota-observations.json")

@@ -1129,8 +1129,31 @@ def build_hub(
         hub_port=port,
     )
 
+    from .v1.desktop_fusion import DesktopFusionBroker
+    desktop_fusion = DesktopFusionBroker(clock=v1_engine._clock, state_dir=hub_state_dir / "desktop-fusion")
+
     @asynccontextmanager
     async def lifespan(_app):
+        # The engine and desktop journal are separate durability domains.
+        # Reconcile pending cancel flags and freeze pre-ACK uncertainty before
+        # enabling the scheduler; never create a replacement native session.
+        for job in desktop_fusion.recovery_jobs():
+            try:
+                att = v1_engine.get_attempt(job["attempt_id"])
+                if att["dispatch_id"] != job["dispatch_id"] or att["task_id"] != job["task_id"]:
+                    raise ValueError("desktop journal attempt scope mismatch")
+                # Successful read-only release also stores status=CANCELLED.
+                # Only the actual cancellation intent may freeze the receipt as
+                # a cancellation; a terminal status alone is not proof.
+                if att["cancel_requested"]:
+                    desktop_fusion.request_cancel(job["dispatch_id"])
+                if job["state"] == "RECOVERING":
+                    v1_engine.hold_uncertain_dispatch(attempt_id=job["attempt_id"], dispatch_id=job["dispatch_id"],
+                                                     source="deepseek_adapter")
+            except Exception:
+                # Missing/corrupt records remain held, not silently replayed.
+                logger.exception("Could not reconcile interrupted desktop attempt.")
+
         if not local_only:
             try:
                 moved = v1_engine.reconcile_timeouts()
@@ -1161,9 +1184,7 @@ def build_hub(
             if org is not None:
                 org.close()
             v1_engine.close()
-
-    from .v1.desktop_fusion import DesktopFusionBroker
-    desktop_fusion = DesktopFusionBroker(clock=v1_engine._clock)
+            desktop_fusion.close()
 
     v1_routes = build_v1_engine_routes(
         v1_engine,

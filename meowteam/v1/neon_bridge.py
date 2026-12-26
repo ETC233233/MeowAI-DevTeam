@@ -462,8 +462,9 @@ class NeonBridgeAdapter:
             ).fetchone()
 
         mapped = att["status"]
-        if mapped in ("QUEUED", "DISPATCHING", "RECONCILING"):
-            mapped = "RUNNING" if att["status"] in ("QUEUED", "DISPATCHING") else "UNKNOWN"
+        if mapped in ("QUEUED", "DISPATCHING", "RECONCILING") or (mapped == "RUNNING" and rep is None):
+            # Scheduler allocation and delivery ACK are not proof the client is running.
+            mapped = "UNKNOWN"
         elif mapped == "VERIFIED":
             mapped = "SUBMITTED"
 

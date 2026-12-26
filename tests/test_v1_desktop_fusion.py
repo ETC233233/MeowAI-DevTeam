@@ -19,11 +19,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
 from meowteam.unified import build_hub
 from meowteam.v1.deepseek_adapter import DeepSeekHarnessAdapter, DeepSeekWakeStore
+from meowteam.v1.desktop_fusion import DesktopFusionBroker
+from meowteam.v1.engine import EngineError
 from meowteam.v1.quota_collector import collect_and_write_deepseek_observation
 from scripts.install_deepseek_desktop_plugin import main as installer_main
 
@@ -208,7 +211,7 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
             pre_ack_comp = client.post(
                 "/api/v1/engine/desktop/complete",
                 headers=hdr_ds,
-                json={"dispatch_id": "fusion-write-001", "external_session_id": "forged", "outcome": "COMPLETED"},
+                json={"dispatch_id": "fusion-write-001", "external_session_id": "forged", "outcome": "COMPLETED", "native_stop_confirmed": True},
             )
             self.assertEqual((pre_ack_comp.status_code, pre_ack_comp.json()["code"]), (409, "ACK_REQUIRED"))
 
@@ -240,25 +243,29 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
             bad_sid_comp = client.post(
                 "/api/v1/engine/desktop/complete",
                 headers=hdr_ds,
-                json={"dispatch_id": "fusion-write-001", "external_session_id": "wrong-sess", "outcome": "COMPLETED"},
+                json={"dispatch_id": "fusion-write-001", "external_session_id": "wrong-sess", "outcome": "COMPLETED", "native_stop_confirmed": True},
             )
             self.assertEqual((bad_sid_comp.status_code, bad_sid_comp.json()["code"]), (409, "SESSION_MISMATCH"))
 
             # 7. Native desktop session edits val.py in isolated worktree -> completes -> 8770 commits + auto-verifies!
             (wt_path / "val.py").write_text("X = 2\n", encoding="utf-8")
-            comp = client.post(
-                "/api/v1/engine/desktop/complete",
-                headers=hdr_ds,
-                json={
-                    "dispatch_id": "fusion-write-001",
-                    "external_session_id": "dsh-native-write-01",
-                    "outcome": "COMPLETED",
-                    "final_message": "Updated val.py X=2 and verified.",
-                    "selected_provider": "deepseek-account",
-                    "selected_model": "deepseek-v4.1-flash-1017",
-                    "selected_effort": "medium",
-                },
-            )
+            receipt = {
+                "dispatch_id": "fusion-write-001",
+                "external_session_id": "dsh-native-write-01",
+                "outcome": "COMPLETED",
+                "native_stop_confirmed": True,
+                "final_message": "Updated val.py X=2 and verified.",
+                "selected_provider": "deepseek-account",
+                "selected_model": "deepseek-v4.1-flash-1017",
+                "selected_effort": "medium",
+            }
+            with patch.object(engine, "submit_deepseek_worktree", side_effect=EngineError(409, "INVALID_STATE", "expired fixture")):
+                no_submit = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=receipt)
+                self.assertEqual((no_submit.status_code, no_submit.json()["code"]), (409, "COMPLETION_RECONCILIATION_REQUIRED"))
+            self.assertNotEqual(app.state.desktop_fusion.get_job("fusion-write-001")["state"], "COMPLETED")
+            # Same immutable receipt retries once the original execution can
+            # be reconciled, without duplicate budget settlement.
+            comp = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=receipt)
             self.assertEqual(comp.status_code, 200, comp.text)
             self.assertTrue(comp.json()["ok"], comp.json())
             # Wait cleanly via /api/v1/engine/pipeline/await for live PipelineScheduler to finish test_val.py!
@@ -344,6 +351,7 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
                     "dispatch_id": "fusion-qa-001",
                     "external_session_id": "dsh-native-qa-01",
                     "outcome": "COMPLETED",
+                    "native_stop_confirmed": True,
                     "final_message": f"Looks great.\n```json\n{verdict_json}\n```",
                     "selected_provider": "deepseek-account",
                     "selected_model": "deepseek-v4.1-flash-1017",
@@ -353,6 +361,37 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
             self.assertEqual(qa_comp.status_code, 200, qa_comp.text)
             self.assertTrue(qa_comp.json()["ok"], qa_comp.json())
             self.assertTrue(engine.review_constraints(engine.get_task(tid2))["passed"])
+
+            # Complete a true read-only desktop task via the approved adapter,
+            # rather than reporting VERIFIED or leaving a slot occupied.
+            tid_ro = client.post(
+                "/api/v1/engine/tasks", headers=self._owner_headers(),
+                json={"objective": "Inspect repository without writes", "repo_ref": "demo", "lane": "L0_READONLY"},
+            ).json()["task_id"]
+            read_disp = client.post(
+                "/api/v1/engine/dispatch",
+                headers=self._owner_headers({"Idempotency-Key": "fusion-ro-01"}),
+                json={"task_id": tid_ro, "model": "deepseek-v4.1-flash-1214"},
+            )
+            self.assertEqual(read_disp.status_code, 201, read_disp.text)
+            read_job = client.get("/api/v1/engine/desktop/queue?wait_seconds=0", headers=hdr_ds).json()["jobs"][0]
+            self.assertEqual(read_job["mode"], "readonly")
+            read_ack = client.post(
+                "/api/v1/engine/desktop/ack", headers=hdr_ds,
+                json={"dispatch_id": "fusion-ro-01", "external_session_id": "dsh-native-ro-01",
+                      "selected_provider": "deepseek-account", "selected_model": "deepseek-v4.1-flash-1017",
+                      "selected_effort": "medium"},
+            )
+            self.assertEqual(read_ack.status_code, 200, read_ack.text)
+            read_comp = client.post(
+                "/api/v1/engine/desktop/complete", headers=hdr_ds,
+                json={"dispatch_id": "fusion-ro-01", "external_session_id": "dsh-native-ro-01",
+                      "outcome": "COMPLETED", "native_stop_confirmed": True, "final_message": "Observed val.py"},
+            )
+            self.assertEqual((read_comp.status_code, read_comp.json().get("outcome")), (200, "COMPLETED_READONLY"))
+            ro_attempt = engine.get_attempt(read_disp.json()["attempt"]["attempt_id"])
+            self.assertEqual(ro_attempt["status"], "CANCELLED")
+            self.assertIsNone(engine.get_task(tid_ro)["active_attempt_id"])
 
             # 9. Cancel propagation: cancelling an active desktop job queues cancel notification for plugin!
             t3 = client.post(
@@ -381,19 +420,84 @@ class DeepSeekDesktopFusionTests(unittest.TestCase):
                 q_cancel["cancels"],
                 [{"dispatch_id": "fusion-cancel-01", "session_id": "dsh-native-cancel-01"}],
             )
-            # B4: Post-cancel final stop/settlement callback MUST be accepted (CANCELLED_SETTLED) and settle budget!
-            c_settle = client.post(
-                "/api/v1/engine/desktop/complete",
-                headers=hdr_ds,
-                json={
-                    "dispatch_id": "fusion-cancel-01",
-                    "external_session_id": "dsh-native-cancel-01",
-                    "outcome": "CANCELLED",
-                },
+            # A lost poll response must not consume the only cancel notification.
+            self.assertEqual(
+                client.get("/api/v1/engine/desktop/queue?wait_seconds=0", headers=hdr_ds).json()["cancels"],
+                q_cancel["cancels"],
             )
-            self.assertEqual(c_settle.status_code, 200, c_settle.text)
-            self.assertEqual(c_settle.json()["outcome"], "CANCELLED_SETTLED")
-            self.assertTrue(c_settle.json()["budget_settled"])
+            # A local abort/wait timeout without an actual native stop proof cannot
+            # release the slot or settle a claimed reservation.
+            payload = {
+                "dispatch_id": "fusion-cancel-01",
+                "external_session_id": "dsh-native-cancel-01",
+                "outcome": "CANCELLED",
+            }
+            unproved = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=payload)
+            self.assertEqual((unproved.status_code, unproved.json()["code"]), (409, "STOP_CONFIRMATION_REQUIRED"))
+            broker = app.state.desktop_fusion
+            reservation = broker.get_job("fusion-cancel-01")["reservation_id"]
+            self.assertTrue(reservation)
+            self.assertIn(reservation, {row["reservation_id"] for row in app.state.gate.list_active_reservations()})
+            payload["native_stop_confirmed"] = True
+            # Strict settlement mode: this synthetic test changes only the
+            # evidence gate after dispatch so no real vendor account is needed.
+            engine.require_attested_quota = True
+            missing = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=payload)
+            self.assertEqual((missing.status_code, missing.json()["code"]), (409, "COST_EVIDENCE_MISSING"))
+            self.assertEqual(broker.get_job("fusion-cancel-01")["state"], "CANCELLED")
+            self.assertIn(reservation, {row["reservation_id"] for row in app.state.gate.list_active_reservations()})
+            changed = client.post(
+                "/api/v1/engine/desktop/complete", headers=hdr_ds, json={**payload, "outcome": "COMPLETED"},
+            )
+            self.assertEqual((changed.status_code, changed.json()["code"]), (409, "COMPLETION_CONFLICT"))
+            with patch("meowteam.v1.deepseek_adapter.extract_deepseek_param_evidence", return_value={
+                "evidence_found": False, "observed_cost_cny": 0.02,
+            }):
+                c_settle = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=payload)
+                self.assertEqual(c_settle.status_code, 200, c_settle.text)
+                self.assertEqual(c_settle.json()["outcome"], "CANCELLED_SETTLED")
+                self.assertTrue(c_settle.json()["budget_settled"])
+                replay = client.post("/api/v1/engine/desktop/complete", headers=hdr_ds, json=payload)
+                self.assertEqual((replay.status_code, replay.json()["outcome"]), (200, "ALREADY_COMPLETED"))
+            self.assertNotIn(reservation, {row["reservation_id"] for row in app.state.gate.list_active_reservations()})
+            self.assertEqual(client.get("/api/v1/engine/desktop/queue?wait_seconds=0", headers=hdr_ds).json()["cancels"], [])
+            bad_replay = client.post(
+                "/api/v1/engine/desktop/complete", headers=hdr_ds, json={**payload, "external_session_id": "wrong"},
+            )
+            self.assertEqual((bad_replay.status_code, bad_replay.json()["code"]), (409, "SESSION_MISMATCH"))
+
+    def test_cancel_racing_completion_preserves_exclusive_lock_and_notification(self) -> None:
+        import asyncio
+
+        broker = DesktopFusionBroker()
+        broker.record_heartbeat(client_app="deepseek_harness", binding_id="host")
+        broker.enqueue_job(
+            client_app="deepseek_harness", task_id="task", attempt_id="attempt",
+            dispatch_id="dispatch", mode="write", title="demo", prompt="demo",
+            worktree_path="", model_id="deepseek", effort="medium",
+            permission_preset="workspace-write",
+        )
+        broker.ack_job(client_app="deepseek_harness", binding_id="host", dispatch_id="dispatch",
+                       external_session_id="native")
+        args = dict(client_app="deepseek_harness", binding_id="host", dispatch_id="dispatch",
+                    external_session_id="native", completion_key="receipt")
+        self.assertEqual(broker.begin_complete(**args)[0], "PROCEED")
+        broker.lock_completion_payload("dispatch", "receipt")
+        broker.request_cancel("dispatch")
+        self.assertTrue(broker.cancel_requested("dispatch"))
+        self.assertEqual(broker.begin_complete(**args)[0], "IN_FLIGHT")
+        broker.finish_complete("dispatch", settled=False)
+        self.assertEqual(broker.get_job("dispatch")["state"], "CANCELLED")
+        for _ in range(2):
+            self.assertEqual(asyncio.run(broker.poll_jobs(
+                client_app="deepseek_harness", binding_id="host",
+            ))["cancels"], [{"dispatch_id": "dispatch", "session_id": "native"}])
+        self.assertEqual(broker.begin_complete(**args)[0], "PROCEED_CANCELLED")
+        broker.finish_complete("dispatch", settled=True, budget_settled=True, cancelled=True)
+        self.assertEqual(asyncio.run(broker.poll_jobs(
+            client_app="deepseek_harness", binding_id="host",
+        ))["cancels"], [])
+        self.assertEqual(broker.begin_complete(**args)[0], "ALREADY_COMPLETED")
 
     def test_installer_dry_run_apply_and_plugin_js_syntax(self) -> None:
         cordis = self.root / "cordis.patch.yml"

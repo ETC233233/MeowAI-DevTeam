@@ -85,6 +85,19 @@ def check_board(browser, output):
             find("#edit summary").click()
             find("#editor [name=objective]").fill("确认任务可搜索，重新登录后记录仍在")
             find("#editor [name=acceptance_criteria]").fill("搜索仓库名能找到任务\n刷新后仍可编辑")
+            # Overview can succeed while the selected task endpoint is unreachable.
+            # Old details/actions must not be presented as fresh. A draft survives.
+            detail_route = "**/api/v1/engine/tasks/*"
+            page.route(detail_route, lambda route: route.abort())
+            find("#refresh").click()
+            expect(find("#empty")).to_contain_text("任务详情同步失败")
+            expect(find("#detail")).to_be_hidden(timeout=1500)
+            expect(find("#sync")).to_contain_text("同步失败")
+            page.unroute(detail_route)
+            find("#refresh").click()
+            expect(find("#sync")).to_contain_text("已同步")
+            expect(find("#detail")).to_be_visible()
+            expect(find("#editor [name=objective]")).to_have_value("确认任务可搜索，重新登录后记录仍在")
             find("#save").click()
             expect(find("#notice")).to_contain_text("已保存")
             expect(find("#tasks")).to_contain_text("重新登录")
@@ -172,9 +185,28 @@ def check_cockpit(browser, output):
         page.context.set_offline(False)
         find("#refresh").click()
         expect(find("#sync")).to_contain_text("已同步")
+        # Register-and-dispatch must stop after registration if its detail is unreadable.
+        detail_route = "**/api/v1/engine/tasks/*"
+        page.route(detail_route, lambda route: route.abort())
+        attempts_to_dispatch = []
+        def block_preview(route):
+            attempts_to_dispatch.append(route.request.url)
+            route.abort()
+        page.route("**/api/v1/engine/team/preview", block_preview)
+        find("#composer [name=objective]").fill("核对建单后详情暂不可达")
+        find("#composer [name=model]").select_option("gemini-neon")
+        find("#create").click()
+        expect(find("#notice")).to_contain_text("本次未派发")
+        expect(find("#tasks")).to_contain_text("核对建单后详情暂不可达")
+        expect(find("#sync")).to_contain_text("同步失败")
+        assert not attempts_to_dispatch and not app.state.v1_engine.list_attempts()
+        page.unroute(detail_route)
+        find("#refresh").click()
+        expect(find("#summary")).to_contain_text("核对建单后详情暂不可达")
+        expect(find("#sync")).to_contain_text("已同步")
         assert not errors, errors
         page.close()
-        print("PASS assisted mode, no implicit dispatch, MCP message, summary opt-in, reconnect")
+        print("PASS assisted mode, no implicit dispatch, MCP summary, no dispatch on missing details, reconnect")
 
 
 def main():

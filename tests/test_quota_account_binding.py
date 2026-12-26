@@ -95,6 +95,29 @@ class QuotaAccountTests(unittest.TestCase):
         clock[0] += 610
         self.assertEqual(gate.preflight(assignee="gpt")["code"], "QUOTA_STALE")
 
+    def test_attested_cooldown_cannot_renew_its_source_snapshot(self):
+        clock = [self.now.timestamp()]
+        reset = (self.now + timedelta(minutes=5)).isoformat()
+        expected = {"gemini": "fixture-agy"}
+        row = {"source": "collector:antigravity_usage", "account_ref": expected["gemini"],
+               "identity_basis": "antigravity_local_account", "checked_at": self.now.isoformat(),
+               "pool_id": "gemini", "provider": "google_ai_pro", "client_app": "antigravity",
+               "five_hour_pct": 40, "weekly_pct": 50, "five_hour_reset_at": reset,
+               "weekly_reset_at": reset, "ttl_seconds": 15, "cooldown_until": reset}
+        write_signed_observations(self.path, {"gemini": row}, SECRET)
+        engine = V1ControlEngine(self.path.with_name("v1.sqlite3"), clock=lambda: clock[0],
+                                 quota_observations_path=self.path, collector_secret=SECRET,
+                                 expected_pool_accounts=expected, require_attested_quota=True)
+        self.addCleanup(engine.close)
+        snap = engine.sync_pool_from_observations("gemini")["pool"]
+        self.assertEqual(snap["effective_availability"], "COOLDOWN")
+        self.assertAlmostEqual(snap["expires_at"], clock[0] + 15)
+        clock[0] += 15
+        expired = engine.sync_pool_from_observations("gemini")
+        self.assertFalse(expired["synced"])
+        self.assertEqual(expired["code"], "QUOTA_EXPIRED")
+        self.assertEqual(expired["pool"]["effective_availability"], "UNKNOWN")
+
     def test_workbench_never_substitutes_signed_snapshot_for_missing_client(self):
         from meowteam.unified import build_hub
 

@@ -95,7 +95,9 @@ def extract_codex_param_evidence(
     resolved_root = root.resolve()
     matches: list[Path] = []
     try:
-        for p in resolved_root.rglob(f"*{tid}.jsonl"):
+        for p in resolved_root.rglob(f"rollout-*{tid}.jsonl"):
+            if not p.name.endswith(f"-{tid}.jsonl"):
+                continue
             rp = p.resolve()
             if resolved_root in rp.parents and rp.is_file():
                 matches.append(rp)
@@ -103,31 +105,30 @@ def extract_codex_param_evidence(
         return empty
     if not matches:
         return empty
-    target = max(matches, key=lambda p: p.stat().st_mtime)
+    # A thread with ambiguous matching files is not evidence for a specific turn.
+    if len(matches) != 1:
+        return empty
 
     last_model = ""
     last_effort = ""
     turn_idx = 0
     try:
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        with matches[0].open(encoding="utf-8", errors="replace") as stream:
+            for idx, line in enumerate(stream, 1):
+                if '"turn_context"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "turn_context":
+                    continue
+                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                last_model = str(payload.get("model") or "").strip()
+                last_effort = str(payload.get("effort") or payload.get("reasoning_effort") or "").strip().lower()
+                turn_idx = idx
     except OSError:
         return empty
-    for idx, ln in enumerate(lines):
-        if '"turn_context"' not in ln:
-            continue
-        try:
-            rec = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or rec.get("type") != "turn_context":
-            continue
-        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
-        mod = str(payload.get("model") or "").strip()
-        eff = str(payload.get("effort") or payload.get("reasoning_effort") or "").strip().lower()
-        if mod:
-            last_model = mod
-            last_effort = eff
-            turn_idx = idx + 1
 
     if not last_model:
         return empty
@@ -139,6 +140,46 @@ def extract_codex_param_evidence(
         "observed_effort": last_effort or "UNKNOWN",
         "evidence_ref": f"codex-rollout://{tid}#line={turn_idx}",
     }
+
+
+def _codex_turn_receipt(stdout: str, resume_id: str) -> tuple[str, str, bool]:
+    """Read one exec --json turn. A process exit is not a turn-completion event."""
+    thread_id, message = "", ""
+    phase, valid, unique_thread = "initial", True, True
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            valid = False
+            continue
+        typ = event.get("type") if isinstance(event, dict) else None
+        if not isinstance(typ, str):
+            valid = False
+        elif typ == "thread.started":
+            tid = event.get("thread_id")
+            if phase != "initial" or not isinstance(tid, str) or not _SAFE_ID.fullmatch(tid) or tid in (".", ".."):
+                unique_thread = False
+            else:
+                thread_id = tid
+            phase = "thread"
+        elif typ == "turn.started":
+            valid = valid and phase == "thread"
+            phase = "turn"
+        elif typ == "turn.completed":
+            valid = valid and phase == "turn"
+            phase = "completed"
+        elif typ in ("turn.failed", "error"):
+            valid = False
+        elif typ == "item.completed":
+            valid = valid and phase == "turn"
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                message = item["text"].strip()
+    if not unique_thread or (resume_id and thread_id != resume_id):
+        thread_id = ""
+    return thread_id, message, bool(thread_id and valid and phase == "completed")
 
 
 def build_codex_handoff_prompt(handoff: dict[str, Any]) -> str:
@@ -311,13 +352,15 @@ def build_codex_exec_command(
             ]
         )
 
+    # exec owns the workspace and sandbox overrides; put them BEFORE resume, otherwise
+    # Codex reuses the previous session's working directory and permissions.
+    cmd.extend(["exec", "--sandbox", sandbox_mode])
+    if workspace_path.strip():
+        cmd.extend(["-C", workspace_path.strip()])
     if resume_thread_id.strip():
-        cmd.extend(["exec", "resume", "--json", "--skip-git-repo-check", resume_thread_id.strip(), prompt])
+        cmd.extend(["resume", "--json", "--skip-git-repo-check", "--", resume_thread_id.strip(), prompt])
     else:
-        cmd.extend(["exec", "--sandbox", sandbox_mode, "--json", "--skip-git-repo-check"])
-        if workspace_path.strip():
-            cmd.extend(["-C", workspace_path.strip()])
-        cmd.extend(["--", prompt])
+        cmd.extend(["--json", "--skip-git-repo-check", "--", prompt])
     return cmd
 
 
@@ -636,6 +679,14 @@ class CodexCliAdapter:
         if bridge_token:
             env[codex_wake.TOKEN_NAME] = bridge_token
 
+        # A resumed thread can already have a matching model/effort from an older
+        # turn. Only an appended turn_context is attributable to this invocation.
+        prior_ref = ""
+        if resume_thread_id.strip():
+            prior_ref = extract_codex_param_evidence(
+                sessions_dir=self.sessions_dir, thread_id=resume_thread_id.strip()
+            )["evidence_ref"]
+
         # Recheck after dedup and command construction, before any client I/O.
         final_gate = self.check_quota_gate(
             task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id,
@@ -666,26 +717,13 @@ class CodexCliAdapter:
             rec = self.store.update(task_id=task_id, attempt_id=attempt_id, state="uncertain", detail=str(exc))
             return {"outcome": "UNCERTAIN", "dispatched": True, "entrypoint": entrypoint, "launch": rec}
 
-        observed_thread_id = resume_thread_id.strip()
-        final_agent_message = ""
-        for ln in (proc.stdout or "").splitlines():
-            ln = ln.strip()
-            if not ln.startswith("{"):
-                continue
-            try:
-                ev = json.loads(ln)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            if ev.get("type") == "thread.started" and ev.get("thread_id"):
-                observed_thread_id = str(ev["thread_id"]).strip()
-            elif ev.get("type") == "item.completed":
-                item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
-                if item.get("type") == "agent_message" and item.get("text"):
-                    final_agent_message = str(item["text"]).strip()
-
-        final_state = "completed" if proc.returncode == 0 else "uncertain"
+        observed_thread_id, final_agent_message, has_turn_receipt = _codex_turn_receipt(
+            proc.stdout or "", resume_thread_id.strip()
+        )
+        completed = proc.returncode == 0 and has_turn_receipt
+        if not completed:
+            final_agent_message = ""
+        final_state = "completed" if completed else "uncertain"
         rec = self.store.update(
             task_id=task_id,
             attempt_id=attempt_id,
@@ -695,7 +733,10 @@ class CodexCliAdapter:
             detail=(proc.stderr or "").strip()[:300],
         )
 
-        ev = extract_codex_param_evidence(sessions_dir=self.sessions_dir, thread_id=observed_thread_id)
+        ev = extract_codex_param_evidence(sessions_dir=self.sessions_dir, thread_id=observed_thread_id if completed else "")
+        if prior_ref and prior_ref == ev["evidence_ref"]:
+            ev = {**ev, "evidence_found": False, "observed_model": "UNKNOWN",
+                  "observed_effort": "UNKNOWN", "evidence_ref": ""}
         param_res = self.engine.record_attempt_param_evidence(
             attempt_id=attempt_id,
             dispatch_id=dispatch_id,
@@ -723,7 +764,7 @@ class CodexCliAdapter:
                 adapter_token=stop_cred["adapter_token"],
             )
         return {
-            "outcome": "COMPLETED" if proc.returncode == 0 else "UNCERTAIN",
+            "outcome": "COMPLETED" if completed else "UNCERTAIN",
             "dispatched": True,
             "entrypoint": entrypoint,
             "thread_id": observed_thread_id,

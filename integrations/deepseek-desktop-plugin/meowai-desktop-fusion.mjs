@@ -11,11 +11,12 @@
  *   4. Reads ONLY public assistant `text` blocks from `wait()` (ZERO raw reasoning/thinking).
  */
 import { existsSync, readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const name = "meowai-desktop-fusion";
 export const inject = ["sessionController", "permissionPresets"];
 
-const PLUGIN_VERSION = "1.2.1";
+const PLUGIN_VERSION = "1.3.0";
 const ALLOWED_PRESETS = new Set(["read-only", "workspace-write"]);
 
 function validateLoopbackHubUrl(rawUrl) {
@@ -144,6 +145,7 @@ export function apply(ctx, config = {}) {
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}: ${data?.detail || text.slice(0, 200)}`);
         err.status = res.status;
+        err.code = data?.code;
         throw err;
       }
       return data;
@@ -178,6 +180,66 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // A result is immutable once observed. Network failures must not turn a lost
+  // acknowledgement into a second, contradictory terminal outcome.
+  async function deliverReceipt(body) {
+    let backoff = 500;
+    while (!stopped) {
+      try {
+        await hubFetch("/api/v1/engine/desktop/complete", { method: "POST", body, timeoutMs: 20000 });
+        return;
+      } catch (err) {
+        if (stopped) return;
+        const retry = !err.status || err.status === 429 || err.status >= 500 ||
+          (err.status === 409 && (["COST_EVIDENCE_MISSING", "BUDGET_SETTLEMENT_PENDING",
+            "COMPLETION_IN_FLIGHT"].includes(err.code) ||
+            // The server may fail to record genuine stop evidence transiently.
+            // Never retry an unconfirmed (legacy / not-started) stop as proof.
+            (body.native_stop_confirmed === true && err.code === "STOP_CONFIRMATION_REQUIRED")));
+        log("warn", `completion ${retry ? "pending" : "rejected"} for ${body.dispatch_id}: ${err.message}`);
+        if (!retry) return;
+        await delay(backoff, undefined, { signal: abortController.signal }).catch(() => {});
+        backoff = Math.min(backoff * 2, 30000);
+      }
+    }
+  }
+
+  // The return from native cancel acknowledges delivery, not quiescence.
+  // Do not block observation if the cancellation RPC itself loses its reply.
+  function requestNativeCancel(state) {
+    if (!state.sessionId || !state.promptAttempted || state.finalized || state.cancelling) return;
+    state.cancelling = true;
+    void Promise.resolve().then(() => ctx.sessionController.cancel({ sessionId: state.sessionId }))
+      .catch(err => log("warn", `native cancel unconfirmed for ${state.sessionId}: ${err?.message || err}`))
+      .finally(() => { state.cancelling = false; });
+  }
+
+  function observedIdle(result, sid) {
+    // sessionController.wait is scoped by its request's sessionId. Never
+    // infer quiescence from an absent reason, a timeout or an aborted observer.
+    return result?.reason === "idle" && result.state?.running !== true &&
+      (result.sessionId === undefined || result.sessionId === sid) &&
+      (result.state?.sessionId === undefined || result.state.sessionId === sid);
+  }
+
+  async function observeAfterStop(state) {
+    let backoff = 500;
+    while (!stopped) {
+      requestNativeCancel(state);
+      try {
+        const evidence = await ctx.sessionController.wait(
+          { sessionId: state.sessionId, timeoutMs: 10000, maxMessages: 1 }, abortController.signal,
+        );
+        if (observedIdle(evidence, state.sessionId)) return true;
+      } catch (err) {
+        if (!stopped) log("debug", `awaiting native stop for ${state.sessionId}: ${err?.message || err}`);
+      }
+      await delay(backoff, undefined, { signal: abortController.signal }).catch(() => {});
+      backoff = Math.min(backoff * 2, 10000);
+    }
+    return false;
+  }
+
   async function runDesktopJob(job) {
     const dispatchId = String(job.dispatch_id || "");
     if (!dispatchId || activeJobs.has(dispatchId)) return;
@@ -185,14 +247,15 @@ export function apply(ctx, config = {}) {
     const jobAbort = new AbortController();
     const onGlobalStop = () => jobAbort.abort();
     abortController.signal.addEventListener("abort", onGlobalStop, { once: true });
-    const state = { sessionId: "", controller: jobAbort };
+    const state = { sessionId: "", controller: jobAbort, promptAttempted: false, cancelling: false, finalized: false };
     activeJobs.set(dispatchId, state);
 
     let sessionId = "";
     let selectedProvider = String(job.provider || "deepseek-account");
     let selectedModel = String(job.dsh_model || "deepseek-flash");
     let selectedEffort = String(job.effort || "low");
-    let started = false;
+    let acknowledged = false;
+    let receiptBody;
 
     try {
       if (!worktreePath || !existsSync(worktreePath)) {
@@ -230,6 +293,7 @@ export function apply(ctx, config = {}) {
       if (!target?.agent?.session) throw new Error("resolveAgent could not bind live desktop session");
       enforceExactPermissionPreset(ctx.permissionPresets, target.agent.session, job.permission_preset);
 
+      jobAbort.signal.throwIfAborted();
       // 5. ACK to 8770 (validates attempt lease & cancellation state BEFORE starting execution!)
       await hubFetch("/api/v1/engine/desktop/ack", {
         method: "POST",
@@ -243,6 +307,9 @@ export function apply(ctx, config = {}) {
         timeoutMs: 10000,
       });
 
+      acknowledged = true;
+      jobAbort.signal.throwIfAborted();
+      state.promptAttempted = true; // A lost prompt reply does not prove the prompt was rejected.
       // 6. Send prompt into the live desktop session (streams visibly inside DeepSeek Desktop!)
       const receipt = await ctx.sessionController.prompt(
         {
@@ -251,12 +318,12 @@ export function apply(ctx, config = {}) {
           mode: "queue",
           content: [{ type: "text", text: String(job.prompt || "") }],
         },
-        jobAbort.signal,
+        abortController.signal,
       );
       if (receipt?.accepted !== true) {
         throw new Error("sessionController.prompt was not accepted");
       }
-      started = true;
+      jobAbort.signal.throwIfAborted();
 
       // 7. Await turn completion natively via sessionController.wait
       const timeoutMs = Math.max(30_000, Math.min(3_600_000, Number(job.timeout_ms) || 600_000));
@@ -264,55 +331,31 @@ export function apply(ctx, config = {}) {
         { sessionId, timeoutMs, maxMessages: 30 },
         jobAbort.signal,
       );
-      const finalMessage = extractPublicAssistantText(waitRes);
-      const reason = String(waitRes?.reason || "idle");
-      const outcome = reason === "idle" ? "COMPLETED" : "FAILED";
-      const errorDetail =
-        reason === "idle"
-          ? ""
-          : `desktop session stopped with reason=${reason} (requires user attention or timed out)`;
-
-      await hubFetch("/api/v1/engine/desktop/complete", {
-        method: "POST",
-        body: {
-          dispatch_id: dispatchId,
-          external_session_id: sessionId,
-          outcome,
-          final_message: finalMessage,
-          error_detail: errorDetail,
-          selected_provider: selectedProvider,
-          selected_model: selectedModel,
-          selected_effort: selectedEffort,
-        },
-        timeoutMs: 20000,
-      });
+      if (!observedIdle(waitRes, sessionId)) {
+        throw new Error(`native wait unconfirmed: ${String(waitRes?.reason || "unknown")}`);
+      }
+      receiptBody = {
+        outcome: jobAbort.signal.aborted ? "CANCELLED" : "COMPLETED",
+        native_stop_confirmed: true,
+        final_message: jobAbort.signal.aborted ? "" : extractPublicAssistantText(waitRes),
+      };
     } catch (err) {
-      const outcome = jobAbort.signal.aborted
-        ? "CANCELLED"
-        : started
-          ? "FAILED"
-          : "FAILED_NOT_STARTED";
       const detail = String(err?.message || err || "unknown desktop fusion error").slice(0, 800);
-      log("warn", `job ${dispatchId} ended (${outcome}): ${detail}`);
-      try {
-        await hubFetch("/api/v1/engine/desktop/complete", {
-          method: "POST",
-          body: {
-            dispatch_id: dispatchId,
-            external_session_id: sessionId,
-            outcome,
-            final_message: "",
-            error_detail: detail,
-            selected_provider: selectedProvider,
-            selected_model: selectedModel,
-            selected_effort: selectedEffort,
-          },
-          timeoutMs: 15000,
-        });
-      } catch (reportErr) {
-        log("warn", `failed to report completion for ${dispatchId}: ${reportErr?.message || reportErr}`);
+      if (!stopped && !acknowledged) {
+        // No prompt was attempted. If an ACK response was lost, the hub must
+        // reject FAILED_NOT_STARTED against its own prior ACK record.
+        receiptBody = { outcome: "FAILED_NOT_STARTED", error_detail: detail };
+      } else if (!stopped && await observeAfterStop(state)) {
+        receiptBody = { outcome: jobAbort.signal.aborted ? "CANCELLED" : "FAILED",
+          native_stop_confirmed: true, error_detail: detail };
       }
     } finally {
+      state.finalized = true;
+      if (receiptBody && !stopped) {
+        await deliverReceipt({ dispatch_id: dispatchId, external_session_id: sessionId,
+          selected_provider: selectedProvider, selected_model: selectedModel, selected_effort: selectedEffort,
+          ...receiptBody });
+      }
       abortController.signal.removeEventListener("abort", onGlobalStop);
       activeJobs.delete(dispatchId);
     }
@@ -330,9 +373,9 @@ export function apply(ctx, config = {}) {
           const sid = String(c?.session_id || "").trim();
           const did = String(c?.dispatch_id || "").trim();
           const active = activeJobs.get(did);
-          if (active) active.controller.abort();
-          if (sid) {
-            ctx.sessionController.cancel({ sessionId: sid }).catch(() => {});
+          if (active && !active.finalized && sid && active.sessionId === sid) {
+            if (!active.controller.signal.aborted) active.controller.abort();
+            requestNativeCancel(active);
           }
         }
         const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
@@ -342,7 +385,7 @@ export function apply(ctx, config = {}) {
       } catch (err) {
         if (stopped) break;
         log("debug", `queue poll retry: ${err?.message || err}`);
-        await new Promise((r) => setTimeout(r, 3000));
+        await delay(3000, undefined, { signal: abortController.signal }).catch(() => {});
       }
     }
   }
@@ -354,6 +397,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     stopped = true;
     clearInterval(hbTimer);
+    for (const state of activeJobs.values()) requestNativeCancel(state);
     abortController.abort();
   });
 }

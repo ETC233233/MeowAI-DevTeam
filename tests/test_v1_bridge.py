@@ -95,6 +95,12 @@ class S102NeonBridgeTests(unittest.TestCase):
         # 3. Create task + engine dispatch, then push via 8766 bridge
         task = self.engine.create_task(actor="owner", objective="S1-02 live bridge flow", verify_cmd_id="test_resource_filters")
         att = self.engine.dispatch_attempt(actor="owner", task_id=task["task_id"], dispatch_id="disp-8766-01")["attempt"]
+        # Scheduler allocation is not a client-side start acknowledgement.
+        status_url = f"/api/v1/bridge/status?dispatch_id={att['dispatch_id']}"
+        pending = self.client.get(status_url, headers=self._auth("leader"))
+        self.assertEqual(pending.status_code, 200, pending.text)
+        self.assertEqual(pending.json()["status"], "UNKNOWN")
+        self.assertIn(pending.json()["engine_attempt_status"], ("QUEUED", "DISPATCHING"))
         dispatch_body = {
             "task_id": task["task_id"],
             "attempt_id": att["attempt_id"],
@@ -110,6 +116,11 @@ class S102NeonBridgeTests(unittest.TestCase):
         self.assertEqual(d1.status_code, 201, d1.text)
         self.assertEqual(d1.json()["status"], "ACCEPTED")
         self.assertEqual(len(self.agentapi.sent_messages), 1)
+
+        # agentapi accepted the delivery, but the client has not reported progress yet.
+        delivered = self.client.get(status_url, headers=self._auth("leader"))
+        self.assertEqual(delivered.json()["status"], "UNKNOWN")
+        self.assertIsNone(delivered.json()["last_report_id"])
 
         # Idempotent replay returns ALREADY_ACCEPTED and does NOT wake Antigravity twice
         d2 = self.client.post("/api/v1/bridge/dispatch", json=dispatch_body, headers=self._auth("leader"))
@@ -153,6 +164,15 @@ class S102NeonBridgeTests(unittest.TestCase):
         )
         self.assertEqual(r_forbid.status_code, 403)
         self.assertEqual(r_forbid.json()["code"], "FORBIDDEN_ROLE_TRANSITION")
+
+        progress = self.client.post(
+            "/api/v1/bridge/report",
+            json={**report_body, "report_id": "progress-neon-001", "event_type": "PROGRESS"},
+            headers={"Origin": "http://127.0.0.1:8766", "X-Session-Token": self.agentapi.grants[att["attempt_id"]]},
+        )
+        self.assertEqual(progress.status_code, 200, progress.text)
+        running = self.client.get(status_url, headers=self._auth("leader")).json()
+        self.assertEqual((running["status"], running["last_report_id"]), ("RUNNING", "progress-neon-001"))
 
         # Valid SUBMITTED -> RECORDED, replay -> DUPLICATE
         r1 = self.client.post(

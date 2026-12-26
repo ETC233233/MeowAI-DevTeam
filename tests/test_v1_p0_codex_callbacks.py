@@ -172,7 +172,9 @@ class P0CodexCallbacksTests(unittest.TestCase):
                 before_exit(self.engine.get_task(tid)["active_attempt_id"])
             events = [
                 {"type": "thread.started", "thread_id": thread_id},
+                {"type": "turn.started"},
                 {"type": "item.completed", "item": {"type": "agent_message", "text": final_message}},
+                {"type": "turn.completed"},
             ]
             return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(map(json.dumps, events)), stderr="")
 

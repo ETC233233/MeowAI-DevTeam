@@ -428,7 +428,9 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             stdout = "\n".join(
                 [
                     json.dumps({"type": "thread.started", "thread_id": "astra-ac09-qa"}),
+                    json.dumps({"type": "turn.started"}),
                     json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"OK\n```json\n{verdict}\n```"}}),
+                    json.dumps({"type": "turn.completed"}),
                 ]
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")

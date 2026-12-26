@@ -601,17 +601,21 @@ def validate_pool_snapshot_row(
             metrics[field] = float(val)
 
     # 5. Cooldown check (if snapshot declares an active cooldown_until)
-    if "cooldown_until" in row and row.get("cooldown_until"):
+    if "cooldown_until" in row:
         cd_dt = _parse_iso(row.get("cooldown_until"))
         if cd_dt is None:
             return {"ok": False, "code": "QUOTA_INVALID_TTL", "detail": "malformed cooldown_until"}
         cd_ts = cd_dt.timestamp()
-        if cd_ts > now_ts:
+        # Formal admission never accepts an expired observation, even to report
+        # COOLDOWN. Legacy mode also uses this timestamp as a non-overridable
+        # deny deadline, so retain that later denial where overrides are enabled.
+        deny_expiry = min(cd_ts, snapshot_expires_ts) if require_attested_identity else cd_ts
+        if deny_expiry > now_ts:
             return {
                 "ok": True,
                 "availability": "COOLDOWN",
                 "checked_at": checked_dt.isoformat(),
-                "expires_at": cd_ts,
+                "expires_at": deny_expiry,
                 "source": trusted_src,
                 "account_ref": account_ref,
                 "metrics": metrics,

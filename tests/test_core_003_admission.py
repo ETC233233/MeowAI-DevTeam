@@ -119,6 +119,18 @@ class BudgetAdmissionTests(unittest.TestCase):
         self.assertEqual(gate.consume_launch(rid, **args)["code"], "QUOTA_EXHAUSTED")
         self.assertEqual(len(gate.list_active_reservations()), 2)
 
+    def test_pending_claim_rechecks_explicit_wallet_unavailability(self):
+        gate = self.gate()
+        self.observation(10)
+        rid, args = self.claim_fixture(gate)
+        self.now += 1
+        write_snapshot(self.root / "observed.json", deepseek={
+            "source": "collector:deepseek_wallet", "balance_cny": 10, "is_available": False,
+            "checked_at": datetime.fromtimestamp(self.now, timezone.utc).isoformat(),
+        })
+        self.assertEqual(gate.consume_launch(rid, **args), {"allow": False, "code": "QUOTA_EXHAUSTED"})
+        self.assertEqual(len(gate.list_active_reservations()), 1)
+
     def test_released_generation_cannot_settle_or_cancel_retry(self):
         gate = self.gate()
         self.observation(1)

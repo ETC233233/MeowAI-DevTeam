@@ -193,7 +193,7 @@
     <form id="release-form" class="stack">
       <h2 id="release-title">停止并释放槽位</h2>
       <p id="release-task"></p>
-      <p>工作台会停止接收这次执行的后续结果。客户端进程可能仍在运行。</p>
+      <p>未领取的只读任务可立即撤回。已开始执行的任务将停止接收新结果，确认停止后才会释放槽位。</p>
       <div class="owner-credentials"></div>
       <p id="release-error" class="danger" role="alert" hidden></p>
       <div class="row">

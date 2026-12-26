@@ -229,9 +229,12 @@ def build_v1_mcp(hub: CockpitHubClient) -> MCPServer:
         return await hub.request(f"engine/tasks{qs}")
 
     @mcp.tool(annotations=READ)
-    async def v1_get_task(task_id: str) -> dict[str, Any]:
-        """Get full V1 task detail, attempts, sessions, and verification audit events."""
-        return await hub.request(f"engine/tasks/{task_id}")
+    async def v1_get_task(task_id: str, after_seq: int | None = None) -> dict[str, Any]:
+        """Get task details and the latest 100 audit events in chronological order.
+        For older history, start with after_seq=0 and continue with the last returned seq.
+        """
+        query = "event_window=latest" if after_seq is None else f"after_seq={after_seq}"
+        return await hub.request(f"engine/tasks/{task_id}?{query}")
 
     @mcp.tool(annotations=READ)
     async def v1_get_leader_brief() -> dict[str, Any]:

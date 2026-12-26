@@ -35,6 +35,7 @@ DENY_CODES = (
     "QUOTA_UNVERIFIED",
     "QUOTA_STALE",
     "QUOTA_EXHAUSTED",
+    "QUOTA_COOLDOWN",
     "BUDGET_TASK",
     "BUDGET_MEMBER",
     "BUDGET_GLOBAL",
@@ -52,6 +53,7 @@ DENY_HTTP_STATUS = {
     "QUOTA_UNVERIFIED": 409,
     "QUOTA_STALE": 409,
     "QUOTA_EXHAUSTED": 409,
+    "QUOTA_COOLDOWN": 409,
     "BUDGET_TASK": 409,
     "BUDGET_MEMBER": 409,
     "BUDGET_GLOBAL": 409,
@@ -108,6 +110,7 @@ ALERT_CODES = (
     "QUOTA_UNVERIFIED",
     "QUOTA_STALE",
     "QUOTA_EXHAUSTED",
+    "QUOTA_COOLDOWN",
     "BUDGET_TASK",
     "BUDGET_MEMBER",
     "BUDGET_GLOBAL",
@@ -461,7 +464,9 @@ class BudgetGate:
             else:
                 group = self._read_observation("deepseek", now)
                 if group.get("status") != "snapshot":
-                    return {"allow": False, "code": "QUOTA_UNVERIFIED"}
+                    code = {"cooldown": "QUOTA_COOLDOWN", "exhausted": "QUOTA_EXHAUSTED"}.get(
+                        group.get("status"), "QUOTA_UNVERIFIED")
+                    return {"allow": False, "code": code}
                 available = self._available("deepseek", group)
                 checked = datetime.fromisoformat(group["checked_at"].replace("Z", "+00:00")).timestamp()
             held = self._reserved_units(pool="deepseek") + self._settled_units_since(checked, pool="deepseek")
@@ -864,6 +869,12 @@ class BudgetGate:
                 pool, cost, needs_approval, observation,
             )
             return result, None
+        if status in ("exhausted", "cooldown"):
+            result = self._result(
+                False, "QUOTA_EXHAUSTED" if status == "exhausted" else "QUOTA_COOLDOWN",
+                f"provider reports {status} for {pool}", pool, cost, needs_approval, observation,
+            )
+            return result, None
         if status != "snapshot":
             result = self._result(
                 False, "QUOTA_STALE", f"quota observation for {pool} is stale ({status})",
@@ -886,10 +897,10 @@ class BudgetGate:
             return result, None
 
         pool_reserved = self._reserved_units(pool=pool)
-        spent_since_observation = 0.0
-        if pool == "deepseek":
-            observed_at = datetime.fromisoformat(observation["checked_at"].replace("Z", "+00:00")).timestamp()
-            spent_since_observation = self._settled_units_since(observed_at, pool=pool)
+        # Moving a reservation into the ledger must not replenish its pool.
+        # The same rule applies to wallet balances and shared percentage windows.
+        observed_at = datetime.fromisoformat(observation["checked_at"].replace("Z", "+00:00")).timestamp()
+        spent_since_observation = self._settled_units_since(observed_at, pool=pool)
         if pool_reserved + spent_since_observation + cost > available + _TOLERANCE:
             result = self._result(
                 False, "QUOTA_EXHAUSTED",

@@ -731,6 +731,24 @@ class ClientHandoffContractFixtureTests(unittest.TestCase):
             "reason": "adapter verified process exit 0",
             "stop_evidence_event_id": stop_ev_id,
         }
+        # Even a formerly valid, explicitly selected stop event is stale after a newer
+        # native observation. Resume only after the new positive proof is recorded.
+        status_url = f"/api/v1/engine/attempts/{att_a1['attempt_id']}/stop-confirmation"
+        headers = {"Origin": ORIGIN, "X-Meow-Adapter-Token": cred_a1["adapter_token"]}
+        status_body = {"dispatch_id": att_a1["dispatch_id"], "client_state": "RUNNING",
+                       "evidence_ref": "fixture://still-running"}
+        self.hub.post(status_url, json=status_body, headers=headers).raise_for_status()
+        reconcile_url = f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/reconcile"
+        for event_id in (stop_ev_id, ""):
+            rejected = self.hub.post(reconcile_url, json={**reconcile_body, "stop_evidence_event_id": event_id},
+                                     headers=self._owner_headers())
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertEqual(rejected.json()["code"], "SOURCE_STOP_UNCONFIRMED")
+        fresh = self.hub.post(status_url, json={**status_body, "client_state": "STOPPED",
+                              "evidence_ref": "fixture://confirmed-exit"}, headers=headers)
+        fresh.raise_for_status()
+        stop_ev_id = fresh.json()["stop_evidence_event_id"]
+        reconcile_body["stop_evidence_event_id"] = stop_ev_id
         rec1 = self.hub.post(f"/api/v1/engine/handoffs/{ho_a['handoff_id']}/reconcile", json=reconcile_body, headers=self._owner_headers())
         self.assertEqual(rec1.status_code, 200, rec1.text)
         self.assertEqual(rec1.json()["outcome"], "RECONCILED")

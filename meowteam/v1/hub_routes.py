@@ -303,6 +303,7 @@ class V1DesktopCompleteInput(StrictModel):
     selected_model: str = Field(default="", max_length=128)
     selected_effort: str = Field(default="", max_length=32)
     delivered_commit_sha: str = Field(default="", max_length=64)
+    native_stop_confirmed: bool = False
 
 
 def _reserve_deepseek_desktop_budget(
@@ -1369,7 +1370,11 @@ def build_v1_engine_routes(
             sessions.append(s)
         approvals = engine.list_approvals(task_id=tid)
         handoffs = engine.list_handoffs(task_id=tid)
-        events = engine.list_events(task_id=tid)
+        # Workbench paginates forward from the default first page; MCP defaults
+        # to the latest page so the coordinator sees final receipts on long tasks.
+        after_seq = integer(r, "after_seq", 0, 0, 2**63 - 1)
+        events = engine.list_events(task_id=tid, after_seq=after_seq,
+                                    latest=r.query_params.get("event_window") == "latest")
         return JSONResponse(
             {
                 "task": task,
@@ -3128,28 +3133,11 @@ def build_v1_engine_routes(
         if not reason:
             raise EngineError(422, "INVALID_REQUEST", "请填写取消原因")
 
-        def resolve_cancel() -> dict[str, Any]:
-            attempt = engine.resolve_reconciliation(observed_status="CANCELLED", reason=reason, source="owner", **ids)
-            return {"attempt": attempt, "outcome": attempt["status"]}
-
-        with engine._lock:
-            attempt = engine.get_attempt(attempt_id)
-            if attempt["task_id"] != body.task_id or attempt["dispatch_id"] != body.dispatch_id:
-                raise EngineError(404, "NOT_FOUND", "执行记录与任务或派单不匹配")
-
-        # Always acquire attempt lock before engine lock (consistent with submit_codex_worktree / request_cancel).
-        result = engine.request_cancel(actor="owner", task_id=body.task_id, reason=reason, **ids)
+        result = engine.request_cancel(actor="owner", task_id=body.task_id, reason=reason,
+                                       release_after_stop=body.force_release, **ids)
         if desktop_fusion is not None:
             desktop_fusion.request_cancel(body.dispatch_id)
-        if not body.force_release or result["outcome"] != "CANCEL_REQUESTED":
-            return result
-        with engine._attempt_lock(attempt_id), engine._lock:
-            attempt = engine.get_attempt(attempt_id)
-            if attempt["status"] in ("DISPATCHING", "RUNNING"):
-                attempt = engine.hold_uncertain_dispatch(source="owner", **ids)
-            if attempt["status"] == "RECONCILING":
-                return resolve_cancel()
-            return {"attempt": attempt, "outcome": attempt["status"]}
+        return result
 
     async def cancel_attempt_endpoint(r: Request):
         require_owner(r)
@@ -3999,11 +3987,26 @@ def build_v1_engine_routes(
 
         binding, broker = _require_desktop_fusion_binding(r)
         body = await payload(r, V1DesktopCompleteInput)
+        outcome = str(body.outcome or "").strip().upper()
+        if outcome not in ("COMPLETED", "FAILED", "CANCELLED", "FAILED_NOT_STARTED"):
+            raise Problem(422, "未知的桌面会话完成状态")
+        # A local wait timeout, transport interruption or cancellation request is
+        # not proof that the native session has stopped.  Legacy clients must
+        # upgrade before any acknowledged execution can settle.
+        if outcome != "FAILED_NOT_STARTED" and not body.native_stop_confirmed:
+            return JSONResponse(
+                {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "等待原生会话确认停止，保留派单和预扣"},
+                status_code=409,
+            )
+        completion_key = hashlib.sha256(json.dumps(
+            body.model_dump(mode="json"), sort_keys=True, ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
         comp_status, job = broker.begin_complete(
             client_app=binding["client_app"],
             binding_id=binding["binding_id"],
             dispatch_id=body.dispatch_id,
             external_session_id=body.external_session_id,
+            completion_key=completion_key,
         )
         if comp_status == "NOT_FOUND" or job is None:
             raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
@@ -4013,6 +4016,8 @@ def build_v1_engine_routes(
             return JSONResponse({"ok": False, "code": "COMPLETION_IN_FLIGHT", "detail": "完结请求正在处理中，请稍后重试"}, status_code=409)
         if comp_status == "SESSION_MISMATCH":
             return JSONResponse({"ok": False, "code": "SESSION_MISMATCH", "detail": "完结回包的会话 ID 与 ACK 绑定不一致"}, status_code=409)
+        if comp_status == "COMPLETION_CONFLICT":
+            return JSONResponse({"ok": False, "code": "COMPLETION_CONFLICT", "detail": "完成回包必须原样重试"}, status_code=409)
 
         is_cancelled_job = comp_status == "PROCEED_CANCELLED"
         tid = job["task_id"]
@@ -4020,7 +4025,6 @@ def build_v1_engine_routes(
         did = job["dispatch_id"]
         mode = job["mode"]
         ext_sid = str(job.get("external_session_id") or body.external_session_id or "").strip()
-        outcome = str(body.outcome or "COMPLETED").strip().upper()
         active_dsh_adapter = getattr(r.app.state, "deepseek_adapter", None) or deepseek_adapter
         sessions_dir = getattr(active_dsh_adapter, "sessions_dir", None) if active_dsh_adapter is not None else None
         wt_path = str(job.get("worktree_path") or "").strip()
@@ -4029,13 +4033,20 @@ def build_v1_engine_routes(
         settled = False
         budget_settled = bool(job.get("budget_settled"))
         try:
-            # Non-cancelled COMPLETED/FAILED outcomes require a prior ACK binding the live desktop session
-            if not is_cancelled_job and outcome != "FAILED_NOT_STARTED" and job.get("acked_at") is None:
+            # A non-start result is only valid before ACK; after ACK a native
+            # stop proof is required even for cancelled jobs.
+            if outcome == "FAILED_NOT_STARTED" and job.get("acked_at") is not None:
+                return JSONResponse(
+                    {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "已 ACK 的会话不能报告未启动"},
+                    status_code=409,
+                )
+            if outcome != "FAILED_NOT_STARTED" and job.get("acked_at") is None:
                 return JSONResponse(
                     {"ok": False, "code": "ACK_REQUIRED", "detail": "完结回包前必须先完成桌面会话 ACK 绑定"},
                     status_code=409,
                 )
 
+            broker.lock_completion_payload(did, completion_key)
             # 1. Extract real parameter & cost evidence from local session.v4.jsonl.zstd when present (ZERO raw reasoning!)
             ev = (
                 await asyncio.to_thread(extract_deepseek_param_evidence, sessions_dir=sessions_dir, session_id=ext_sid)
@@ -4046,7 +4057,15 @@ def build_v1_engine_routes(
 
             # 2. Settle cash-pool BudgetGate reservation fail-closed
             resv_id = str(job.get("reservation_id") or "").strip()
-            if resv_id and not budget_settled and active_dsh_adapter is not None and active_dsh_adapter.budget_gate is not None:
+            if resv_id and not budget_settled and (
+                active_dsh_adapter is None or active_dsh_adapter.budget_gate is None
+            ):
+                engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
+                return JSONResponse(
+                    {"ok": False, "code": "BUDGET_SETTLEMENT_PENDING", "detail": "预扣结算服务不可用，保留原执行"},
+                    status_code=409,
+                )
+            if resv_id and not budget_settled:
                 # NEVER release unstarted_receipt once the job was already ACKed!
                 if outcome == "FAILED_NOT_STARTED" and job.get("acked_at") is None and job.get("claim_receipt"):
                     rel_res = active_dsh_adapter.budget_gate.release(
@@ -4056,7 +4075,6 @@ def build_v1_engine_routes(
                     )
                     if not rel_res.get("released"):
                         engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
-                        settled = True
                         return JSONResponse(
                             {"ok": False, "code": "BUDGET_SETTLEMENT_PENDING", "detail": "预扣释放未确认，已转入对账"},
                             status_code=409,
@@ -4066,7 +4084,6 @@ def build_v1_engine_routes(
                     if observed_cost is None and engine.require_attested_quota:
                         # Strict attested mode: never settle unknown cost as 0.0; hold reservation & reconcile!
                         engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
-                        settled = True
                         return JSONResponse(
                             {"ok": False, "code": "COST_EVIDENCE_MISSING", "detail": "缺少本地会话费用证据，已保留预扣并转入对账"},
                             status_code=409,
@@ -4077,7 +4094,6 @@ def build_v1_engine_routes(
                     )
                     if not commit_res.get("committed"):
                         engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
-                        settled = True
                         return JSONResponse(
                             {"ok": False, "code": "BUDGET_SETTLEMENT_PENDING", "detail": "现金预扣结算失败，已保留预扣并转入对账"},
                             status_code=409,
@@ -4121,17 +4137,33 @@ def build_v1_engine_routes(
                     attempt_id=aid,
                     dispatch_id=did,
                 )
-                engine.record_attempt_stop_confirmation(
+                stop_result = engine.record_attempt_stop_confirmation(
                     attempt_id=aid,
                     dispatch_id=did,
-                    client_state="STOPPED" if outcome == "COMPLETED" else "FAILED",
+                    client_state="STOPPED" if body.native_stop_confirmed else "FAILED",
                     evidence_ref=stop_ev,
                     adapter_token=stop_cred["adapter_token"],
                 )
+                if body.native_stop_confirmed and not stop_result.get("confirmed"):
+                    return JSONResponse(
+                        {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "原生停止证明未记录，等待重试"},
+                        status_code=409,
+                    )
             except EngineError:
-                pass
+                if body.native_stop_confirmed:
+                    return JSONResponse(
+                        {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "原生停止证明未记录，等待重试"},
+                        status_code=409,
+                    )
 
-            # 4. If job was cancelled before completion, accept stop + budget settlement ONLY (never submit code/QA!)
+            # A cancel can arrive while evidence is being read or the budget
+            # settles.  Re-read the engine as well as the broker before any
+            # result submission; the engine rechecks the write-lock scope.
+            current = engine.get_attempt(aid)
+            is_cancelled_job = (
+                is_cancelled_job or bool(current.get("cancel_requested")) or broker.cancel_requested(did)
+            )
+            # 4. After cancellation, accept stop + budget settlement only.
             if is_cancelled_job:
                 if mode == "qa_readonly" and wt_path and orchestrator is not None and repo_ref:
                     await asyncio.to_thread(
@@ -4214,7 +4246,7 @@ def build_v1_engine_routes(
                         attempt_id=aid,
                         dispatch_id=did,
                         evidence_ref=stop_ev,
-                        source="deepseek_adapter",
+                        source="deepseek_harness_adapter",
                     )
                     settled = True
                     return JSONResponse({"ok": True, "mode": mode, "outcome": "COMPLETED_READONLY"})
@@ -4268,8 +4300,30 @@ def build_v1_engine_routes(
                 )
             except (EngineError, WorktreeError, OSError, subprocess.TimeoutExpired) as exc:
                 if isinstance(exc, EngineError) and exc.code == "INVALID_STATE":
-                    settled = True
-                    return JSONResponse({"ok": True, "mode": mode, "outcome": "ALREADY_SETTLED"})
+                    # A process can die after committing a report but before
+                    # finalizing the broker.  Only an exact already-recorded
+                    # submission is a successful replay.  Expiry/cancellation
+                    # or a missing report is not evidence of completion.
+                    previous = engine.get_attempt(aid)
+                    if (previous["status"] in ("SUBMITTED", "VERIFIED", "FAILED", "CANCELLED")
+                            and previous.get("commit_sha")):
+                        try:
+                            replay = engine.receive_client_report(
+                                task_id=tid, attempt_id=aid, dispatch_id=did, report_id=report_id,
+                                event_type="SUBMITTED", payload=completion, commit_sha=previous["commit_sha"],
+                                evidence_ref=stop_ev, source="deepseek_adapter",
+                            )
+                        except EngineError:
+                            replay = None
+                        if replay and replay.get("outcome") == "DUPLICATE":
+                            settled = True
+                            return JSONResponse({"ok": True, "mode": mode, "outcome": "ALREADY_SETTLED"})
+                    engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=did, source="deepseek_adapter")
+                    return JSONResponse(
+                        {"ok": False, "code": "COMPLETION_RECONCILIATION_REQUIRED",
+                         "detail": "未找到本次已提交的原始回执，已保留对账状态"},
+                        status_code=409,
+                    )
                 engine.receive_client_report(
                     task_id=tid,
                     attempt_id=aid,

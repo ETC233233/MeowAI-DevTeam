@@ -158,7 +158,8 @@ class S105E2EWiringTests(unittest.TestCase):
         )
         self.hub = TestClient(self.hub_app, base_url=ORIGIN)
         self.services.callback(self.hub.close)
-        for attr in ("gate", "org", "v1_engine"):
+        # Match the real lifespan: a restart must release the broker journal lock.
+        for attr in ("gate", "org", "v1_engine", "desktop_fusion"):
             obj = getattr(self.hub_app.state, attr, None)
             if obj is not None:
                 self.services.callback(obj.close)

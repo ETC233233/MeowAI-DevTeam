@@ -378,7 +378,10 @@ def read_quota_center(
                         expires_dt = min(expires_dt, reset) if expires_dt else reset
                     else:
                         has_all_required = False
-        if ttl_invalid or expires_invalid:
+        # A balance measures units, not permission to spend. Keep the original
+        # metrics for display but propagate explicit collector restrictions.
+        cooldown = _parse_iso(row.get("cooldown_until"))
+        if ttl_invalid or expires_invalid or ("cooldown_until" in row and cooldown is None):
             status = "invalid_ttl"
         elif not has_all_required:
             status = "unknown"
@@ -388,6 +391,12 @@ def read_quota_center(
             status = "unknown"
         elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age >= ttl_seconds):
             status = "historical"
+        elif row.get("error") or (key == "deepseek" and "is_available" in row and type(row["is_available"]) is not bool):
+            status = "unknown"
+        elif cooldown is not None and now < cooldown:
+            status = "cooldown"
+        elif key == "deepseek" and row.get("is_available") is False:
+            status = "exhausted"
         else:
             status = "snapshot"
 

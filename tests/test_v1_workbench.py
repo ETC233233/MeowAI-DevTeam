@@ -208,82 +208,69 @@ class V1WorkbenchTests(unittest.TestCase):
         bearer_ok = self.hub.post(close_path, headers=self._owner_headers(), json={"close_reason": "fixture"})
         self.assertEqual(bearer_ok.status_code, 200, bearer_ok.text)
 
-    def test_force_cancel_releases_each_supported_slot(self) -> None:
-        leader = self._login_session()
+    def _stop_fixture(self):
         engine = self.hub_app.state.v1_engine
         engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
-        for status in ("DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED"):
-            with self.subTest(status=status):
-                task = engine.create_task(actor="leader", objective=f"{status} fixture")
-                tid = task["task_id"]
-                dispatch_id = f"cancel-{status}"
-                attempt = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id=dispatch_id,
-                                                  model="gemini-neon")["attempt"]
-                aid = attempt["attempt_id"]
-                if status == "RECONCILING":
-                    engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id=dispatch_id, source="fixture")
-                elif status != "DISPATCHING":
-                    engine.receive_client_report(
-                        task_id=tid, attempt_id=aid, dispatch_id=dispatch_id, report_id=f"report-{status}",
-                        event_type="SUBMITTED" if status == "SUBMITTED" else "PROGRESS", commit_sha="a" * 40,
-                    )
-                overview = self.hub.get("/api/v1/engine/overview").json()
-                self.assertEqual(overview["occupied_slots"], [
-                    dict(attempt_id=aid, task_id=tid, dispatch_id=dispatch_id, pool_id="gemini",
-                         status=status, objective=task["objective"]),
-                ])
-                path = f"/api/v1/engine/attempts/{aid}/cancel"
-                body = dict(task_id=tid, dispatch_id=dispatch_id, reason="fixture", force_release=True)
-                self.assertEqual(self.hub.post(path, headers=leader, json=body).status_code, 403)
-                wrong = self.hub.post(path, headers=self._owner_headers(), json={**body, "task_id": "wrong"})
-                self.assertEqual(wrong.status_code, 404)
-                self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
-                cancelled = self.hub.post(path, headers=self._owner_headers(), json=body)
-                self.assertEqual(cancelled.status_code, 200, cancelled.text)
-                self.assertEqual(cancelled.json()["attempt"]["status"], "CANCELLED")
-                self.assertIsNone(engine.get_task(tid)["active_attempt_id"])
-                self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 0)
-                owner_events = [e["event_type"] for e in engine.list_events(task_id=tid) if e["source"] == "owner"]
-                expected = {
-                    "DISPATCHING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
-                    "RUNNING": ["attempt.cancel_requested", "attempt.dispatch_uncertain", "attempt.reconciled_cancelled"],
-                    "RECONCILING": ["attempt.cancel_requested", "attempt.reconciled_cancelled"],
-                    "SUBMITTED": ["attempt.cancel_requested", "attempt.cancelled"],
-                }
-                self.assertEqual(owner_events, expected[status])
-
-    def test_reconciling_cancel_respects_force_release_flag_and_attempt_lock(self) -> None:
-        engine = self.hub_app.state.v1_engine
-        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
-        tid = engine.create_task(actor="leader", objective="reconciling cancel flag")["task_id"]
-        att = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="rec-cancel-01",
+        tid = engine.create_task(actor="leader", objective="停机回执")["task_id"]
+        att = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="cancel-run",
                                       model="gemini-neon")["attempt"]
-        aid = att["attempt_id"]
-        engine.hold_uncertain_dispatch(attempt_id=aid, dispatch_id="rec-cancel-01", source="fixture")
-        path = f"/api/v1/engine/attempts/{aid}/cancel"
-        # B4: force_release=False marks cancel_requested without releasing the RECONCILING slot.
-        soft = self.hub.post(path, headers=self._owner_headers(), json={
-            "task_id": tid, "dispatch_id": "rec-cancel-01", "reason": "soft cancel", "force_release": False,
-        })
-        self.assertEqual(soft.status_code, 200, soft.text)
-        self.assertEqual(soft.json()["outcome"], "CANCEL_REQUESTED")
-        self.assertEqual(engine.get_attempt(aid)["status"], "RECONCILING")
-        self.assertTrue(engine.get_attempt(aid)["cancel_requested"])
+        ids = {k: att[k] for k in ("task_id", "attempt_id", "dispatch_id")}
+        engine.receive_client_report(**ids, report_id="progress", event_type="PROGRESS")
+        base = "/api/v1/engine/attempts/" + ids["attempt_id"]
+        cred = engine.issue_runner_stop_credential(adapter_id="orchestrator", **ids)
+        def cancel(force=True, headers=None, **updates):
+            return self.hub.post(base + "/cancel", headers=headers or self._owner_headers(), json={
+                "task_id": tid, "dispatch_id": ids["dispatch_id"], "reason": "stop",
+                "force_release": force, **updates})
+        def proof(state="STOPPED"):
+            return self.hub.post(base + "/stop-confirmation", headers={
+                "Origin": ORIGIN, "X-Meow-Adapter-Token": cred["adapter_token"]}, json={
+                "dispatch_id": ids["dispatch_id"], "client_state": state, "evidence_ref": "fixture://runner"})
+        return engine, ids, cancel, proof, cred
+
+    def test_force_cancel_waits_for_scoped_stop_and_then_releases_once(self):
+        engine, ids, cancel, proof, _ = self._stop_fixture()
+        self.assertEqual(cancel(headers=self._login_session()).status_code, 403)
+        self.assertEqual(cancel(task_id="wrong").status_code, 404)
+        pending = cancel()
+        self.assertEqual(pending.status_code, 200, pending.text)
+        self.assertEqual(pending.json()["outcome"], "CANCEL_REQUESTED")
+        self.assertEqual(engine.get_task(ids["task_id"])["active_attempt_id"], ids["attempt_id"])
+        with patch.object(engine, "_clock", return_value=engine._now() + 601):
+            engine.reconcile_timeouts()
+            self.assertEqual(cancel().json()["outcome"], "CANCEL_REQUESTED")
+            self.assertEqual(proof("RUNNING").status_code, 200)
+            self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
+            self.assertEqual(proof().status_code, 200)
+            self.assertEqual(proof().status_code, 200)
+            self.assertEqual(cancel().json()["outcome"], "CANCELLED")
+        evs = [e for e in engine.list_events(task_id=ids["task_id"]) if e["event_type"] == "attempt.cancelled"]
+        self.assertEqual(len(evs), 1)
+        self.assertIsNone(engine.get_task(ids["task_id"])["active_attempt_id"])
+
+    def test_request_only_never_turns_stop_proof_into_implicit_release(self):
+        engine, ids, cancel, proof, _ = self._stop_fixture()
+        self.assertEqual(cancel(False).json()["outcome"], "CANCEL_REQUESTED")
+        self.assertEqual(proof().status_code, 200)
+        self.assertEqual(engine.get_task(ids["task_id"])["active_attempt_id"], ids["attempt_id"])
+        self.assertEqual(cancel().json()["outcome"], "CANCELLED")
+
+    def test_newer_running_observation_invalidates_prior_stop_proof(self):
+        engine, _, cancel, proof, _ = self._stop_fixture()
+        self.assertEqual(proof().status_code, 200)
+        self.assertEqual(proof("RUNNING").status_code, 200)
+        self.assertEqual(cancel().json()["outcome"], "CANCEL_REQUESTED")
         self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
-        # B4: force_release=True acquires _attempt_lock before releasing RECONCILING.
-        lock_calls = []
-        orig_lock = engine._attempt_lock
-        def track_lock(attempt_id: str):
-            lock_calls.append(attempt_id)
-            return orig_lock(attempt_id)
-        with patch.object(engine, "_attempt_lock", side_effect=track_lock):
-            hard = self.hub.post(path, headers=self._owner_headers(), json={
-                "task_id": tid, "dispatch_id": "rec-cancel-01", "reason": "hard release", "force_release": True,
-            })
-        self.assertEqual(hard.status_code, 200, hard.text)
-        self.assertEqual(hard.json()["attempt"]["status"], "CANCELLED")
-        self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 0)
-        self.assertGreaterEqual(lock_calls.count(aid), 2)
+
+    def test_revoked_proof_before_cancel_is_not_terminal(self):
+        engine, ids, cancel, proof, cred = self._stop_fixture()
+        self.assertEqual(proof().status_code, 200)
+        with engine._tx() as conn:
+            conn.execute("UPDATE runner_stop_credentials SET revoked_at=? WHERE credential_id=?",
+                         (engine._now(), cred["credential_id"]))
+        self.assertEqual(cancel().json()["outcome"], "CANCEL_REQUESTED")
+        self.assertEqual(engine.get_pool_state("gemini")["in_use_slots"], 1)
+        self.assertEqual(proof().status_code, 403)
 
     def test_execute_git_merge_checks_review_binding_clean_tree_and_ancestry(self) -> None:
         base = self._init_repo()
