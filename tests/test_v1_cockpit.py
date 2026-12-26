@@ -1413,12 +1413,12 @@ class CockpitClosureTests(unittest.TestCase):
         # 5. HTML & JS hygiene: zero inline styles, recipient bar, honest delivery labels, and P1 lock guide
         html = self.hub.get("/").text
         self.assertNotIn('style="', html)
-        self.assertIn("cockpit-recipient-bar", html)
         self.assertIn("unlock-badge", html)
         self.assertIn("unlock-guide", html)
         self.assertIn("fresh_preview_url.local.txt", html)
 
         js_text = self.hub.get("/workbench.js").text
+        self.assertIn("cockpit-recipient-bar", js_text)
         self.assertIn("已写入本地（待对方领取）", js_text)
         self.assertIn("已发往目标会话（无对方回执）", js_text)
         self.assertIn("对方已确认", js_text)

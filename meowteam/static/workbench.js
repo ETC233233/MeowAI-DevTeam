@@ -769,17 +769,43 @@ const delivery = {
   MIRRORED:"本地会话镜像", QUEUED:"已写入本地（待对方领取）", LEASED:"待对方确认",
   SENT:"已发往目标会话（无对方回执）", DELIVERED:"对方已确认", FAILED:"发送失败"
 };
+const progressToggle = $("cockpit-progress-toggle");
+function resetProgressToggle() {
+  progressToggle.disabled = true;
+  progressToggle.checked = false;
+  progressToggle.onchange = null;
+}
 $("chat-model").onchange = () => {
+  resetProgressToggle();
   ++chatId;
   $("feed").replaceChildren();
 };
 $("read-chat").onclick = async () => {
   const model = $("chat-model").value;
   if (!model) return notify("请先选择模型", true);
+  resetProgressToggle();
   const version = ++chatId;
   try {
     const data = await api(`/api/v1/cockpit/messages?model_id=${encodeURIComponent(model)}`);
     if (version !== chatId) return;
+    const conversation = data.conversation_id;
+    if (conversation && !data.read_only) {
+      progressToggle.checked = Boolean(data.show_progress_summary);
+      progressToggle.disabled = false;
+      progressToggle.onchange = async () => {
+        progressToggle.disabled = true;
+        try {
+          await post(`/api/v1/cockpit/sessions/${encodeURIComponent(conversation)}/progress-summary`,
+            {model_id:model, enabled:progressToggle.checked});
+          if (version === chatId) $("read-chat").click();
+        } catch (err) {
+          if (version !== chatId) return;
+          progressToggle.checked = Boolean(data.show_progress_summary);
+          progressToggle.disabled = false;
+          notify(err.message, true);
+        }
+      };
+    }
     const nodes = data.messages.map(msg => {
       const record = el("div", null, "record");
       record.append(el("small", [msg.sender, stamp(msg.created_at), delivery[msg.delivery_status]].filter(Boolean).join(" · ")),
