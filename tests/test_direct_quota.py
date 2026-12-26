@@ -155,6 +155,7 @@ class DirectQuotaTests(unittest.TestCase):
                     self.assertFalse(gate.preflight(assignee="gemini-neon")["allow"])
                     self.assertEqual(engine.get_pool_state("gemini")["effective_availability"], "UNKNOWN")
             finally:
+                app.state.desktop_fusion.close()
                 engine.close()
                 gate.close()
                 app.state.org.close()

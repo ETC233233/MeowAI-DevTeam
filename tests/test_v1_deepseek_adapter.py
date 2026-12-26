@@ -42,7 +42,7 @@ class DeepSeekAdapterFixtureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()  # Match the launch gate's canonical path contract.
         self.engine = V1ControlEngine(self.root / "v1.sqlite3")
         self.addCleanup(self.engine.close)
         self.store = DeepSeekWakeStore(self.root / "dsh_wake.sqlite3")

@@ -1,5 +1,6 @@
 """Offline recovery through the durable broker and the real desktop HTTP endpoints."""
 import asyncio
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -57,7 +58,7 @@ class JournalTests(TestCase):
                                       dispatch_id="dispatch-fixture", external_session_id="fresh-session")[0], "CONFLICT")
         self.assertEqual(after.get_job("dispatch-fixture")["state"], "RECOVERING")
         self.assertNotIn("prompt", after.get_job("dispatch-fixture"))
-        with sqlite3.connect(self.path / "desktop.sqlite3") as conn:
+        with closing(sqlite3.connect(self.path / "desktop.sqlite3")) as conn:
             stored = str(conn.execute("SELECT receipt FROM jobs").fetchall()) + str(conn.execute("SELECT lease FROM hosts").fetchall())
         self.assertNotIn("private-title-fixture", stored)
         self.assertNotIn("private-prompt-fixture", stored)

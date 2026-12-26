@@ -38,7 +38,7 @@ class V18770DeepSeekDispatchTests(unittest.TestCase):
     ):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = Path(tmp.name).resolve()  # Windows TEMP may use an 8.3 alias; admit the canonical directory.
         state = root / "hub"
         boot = root / "boot"
         protect_directory(state)
