@@ -1,0 +1,47 @@
+name: Windows cloud acceptance
+on:
+  push:
+    branches: [codex/windows-validation]
+permissions:
+  contents: read
+jobs:
+  windows-workbench:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Record Windows environment
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
+          Get-Volume -DriveLetter C | Select-Object FileSystem,DriveType
+          python --version
+          node --version
+          git rev-parse HEAD
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt playwright
+      - name: Install actual Chromium
+        run: python -m playwright install chromium
+      - name: Start real CLI and exercise workbench in Chromium
+        run: python tests/workbench_browser.py --screenshots windows-screenshots
+      - name: Python tests on Windows
+        if: ${{ !cancelled() }}
+        run: python -m unittest discover -s tests -v
+      - name: Node desktop plugin recovery tests
+        if: ${{ !cancelled() }}
+        run: node --test tests/test_deepseek_desktop_plugin.mjs
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: windows-workbench-screenshots
+          path: windows-screenshots/
+          if-no-files-found: warn
+          retention-days: 7
