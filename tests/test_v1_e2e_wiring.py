@@ -650,6 +650,46 @@ class S105E2EWiringTests(unittest.TestCase):
         self.assertEqual(approved["status"], "MERGED")
         self.assertEqual(_run_git(self.repo, "rev-parse", "HEAD"), self.base_sha)
 
+    def test_same_preview_retry_after_restart_does_not_wake_a_second_worker(self):
+        self._fixture_task()
+        body = dict(task_id=self.tid, model="gemini-neon", effort="high",
+                    conversation_id="conv-offline-dev", selection=self._selection(self._preview()))
+        key = "replay-start-01"
+        first = self._post("dispatch", body, 201, key)
+        self.assertEqual(len(self.agentapi.sent), 1)
+        self.services.close()
+        self._start_services()
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="EXHAUSTED")
+        with patch.object(self.hub_app.state.v1_engine, "refresh_for_dispatch") as refresh:
+            replay = self._post("dispatch", body, 200, key)
+            self.assertEqual(replay["attempt"]["attempt_id"], first["attempt"]["attempt_id"])
+            self.assertEqual(replay["outcome"], "ALREADY_ACCEPTED")
+            for changed in ({"conversation_id":"other"}, {"lease_seconds": 600},
+                            {"selection":dict(body["selection"], kind="integration")}):
+                conflict = self._post("dispatch", {**body, **changed}, 409, key)
+                self.assertEqual(conflict["code"], "IDEMPOTENCY_CONFLICT")
+            refresh.assert_not_called()
+        self.assertEqual(len(self.shared_engine.list_attempts(task_id=self.tid)), 1)
+        self.assertEqual(len(self.agentapi.sent), 1)
+
+    def test_qa_replay_recovers_original_target_without_renewing_the_lease(self):
+        self._fixture_task()
+        _, sha = self._candidate("replay-execute", "green")
+        body = dict(task_id=self.tid, model="gemini-hydrogen", effort="medium",
+                    target_commit_sha=sha, conversation_id="conv-offline-qa",
+                    selection=self._selection(self._preview()))
+        key = "replay-qa-01"
+        first = self._post("qa/dispatch", body, 201, key)
+        replay = self._post("qa/dispatch", body, 200, key)
+        self.assertEqual(replay["outcome"], "ALREADY_ACCEPTED")
+        self.assertEqual(replay["target_commit_sha"], sha)
+        for k in ("attempt_id", "lease_expires_at", "session_id"):
+            self.assertEqual(replay["attempt"][k], first["attempt"][k])
+        for changed in ({"target_commit_sha":self.base_sha}, {"conversation_id":"other"}):
+            conflict = self._post("qa/dispatch", {**body, **changed}, 409, key)
+            self.assertEqual(conflict["code"], "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(len(self.agentapi.sent), 2)
+
     def test_ambiguous_start_freezes_reserve_selection_even_after_restart(self):
         self._fixture_task()
         attempt = self.shared_engine.dispatch_attempt(actor="owner", task_id=self.tid,

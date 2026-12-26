@@ -7,7 +7,7 @@ and append-only event records commit atomically inside BEGIN IMMEDIATE transacti
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -85,6 +85,22 @@ def _iso_from_ts(ts: float) -> str:
 def _canonical_hash(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class DispatchIntent:
+    """Digest of caller input, independent of a subsequently changed live route."""
+
+    request_hash: str
+    selection_hash: str | None
+
+    @classmethod
+    def from_request(cls, stage: str, actor: str, binding_id: str | None, body: dict[str, Any]):
+        intent = dict(body)
+        selection = intent.pop("selection", None)
+        caller = "web" if (binding_id or "").startswith("web:") else binding_id
+        return cls(_canonical_hash([stage, actor, caller, intent]),
+                   _canonical_hash(selection) if selection else None)
 
 
 def _clean_text(value: Any, field: str, *, required: bool = True, max_len: int = 2000) -> str:
@@ -1129,6 +1145,39 @@ class V1ControlEngine:
                         )
         return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
 
+    def _recover_dispatch_tx(self, conn, existing, intent: DispatchIntent) -> dict[str, Any]:
+        # A replay can omit the old preview, but must never substitute a different one.
+        event = conn.execute(
+            "SELECT event_type, payload_summary FROM events WHERE attempt_id=? AND dispatch_id=? "
+            "AND event_type IN ('attempt.dispatched','qa.dispatched') ORDER BY seq LIMIT 1",
+            (existing["attempt_id"], existing["dispatch_id"]),
+        ).fetchone()
+        payload = json.loads(event["payload_summary"]) if event else {}
+        if (not event or existing["request_hash"] != intent.request_hash
+                or (intent.selection_hash and intent.selection_hash != payload.get("selection_hash"))):
+            raise EngineError(409, "IDEMPOTENCY_CONFLICT", "派单编号已用于不同请求，请核对原执行记录")
+        replay = {"outcome": "ALREADY_ACCEPTED", "attempt": self._attempt_dict(existing)}
+        if event["event_type"] == "qa.dispatched":
+            replay.update(dispatch_mode="qa_readonly", target_commit_sha=payload["target_commit_sha"])
+        return replay
+
+    def recover_dispatch(
+        self, *, dispatch_id: str, intent: DispatchIntent, actor: str,
+        leader_binding_id: str | None, leader_epoch: int | None,
+    ) -> dict[str, Any] | None:
+        """Look up a receipt before quota refresh or preview checks. Never start a runner."""
+        if actor not in ("owner", "leader"):
+            raise EngineError(403, "AUTH_FAILED", "无权查询派发回执")
+        with self._tx() as conn:
+            existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (dispatch_id,)).fetchone()
+            if existing is None:
+                return None
+            if actor == "leader":
+                self._verify_leader_fencing_tx(
+                    conn, binding_id=leader_binding_id, claimed_epoch=leader_epoch, now=self._now()
+                )
+            return self._recover_dispatch_tx(conn, existing, intent)
+
     def dispatch_attempt(
         self,
         *,
@@ -1146,6 +1195,7 @@ class V1ControlEngine:
         task_kind: str | None = None,
         leader_binding_id: str | None = None,
         leader_epoch: int | None = None,
+        http_intent: DispatchIntent | None = None,
     ) -> dict[str, Any]:
         if actor not in ("owner", "leader", "scheduler"):
             self._audit_rejection(code="AUTH_FAILED", detail="unauthorized dispatcher", source=actor, task_id=task_id, dispatch_id=dispatch_id)
@@ -1187,7 +1237,7 @@ class V1ControlEngine:
                 raise EngineError(403, "QUOTA_NOT_GOVERNED", "普通 ChatGPT 对话没有受控额度池")
             profile = replace(profile, pool="work_codex")
 
-        req_hash = _canonical_hash(
+        req_hash = http_intent.request_hash if http_intent else _canonical_hash(
             {
                 "task_id": task_id,
                 "model_id": profile.model_id,
@@ -1216,6 +1266,8 @@ class V1ControlEngine:
             # 1. Dispatch idempotency check (persisted before external side-effects)
             existing = conn.execute("SELECT * FROM attempts WHERE dispatch_id=?", (clean_dispatch_id,)).fetchone()
             if existing is not None:
+                if http_intent:
+                    return self._recover_dispatch_tx(conn, existing, http_intent)
                 if existing["request_hash"] == req_hash:
                     return {"outcome": "ALREADY_ACCEPTED", "attempt": self._attempt_dict(existing)}
                 reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
@@ -1362,6 +1414,7 @@ class V1ControlEngine:
                             session_id=session_id,
                             dispatch_id=clean_dispatch_id,
                             payload_summary={
+                                **({"selection_hash": http_intent.selection_hash} if http_intent else {}),
                                 "task_kind": task_kind, "rework_from": rework_from,
                                 "pool_id": profile.pool,
                                 "model_id": profile.model_id,
@@ -1397,6 +1450,7 @@ class V1ControlEngine:
         client_entrypoint: str = "",
         leader_binding_id: str | None = None,
         leader_epoch: int | None = None,
+        http_intent: DispatchIntent | None = None,
     ) -> dict[str, Any]:
         """Dispatch a dedicated independent reviewer without falling back to the executor."""
         if actor not in ("owner", "leader", "scheduler"):
@@ -1468,7 +1522,7 @@ class V1ControlEngine:
                 reject_info = (404, "NOT_FOUND", f"task not found: {task_id}")
             else:
                 effective_sha = resolved_target_sha or str(task_row["verified_commit_sha"] or "").strip() or str(task_row["base_sha"] or "").strip()
-                req_hash = _canonical_hash(
+                req_hash = http_intent.request_hash if http_intent else _canonical_hash(
                     {
                         "mode": "qa_readonly",
                         "task_id": task_id,
@@ -1479,6 +1533,8 @@ class V1ControlEngine:
                     }
                 )
                 if existing is not None:
+                    if http_intent:
+                        return self._recover_dispatch_tx(conn, existing, http_intent)
                     if existing["request_hash"] == req_hash:
                         return {
                             "outcome": "ALREADY_ACCEPTED",
@@ -1611,6 +1667,7 @@ class V1ControlEngine:
                             session_id=session_id,
                             dispatch_id=clean_dispatch_id,
                             payload_summary={
+                                **({"selection_hash": http_intent.selection_hash} if http_intent else {}),
                                 "mode": "qa_readonly",
                                 "pool_id": profile.pool,
                                 "model_id": profile.model_id,

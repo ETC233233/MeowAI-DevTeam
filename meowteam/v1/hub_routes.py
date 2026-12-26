@@ -22,7 +22,7 @@ from starlette.routing import Route
 from ..protocol import LongText, ShortText, StrictModel
 from ..quota_center import update_signed_pool_observation
 from ..server import Problem, integer, payload
-from .engine import ACTIVE_ATTEMPT_STATUSES, EngineError, V1ControlEngine
+from .engine import ACTIVE_ATTEMPT_STATUSES, DispatchIntent, EngineError, V1ControlEngine
 from .scheduler import PipelineScheduler
 from .worktree import WorktreeError
 from . import team_plan
@@ -1388,6 +1388,13 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1DispatchInput)
+        caller_id = _effective_leader_binding_id(sess, actor, binding)
+        intent = DispatchIntent.from_request("execute", actor, caller_id, body.model_dump())
+        replay = engine.recover_dispatch(
+            dispatch_id=idem_key, intent=intent, actor=actor, leader_binding_id=caller_id, leader_epoch=claimed_epoch,
+        )
+        if replay:
+            return JSONResponse(replay)
         await engine.refresh_for_dispatch(body.model)
         team_plan.check_selection(r, engine, orchestrator, body, "execute")
         target = engine.profiles.get(body.model)
@@ -1416,7 +1423,8 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             client_entrypoint=effective_client_ep,
             task_kind=body.selection.kind if body.selection else None,
-            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
+            leader_binding_id=caller_id,
+            http_intent=intent,
             leader_epoch=claimed_epoch,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
@@ -2188,6 +2196,13 @@ def build_v1_engine_routes(
         if not idem_key or not idem_regex.fullmatch(idem_key):
             raise Problem(422, "qa dispatch 必须提供有效的 Idempotency-Key")
         body = await payload(r, V1QaDispatchInput)
+        caller_id = _effective_leader_binding_id(sess, actor, binding)
+        intent = DispatchIntent.from_request("qa", actor, caller_id, body.model_dump())
+        replay = engine.recover_dispatch(
+            dispatch_id=idem_key, intent=intent, actor=actor, leader_binding_id=caller_id, leader_epoch=claimed_epoch,
+        )
+        if replay:
+            return JSONResponse(replay)
         await engine.refresh_for_dispatch(body.model)
         team_plan.check_selection(r, engine, orchestrator, body, "qa")
 
@@ -2236,7 +2251,8 @@ def build_v1_engine_routes(
             session_id=body.session_id,
             conversation_id=body.conversation_id,
             client_entrypoint="deepseek_harness_desktop" if use_ds_desktop_qa else req_qa_ep,
-            leader_binding_id=_effective_leader_binding_id(sess, actor, binding),
+            leader_binding_id=caller_id,
+            http_intent=intent,
             leader_epoch=claimed_epoch,
         )
         if result["outcome"] == "ALREADY_ACCEPTED":
