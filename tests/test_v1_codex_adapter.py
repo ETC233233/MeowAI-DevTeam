@@ -395,6 +395,40 @@ class CodexAdapterFixtureTests(unittest.TestCase):
                     self.assertEqual(result["thread_id"], "")
                     self.assertFalse(result["param_evidence"]["evidence_found"])
 
+    def test_only_terminal_or_legacy_agent_messages_become_final_report(self):
+        import sys
+        self._enable_codex_pool_in_fixture()
+        for i, (messages, expected) in enumerate([
+            ([("commentary", "running"), ("partial_answer", "not finished")], ""),
+            ([("commentary", "working"), ("final_answer", "real report"), ("commentary", "progress")], "real report"),
+            ([(None, "legacy report")], "legacy report"),
+        ]):
+            with self.subTest(messages=messages):
+                task, att = self._create_codex_attempt(dispatch_id=f"phase-events-{i}")
+                events = [{"type": "thread.started", "thread_id": f"phase-example-{i}"}, {"type": "turn.started"}]
+                for j, (phase, content) in enumerate(messages):
+                    item = {"id": f"item_{j}", "type": "agent_message", "text": content}
+                    if phase is not None:
+                        item["phase"] = phase
+                    events.append({"type": "item.completed", "item": item})
+                events.append({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1,
+                                "cached_input_tokens": 0, "reasoning_output_tokens": 0}})
+                stdout = "\n".join(map(json.dumps, events))
+                def runner(cmd, **kwargs):
+                    # A subprocess emits the official stdout JSONL event format;
+                    # no vendor executable, account, API key or network is used.
+                    return subprocess.run([sys.executable, "-c", f"print({stdout!r})"], **kwargs)
+                adapter = CodexCliAdapter(
+                    engine=self.engine, state_store=self.store, codex_exe=Path("fixture-codex"),
+                    sessions_dir=self.sessions_dir, runner=runner,
+                )
+                receipt = adapter.trigger_attempt(task_id=task["task_id"], attempt_id=att["attempt_id"],
+                    dispatch_id=att["dispatch_id"], prompt="fixture", workspace_path=str(self.root))
+                self.engine.fail_attempt(attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                                         reason="release fixture slot", source="fixture")
+                self.assertEqual(receipt["outcome"], "COMPLETED")
+                self.assertEqual(receipt["final_message"], expected)
+
     def test_resume_keeps_workspace_sandbox_and_requires_new_parameter_evidence(self):
         self._enable_codex_pool_in_fixture()
         tid = "resume-receipt-123"

@@ -21,7 +21,6 @@ import errno
 import hashlib
 import hmac
 import json
-import math
 import os
 from pathlib import Path
 import tempfile
@@ -46,6 +45,16 @@ GROUPS = (
 )
 
 MAX_AGE_SECONDS = 900
+
+# The writer, V1 validator and budget reader must agree on exactly which
+# provider/client owns each pool. A signature authenticates all the claims in
+# a row, but does not establish that those claims match its requested pool.
+POOL_IDENTITY_EXPECTATIONS: dict[str, tuple[str, str]] = {
+    "gemini": ("google_ai_pro", "antigravity"),
+    "antigravity_claude_gpt": ("google_ai_pro", "antigravity"),
+    "work_codex": ("openai_plus", "chatgpt"),
+    "deepseek": ("deepseek_api", "deepseek_harness"),
+}
 
 # Controlled collector source registry (allowlist per pool).
 # Manual, fixture, self-reported, or arbitrary strings are rejected as unverified.
@@ -87,7 +96,7 @@ def _parse_iso(raw) -> datetime | None:
 
 
 def _valid_metric_value(value, unit: str) -> bool:
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
         return False
     upper = 100 if unit == "%" else 1_000_000_000
     return 0 <= value <= upper
@@ -97,6 +106,9 @@ def sign_observation(pool: str, row: dict, secret: bytes) -> str:
     """Compute canonical HMAC-SHA256 signature for one pool observation row."""
     if not isinstance(secret, (bytes, bytearray)) or not secret:
         raise ValueError("collector secret must be non-empty bytes")
+    if "pool" in row:
+        # Reserved signature domain. Do not permit row contents to shadow it.
+        raise ValueError("observation contains reserved signature domain field")
     payload = {"pool": pool, **{k: v for k, v in row.items() if k != "signature"}}
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -176,6 +188,10 @@ def _observation_file_lock(path: Path, timeout_seconds: float = 10.0):
         thread_lock.release()
 
 
+class ObservationSuperseded(ValueError):
+    """The collector read completed after a newer snapshot was published."""
+
+
 def update_signed_pool_observation(path: Path, pool: str, row: dict, secret: bytes) -> dict:
     """Update a signed observation without wiping sibling pools."""
     return update_signed_pool_observations(path, {pool: row}, secret)[pool]
@@ -207,6 +223,25 @@ def update_signed_pool_observations(path: Path, rows: dict[str, dict], secret: b
         target.parent.mkdir(parents=True, exist_ok=True)
         signed_rows = {pool: {**row, "signature": sign_observation(pool, row, secret)}
                        for pool, row in rows.items()}
+        # Slow collectors can return after a newer read. The lock orders
+        # publication, not capture. Equal capture timestamps also cannot
+        # increase availability, extend expiry or switch identity.
+        for pool, row in signed_rows.items():
+            previous = data.get(pool)
+            if not isinstance(previous, dict) or not _verify_signature(pool, previous, secret):
+                continue
+            old_checked, new_checked = _parse_iso(previous.get("checked_at")), _parse_iso(row.get("checked_at"))
+            if old_checked is None or new_checked is None:
+                continue
+            if new_checked < old_checked:
+                raise ObservationSuperseded(f"out-of-order quota observation for {pool}")
+            if new_checked == old_checked and row["signature"] != previous["signature"]:
+                older, newer = (_same_stamp_fence(pool, candidate, secret, old_checked)
+                                for candidate in (previous, row))
+                formal = "identity_basis" in previous or "identity_basis" in row
+                if (increases_quota_fence(older, newer, strict=formal)
+                        or (not formal and older[0] == 0 and newer[0] is None)):
+                    raise ObservationSuperseded(f"conflicting same-timestamp quota observation for {pool}")
         data.update(signed_rows)
 
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -234,11 +269,11 @@ def _verify_signature(pool: str, row: dict, secret: bytes | None) -> bool:
     if not secret:
         return False
     sig = row.get("signature")
-    if not isinstance(sig, str) or len(sig) != 64:
+    if not isinstance(sig, str) or len(sig) != 64 or not sig.isascii():
         return False
     try:
         expected = sign_observation(pool, row, secret)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return hmac.compare_digest(expected, sig)
 
@@ -252,13 +287,17 @@ IDENTITY_BASES = {
 
 
 def matches_quota_binding(pool: str, row: dict, expected: str | None) -> bool:
-    """Match an operator-pinned account and an implemented identity-bearing source."""
+    """Match both the owner-pinned account and the implemented provider domain."""
     ref = row.get("account_ref")
     basis = IDENTITY_BASES.get(pool)
+    pair = POOL_IDENTITY_EXPECTATIONS.get(pool)
     return bool(
-        expected and isinstance(ref, str)
-        and hmac.compare_digest(ref.encode("utf-8"), expected.encode("utf-8"))
+        isinstance(expected, str) and expected and isinstance(ref, str)
+        and hmac.compare_digest(ref.encode("utf-8", errors="surrogatepass"),
+                                expected.encode("utf-8", errors="surrogatepass"))
         and basis and row.get("identity_basis") == basis
+        and row.get("pool_id") == pool
+        and pair == (row.get("provider"), row.get("client_app"))
     )
 
 
@@ -310,7 +349,6 @@ def read_quota_center(
             ttl_raw = row.get("ttl_seconds")
             if (
                 type(ttl_raw) not in (int, float)
-                or not math.isfinite(ttl_raw)
                 or not (0 < ttl_raw <= MAX_AGE_SECONDS)
             ):
                 ttl_invalid = True
@@ -336,8 +374,10 @@ def read_quota_center(
             if delta >= 0:
                 checked_iso, age = checked_dt.isoformat(), delta
 
-        if expires_dt is not None and checked_dt is not None and expires_dt <= checked_dt:
-            expires_invalid = True
+        if expires_dt is not None and checked_dt is not None:
+            span = (expires_dt - checked_dt).total_seconds()
+            if not 0 < span <= MAX_AGE_SECONDS + 1e-6:
+                expires_invalid = True
 
         trusted_src = _trusted_source(key, row.get("source"))
         sig_valid = _verify_signature(key, row, collector_secret)
@@ -358,11 +398,12 @@ def read_quota_center(
         required = REQUIRED_FIELDS.get(key, ())
         has_all_required = bool(required) and all(f in valid_fields for f in required)
         strict = expected_pool_accounts is not None
+        identity_valid = not strict or matches_quota_binding(key, row, expected_pool_accounts.get(key))
         if strict and permits_inapplicable_window(key, row) and "weekly_pct" in valid_fields:
             has_all_required = True
         if (strict and key in ("gemini", "antigravity_claude_gpt") and checked_iso is not None
                 and not ttl_invalid and not expires_invalid and trusted_src is not None and sig_valid
-                and matches_quota_binding(key, row, expected_pool_accounts.get(key))
+                and identity_valid
                 and (expires_dt is None or now < expires_dt) and age < ttl_seconds):
             for (field, _, unit), metric in zip(fields, metrics):
                 if unit == "%" and row.get(field.removesuffix("_pct") + "_state") == "not_applicable" and row.get(field) is None:
@@ -387,7 +428,7 @@ def read_quota_center(
             status = "unknown"
         elif trusted_src is None or not sig_valid:
             status = "unverified"
-        elif strict and not matches_quota_binding(key, row, expected_pool_accounts.get(key)):
+        elif not identity_valid:
             status = "unknown"
         elif (expires_dt is not None and now >= expires_dt) or (age is not None and ttl_seconds is not None and age >= ttl_seconds):
             status = "historical"
@@ -410,9 +451,63 @@ def read_quota_center(
             "source": trusted_src,
             "source_hint": default_source_hint,
             "checked_at": checked_iso if has_all_required else None,
+            # Includes authenticated negative/no-metric observations. A newer
+            # failure must not let a delayed older positive reading refill quota.
+            "attested_at": checked_iso if trusted_src is not None and sig_valid and identity_valid else None,
+            "attested_scope": sign_observation("quota/identity-fence-v1", {
+                "pool_id": key, "account_ref": row.get("account_ref"),
+                "identity_basis": row.get("identity_basis"), "native_group_id": row.get("native_group_id"),
+                "wallet_query_tag": row.get("wallet_query_tag"),
+            }, collector_secret) if trusted_src is not None and sig_valid and identity_valid else None,
             "expires_at": expires_iso if has_all_required else None,
             "ttl_seconds": ttl_seconds,
             "status": status,
             "metrics": metrics,
         })
     return {"groups": groups}
+
+
+def quota_admission_fence(pool: str, group: dict, checked: float) -> tuple[float | None, float, str | None]:
+    """Conservative quota units, latest usable deadline and attested scope."""
+    scope = group.get("attested_scope")
+    if group.get("status") in ("cooldown", "exhausted"):
+        return 0.0, checked, scope
+    if group.get("status") != "snapshot":
+        return None, checked, scope
+    metrics = [m["value"] for m in group["metrics"] if m.get("value") is not None
+               and (pool != "deepseek" or "余额" in m["label"])]
+    if not metrics or min(metrics) <= 0:
+        return 0.0, checked, scope
+    expiry = checked + group["ttl_seconds"]
+    if group.get("expires_at"):
+        expiry = min(expiry, _parse_iso(group["expires_at"]).timestamp())
+    return float(min(metrics)), expiry, scope
+
+
+def increases_quota_fence(old: tuple, new: tuple, *, strict: bool) -> bool:
+    """No increase in spending authority from contradictory same-stamp evidence.
+
+    Legacy wallet-display/query fixtures have second-resolution reads and no
+    attested execution identity. Preserve their refresh semantics, except an
+    explicit exhaustion/cooldown cannot be changed to positive at that stamp.
+    Formal admission treats ANY ambiguous increase as stale.
+    """
+    old_units, old_expiry, old_scope = old
+    new_units, new_expiry, new_scope = new
+    if new_units is None or new_units <= 0:
+        return False
+    if not strict:
+        return old_units == 0
+    return (old_units is None or old_expiry is None or new_units > old_units
+            or new_expiry > old_expiry or new_scope != old_scope)
+
+
+def _same_stamp_fence(pool: str, row: dict, secret: bytes, now: datetime) -> tuple:
+    # Use the same parser as admission. Formal rows must carry their own
+    # attested identity. The legacy compatibility path still cannot turn
+    # an exhausted/cooldown observation into positive quota at that stamp.
+    expected = {pool: row.get("account_ref")} if "identity_basis" in row else None
+    groups = read_quota_center(Path(), direct_rows={pool: row}, now=now,
+                               collector_secret=secret, expected_pool_accounts=expected)["groups"]
+    group = next(g for g in groups if g["id"] == pool)
+    return quota_admission_fence(pool, group, now.timestamp())

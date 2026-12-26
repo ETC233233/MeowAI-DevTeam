@@ -374,6 +374,7 @@ class S105E2EWiringTests(unittest.TestCase):
         _run_git(work, "add", "result.txt")
         _run_git(work, "commit", "-m", "fixture: " + value)
         sha = _run_git(work, "rev-parse", "HEAD")
+        self._builder_observation(dev)
         report = self._report(dev, "SUBMITTED", sha)
         self.assertEqual(report["verification"]["task_status"], "VERIFIED")
         self.assertTrue(Path(report["verification"]["evidence_ref"]).is_file())
@@ -418,6 +419,50 @@ class S105E2EWiringTests(unittest.TestCase):
         self.assertEqual(self._report(qa, event, sha)["status"], "RECORDED")
         self.assertEqual(self._report(qa, event, sha)["status"], "DUPLICATE")
         return qa
+
+    def _builder_observation(self, dev, model="gemini-4-neon-high"):
+        log = self.brain_dir / "conv-offline-dev" / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf8") as stream:
+            for record in (dict(type="SYSTEM_MESSAGE", content="dispatch_id=" + dev["attempt"]["dispatch_id"]),
+                           dict(type="PLANNER_RESPONSE", model=model)):
+                stream.write(json.dumps(record) + "\n")
+
+    def test_builder_actual_model_must_not_be_the_reviewer_with_different_session(self):
+        self._fixture_task()
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        dev, sha = self._candidate("bad-actual-builder", "green")
+        self._builder_observation(dev, "gemini-4-hydrogen-medium")
+        qa = self._dispatch("same-model-different-session", sha=sha)
+        log = self.brain_dir / "conv-offline-qa" / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps(dict(type="SYSTEM_MESSAGE", content="dispatch_id=" + qa["attempt"]["dispatch_id"]))
+                       + "\n" + json.dumps(dict(type="PLANNER_RESPONSE", model="gemini-4-hydrogen-medium")) + "\n")
+        res = self._report(qa, "QA_PASSED", sha, status=403)
+        self.assertEqual(res["code"], "SELF_REVIEW_FORBIDDEN")
+        self.assertFalse(self._constraints()["passed"])
+
+    def test_builder_plan_or_user_label_without_real_execution_is_not_independent_qa(self):
+        self._fixture_task()
+        self.shared_engine.set_pool_state(pool_id="gemini", availability="AVAILABLE")
+        with patch.object(self, "_builder_observation"):
+            dev, sha = self._candidate("not-observed-builder", "green")
+        path = self.brain_dir / "conv-offline-dev" / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(type="SYSTEM_MESSAGE", content="dispatch_id=" + dev["attempt"]["dispatch_id"]))
+                        + "\n" + json.dumps(dict(type="USER_INPUT", model="gemini-4-neon-high")) + "\n")
+        qa = self._dispatch("review-unobserved-builder", sha=sha)
+        log = self.brain_dir / "conv-offline-qa" / ".system_generated" / "logs" / "transcript.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(json.dumps(dict(type="SYSTEM_MESSAGE", content="dispatch_id=" + qa["attempt"]["dispatch_id"]))
+                       + "\n" + json.dumps(dict(type="PLANNER_RESPONSE", model="gemini-4-hydrogen-medium")) + "\n")
+        res = self._report(qa, "QA_PASSED", sha, status=409)
+        self.assertEqual(res["code"], "EXECUTOR_EVIDENCE_MISMATCH")
+        self.assertFalse(self._constraints()["passed"])
+        # The same idempotent report can succeed once the real dispatch evidence arrives.
+        self._builder_observation(dev)
+        self.assertEqual(self._report(qa, "QA_PASSED", sha)["status"], "RECORDED")
+        self.assertTrue(self._constraints()["passed"])
 
     def test_shared_pool_and_rework_loop(self):
         self._fixture_task()
@@ -629,6 +674,7 @@ class S105E2EWiringTests(unittest.TestCase):
         _run_git(work, "commit", "-m", "fixture: green after automatic return")
         green = _run_git(work, "rev-parse", "HEAD")
         self.assertNotEqual(red, green)
+        self._builder_observation(dev)
         self.assertEqual(self._report(dev, "SUBMITTED", green)["verification"]["task_status"], "VERIFIED")
         self._approval_denied("QA_REQUIRED")
         dev["bridge_dispatch"]["session"]["external_session_ref"] = self.agentapi.sent[2]["conversation_id"]

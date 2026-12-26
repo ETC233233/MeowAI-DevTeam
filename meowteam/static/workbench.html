@@ -150,6 +150,7 @@
           <h2>已验证的候选提交</h2>
           <p>列出最近 50 项任务中的候选。合并须通过独立复核，由 Owner 确认提交和证据。</p>
           <div id="candidates"></div>
+          <p id="merge-review" role="status">选择候选以核对独立复核与证据。</p>
           <form id="merge" class="stack" hidden>
             <pre id="binding"></pre>
             <input name="merged_sha" required maxlength="64" placeholder="合并 SHA" aria-label="合并 SHA">
@@ -198,7 +199,7 @@
       <p id="release-error" class="danger" role="alert" hidden></p>
       <div class="row">
         <button id="release-back" type="button">返回</button>
-        <button class="danger" id="release-confirm">确认释放</button>
+        <button class="danger" id="release-confirm">确认请求停止并释放</button>
       </div>
     </form>
   </template>

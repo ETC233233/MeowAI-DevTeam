@@ -531,6 +531,38 @@ class V1EngineTests(unittest.TestCase):
         self.assertEqual(self.engine.get_attempt(att["attempt_id"])["status"], "RUNNING")
         self.assertEqual(self.engine.get_pool_state("gemini")["in_use_slots"], 1)
 
+    def test_reconciliation_cannot_turn_readonly_reviewer_into_candidate(self):
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
+        task = self._new_task()
+        review = self.engine.dispatch_qa_review(actor="owner", task_id=task["task_id"],
+                                                dispatch_id="qa-not-builder", target_commit_sha="a" * 40)["attempt"]
+        ids = {k: review[k] for k in ("attempt_id","dispatch_id")}
+        self.engine.hold_uncertain_dispatch(**ids, source="fixture")
+        with self.assertRaises(EngineError) as err:
+            self.engine.resolve_reconciliation(**ids, observed_status="SUBMITTED",
+                                               source="owner", commit_sha="b" * 40)
+        self.assertEqual(err.exception.code, "FORBIDDEN_ROLE_TRANSITION")
+        self.assertEqual(self.engine.get_attempt(ids["attempt_id"])["status"], "RECONCILING")
+        self.assertIsNone(self.engine.get_task(task["task_id"])["verified_attempt_id"])
+
+    def test_reopen_cannot_resurrect_any_invalidated_candidate(self):
+        self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1)
+        tid = self._new_task()["task_id"]
+        for idx, sha in enumerate(("a" * 40,"b" * 40)):
+            att = self.engine.dispatch_attempt(actor="owner", task_id=tid, dispatch_id=f"dev-{idx}")["attempt"]
+            self.engine.receive_client_report(task_id=tid, attempt_id=att["attempt_id"],
+                dispatch_id=att["dispatch_id"], report_id="submit", event_type="SUBMITTED", commit_sha=sha)
+            self.engine.record_verification(actor="verifier", task_id=tid, attempt_id=att["attempt_id"],
+                commit_sha=sha, verify_cmd_id="test_resource_filters", exit_code=0, evidence_ref="fixture")
+            self.engine.reopen_verified_task(actor="owner", task_id=tid, reason="requires new candidate",
+                attempt_id=att["attempt_id"], commit_sha=sha)
+        last = self.engine.dispatch_attempt(actor="owner", task_id=tid, dispatch_id="dev-again")["attempt"]
+        with self.assertRaises(EngineError) as err:
+            self.engine.receive_client_report(task_id=tid, attempt_id=last["attempt_id"],
+                dispatch_id=last["dispatch_id"], report_id="old-candidate", event_type="SUBMITTED", commit_sha="a" * 40)
+        self.assertEqual(err.exception.code, "INVALID_CANDIDATE")
+        self.assertIsNone(self.engine.get_task(tid)["verified_attempt_id"])
+
     def test_verifier_and_owner_approval_lifecycle_and_stale_approval_rejection(self) -> None:
         self.engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
         t1 = self._new_task()

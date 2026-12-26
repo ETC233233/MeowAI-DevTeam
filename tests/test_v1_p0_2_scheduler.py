@@ -88,7 +88,7 @@ class TestP02SchedulerCore(unittest.IsolatedAsyncioTestCase):
             dispatch_id=dispatch_id,
             observed_model=model,
             observed_effort=effort,
-            evidence_ref=f"codex-thread://{aid}",
+            evidence_ref=f"codex-rollout://fixture-{aid}#line=4",
             source="codex_cli_adapter",
         )
         cred = self.engine.issue_runner_stop_credential(

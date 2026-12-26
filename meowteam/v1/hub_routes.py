@@ -291,6 +291,12 @@ class V1DesktopAckInput(StrictModel):
     selected_provider: str = Field(default="", max_length=64)
     selected_model: str = Field(default="", max_length=128)
     selected_effort: str = Field(default="", max_length=32)
+    recovery_only: bool = False
+
+
+class V1DesktopAcceptedInput(StrictModel):
+    dispatch_id: str = Field(min_length=1, max_length=128)
+    external_session_id: str = Field(min_length=1, max_length=128)
 
 
 class V1DesktopCompleteInput(StrictModel):
@@ -1278,7 +1284,7 @@ def build_v1_engine_routes(
         marks = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
         with engine._lock:
             rows = engine._conn.execute(
-                f"""SELECT a.pool_id, a.attempt_id, a.task_id, a.dispatch_id, a.status, t.objective
+                f"""SELECT a.pool_id, a.attempt_id, a.task_id, a.dispatch_id, a.status, a.cancel_requested, t.objective
                     FROM attempts a JOIN tasks t ON t.task_id = a.task_id
                     WHERE a.status IN ({marks}) ORDER BY a.created_at""",
                 ACTIVE_ATTEMPT_STATUSES,
@@ -3931,16 +3937,44 @@ def build_v1_engine_routes(
         )
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
+    def _record_native_receipt(job, phase):
+        return engine.record_desktop_session_receipt(
+            task_id=job["task_id"], attempt_id=job["attempt_id"], dispatch_id=job["dispatch_id"],
+            external_session_id=job["external_session_id"],
+            selected_provider=job.get("acked_selected_provider", ""),
+            selected_model=job.get("acked_selected_model", ""),
+            selected_effort=job.get("acked_selected_effort", ""), phase=phase,
+        )
+
     async def desktop_ack_endpoint(r: Request):
         binding, broker = _require_desktop_fusion_binding(r)
         body = await payload(r, V1DesktopAckInput)
+        ack_args = dict(
+            client_app=binding["client_app"], binding_id=binding["binding_id"], dispatch_id=body.dispatch_id,
+            external_session_id=body.external_session_id, selected_provider=body.selected_provider,
+            selected_model=body.selected_model, selected_effort=body.selected_effort,
+        )
         existing_job = broker.get_job(body.dispatch_id)
         if existing_job is None or existing_job["target_binding_id"] != binding["binding_id"]:
             raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
-        try:
-            att = engine.get_attempt(existing_job["attempt_id"])
-        except EngineError:
-            raise Problem(404, "对应执行记录不存在")
+        if body.recovery_only:
+            ack_status, job = broker.recover_ack(**ack_args)
+            if ack_status != "IDEMPOTENT":
+                if ack_status == "NOT_FOUND":
+                    raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
+                code = "ACK_NOT_BOUND" if job is not None and job.get("acked_at") is None else "ACK_CONFLICT"
+                return JSONResponse({"ok": False, "code": code, "detail": "无法恢复原始桌面会话 ACK，不允许启动"},
+                                    status_code=409)
+            # Recover only a missing audit event. A cancelled or expired attempt
+            # may still have a valid historical ACK but cannot start again.
+            try:
+                _record_native_receipt(job, "BOUND")
+            except EngineError as exc:
+                if exc.code != "INVALID_STATE":
+                    raise
+            return JSONResponse({"ok": True, "status": ack_status, "dispatch_id": job["dispatch_id"],
+                                 "external_session_id": job["external_session_id"], "launch_allowed": False})
+        att = engine.get_attempt(existing_job["attempt_id"])
         if (
             att["status"] not in ("QUEUED", "DISPATCHING", "RUNNING")
             or att["cancel_requested"]
@@ -3949,38 +3983,42 @@ def build_v1_engine_routes(
             broker.request_cancel(body.dispatch_id)
             raise Problem(409, "任务已取消或租约已过期，拒绝启动桌面会话")
 
-        ack_status, job = broker.ack_job(
-            client_app=binding["client_app"],
-            binding_id=binding["binding_id"],
-            dispatch_id=body.dispatch_id,
-            external_session_id=body.external_session_id,
-            selected_provider=body.selected_provider,
-            selected_model=body.selected_model,
-            selected_effort=body.selected_effort,
-        )
+        ack_status, job = broker.ack_job(**ack_args)
         if ack_status == "NOT_FOUND" or job is None:
             raise Problem(404, "未找到匹配的桌面融合派单任务或绑定不一致")
         if ack_status == "CONFLICT":
-            raise Problem(409, "该派单已取消、已完结或绑定了其他桌面会话")
-        if ack_status == "OK":
-            engine.receive_client_report(
-                task_id=job["task_id"],
-                attempt_id=job["attempt_id"],
-                dispatch_id=job["dispatch_id"],
-                report_id=f"dsh-desktop-ack-{job['attempt_id']}",
-                event_type="PROGRESS",
-                payload={
-                    "entrypoint": "deepseek_harness_desktop",
-                    "external_session_id": body.external_session_id,
-                    "selected_provider": body.selected_provider,
-                    "selected_model": body.selected_model,
-                    "selected_effort": body.selected_effort,
-                    "execution_status": "desktop_session_started",
-                },
-                evidence_ref=f"dsh-desktop://{body.external_session_id}",
-                source="deepseek_adapter",
-            )
-        return JSONResponse({"ok": True, "status": ack_status, "dispatch_id": job["dispatch_id"], "external_session_id": body.external_session_id})
+            raise Problem(409, "该派单已取消、已完结或绑定了其他桌面会话/运行参数")
+        # Durable binding alone is not proof of a submitted prompt or running
+        # inference. Replaying after an ambiguous ACK fills a missing audit
+        # event without allocating permission to launch again.
+        _record_native_receipt(job, "BOUND")
+        current = engine.get_attempt(job["attempt_id"])
+        active_task = engine.get_task(job["task_id"])
+        launch_allowed = (ack_status == "OK" and not current["cancel_requested"]
+                          and current["status"] in ("QUEUED", "DISPATCHING", "RUNNING")
+                          and active_task["active_attempt_id"] == job["attempt_id"]
+                          and (current.get("lease_expires_at") or 0) > engine._now()
+                          and broker.may_launch(body.dispatch_id, client_app=binding["client_app"],
+                                                binding_id=binding["binding_id"]))
+        response = {"ok": launch_allowed, "status": ack_status, "dispatch_id": job["dispatch_id"],
+                    "external_session_id": job["external_session_id"], "launch_allowed": launch_allowed}
+        if not launch_allowed:
+            # Even older plugins which ignore launch_allowed must not treat a
+            # successful HTTP duplicate response as authorizing a fresh prompt.
+            return JSONResponse({**response, "code": "ACK_REPLAY_ONLY",
+                                 "detail": "ACK 仅可用于恢复原执行，不允许再次启动"}, status_code=409)
+        return JSONResponse(response)
+
+    async def desktop_accepted_endpoint(r: Request):
+        binding, broker = _require_desktop_fusion_binding(r)
+        body = await payload(r, V1DesktopAcceptedInput)
+        job = broker.get_job(body.dispatch_id)
+        if (job is None or job["target_binding_id"] != binding["binding_id"]
+                or job["client_app"] != binding["client_app"] or job.get("acked_at") is None
+                or job["external_session_id"] != body.external_session_id):
+            raise Problem(409, "原生提示词接收回执必须对应已 ACK 的同一会话")
+        receipt = _record_native_receipt(job, "ACCEPTED")
+        return JSONResponse({"ok": True, "status": receipt["outcome"], "dispatch_id": job["dispatch_id"]})
 
     async def desktop_complete_endpoint(r: Request):
         from .deepseek_adapter import extract_deepseek_param_evidence
@@ -4129,7 +4167,17 @@ def build_v1_engine_routes(
                 except EngineError:
                     pass
 
-            stop_ev = f"dsh-desktop-exit://{ext_sid or aid}#{outcome.lower()}"
+            # The durable broker denies first prompt without ACK. A scoped
+            # never-started result plus a verified release of the original
+            # claimed reservation therefore proves no managed turn can be
+            # running. Distinguish this from a native idle stop observation.
+            verified_not_started = bool(
+                outcome == "FAILED_NOT_STARTED" and job.get("acked_at") is None
+                and job.get("claim_receipt") and resv_id and budget_settled
+            )
+            stop_ev = (f"dsh-desktop-no-start://{aid}#reservation-released" if verified_not_started
+                       else f"dsh-desktop-exit://{ext_sid or aid}#{outcome.lower()}")
+            stop_confirmed = body.native_stop_confirmed or verified_not_started
             try:
                 stop_cred = engine.issue_runner_stop_credential(
                     adapter_id="deepseek_harness_adapter",
@@ -4140,17 +4188,17 @@ def build_v1_engine_routes(
                 stop_result = engine.record_attempt_stop_confirmation(
                     attempt_id=aid,
                     dispatch_id=did,
-                    client_state="STOPPED" if body.native_stop_confirmed else "FAILED",
+                    client_state="STOPPED" if stop_confirmed else "FAILED",
                     evidence_ref=stop_ev,
                     adapter_token=stop_cred["adapter_token"],
                 )
-                if body.native_stop_confirmed and not stop_result.get("confirmed"):
+                if stop_confirmed and not stop_result.get("confirmed"):
                     return JSONResponse(
                         {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "原生停止证明未记录，等待重试"},
                         status_code=409,
                     )
             except EngineError:
-                if body.native_stop_confirmed:
+                if stop_confirmed:
                     return JSONResponse(
                         {"ok": False, "code": "STOP_CONFIRMATION_REQUIRED", "detail": "原生停止证明未记录，等待重试"},
                         status_code=409,
@@ -4361,6 +4409,7 @@ def build_v1_engine_routes(
         Route("/api/v1/engine/desktop/heartbeat", desktop_heartbeat_endpoint, methods=["POST"]),
         Route("/api/v1/engine/desktop/queue", desktop_queue_endpoint, methods=["GET"]),
         Route("/api/v1/engine/desktop/ack", desktop_ack_endpoint, methods=["POST"]),
+        Route("/api/v1/engine/desktop/accepted", desktop_accepted_endpoint, methods=["POST"]),
         Route("/api/v1/engine/desktop/complete", desktop_complete_endpoint, methods=["POST"]),
         Route("/api/v1/engine/leader/lease", leader_lease_get_endpoint, methods=["GET"]),
         Route("/api/v1/engine/leader/lease/acquire", leader_lease_acquire_endpoint, methods=["POST"]),

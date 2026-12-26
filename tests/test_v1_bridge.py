@@ -202,6 +202,122 @@ class S102NeonBridgeTests(unittest.TestCase):
         self.assertEqual(sdata["last_report_id"], "rep-neon-001")
         self.assertEqual(sdata["commit_sha"], "1234567890abcdef1234567890abcdef12345678")
 
+    def _dispatch_fixture(self):
+        body = self.client.post("/api/v1/bridge/sessions/bind",
+                                json={"conversation_id": "conv-lifecycle"}, headers=self._auth()).json()
+        task = self.engine.create_task(actor="owner", objective="bridge lifecycle fixture")
+        att = self.engine.dispatch_attempt(actor="owner", task_id=task["task_id"],
+                                           dispatch_id="lifecycle-dispatch")["attempt"]
+        return dict(task_id=task["task_id"], attempt_id=att["attempt_id"], dispatch_id=att["dispatch_id"],
+                    session_id=body["session_id"], objective=task["objective"], workspace_ref="", base_sha="",
+                    model="gemini-neon", effort="high")
+
+    def _post_dispatch(self, body):
+        return self.client.post("/api/v1/bridge/dispatch", json=body, headers=self._auth())
+
+    def _restart_adapter(self):
+        from meowteam.v1.neon_bridge import NeonBridgeAdapter
+        restarted = V1ControlEngine(self.root / "v1.sqlite3")
+        self.addCleanup(restarted.close)
+        self.app.state.neon_bridge = NeonBridgeAdapter(restarted, agentapi=self.agentapi)
+
+    def test_receipt_replay_survives_restart_without_live_metadata(self):
+        from unittest.mock import patch
+        body = self._dispatch_fixture()
+        accepted = self._post_dispatch(body)
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+        self._restart_adapter()
+        with patch.object(self.agentapi, "get_conversation_metadata", side_effect=OSError("client closed")):
+            duplicate = self._post_dispatch(body)
+            self.assertEqual(duplicate.status_code, 200, duplicate.text)
+            self.assertEqual(duplicate.json(), {**accepted.json(), "status": "ALREADY_ACCEPTED"})
+            changed = self._post_dispatch({**body, "objective": "edited"})
+            self.assertEqual(changed.status_code, 409, changed.text)
+        self.assertEqual(len(self.agentapi.sent_messages), 1)
+
+    def test_lost_ack_remains_uncertain_on_retry_and_restart(self):
+        from unittest.mock import patch
+        body = self._dispatch_fixture()
+        original = self.agentapi.send_message
+        def lost_ack(*args, **kwargs):
+            original(*args, **kwargs)
+            raise TimeoutError("delivery receipt lost")
+        with patch.object(self.agentapi, "send_message", side_effect=lost_ack):
+            first = self._post_dispatch(body)
+            self.assertEqual(first.status_code, 503, first.text)
+            self.assertEqual(first.json()["code"], "DISPATCH_UNCERTAIN")
+            self._restart_adapter()
+            retry = self._post_dispatch(body)
+            self.assertEqual(retry.status_code, 503, retry.text)
+            self.assertEqual(retry.json()["code"], "DISPATCH_UNCERTAIN")
+        self.assertEqual(len(self.agentapi.sent_messages), 1)
+        self.assertEqual(self.engine.get_attempt(body["attempt_id"])["status"], "RECONCILING")
+
+    def test_post_delivery_journal_failure_never_resends_unconfirmed_request(self):
+        import sqlite3
+        from unittest.mock import patch
+        body = self._dispatch_fixture()
+        append = self.engine._append_event
+        def fail_receipt(conn, **kwargs):
+            if kwargs["event_type"] == "bridge.delivery_ack":
+                raise sqlite3.OperationalError("fixture disk write failed")
+            return append(conn, **kwargs)
+        with patch.object(self.engine, "_append_event", side_effect=fail_receipt):
+            first = self._post_dispatch(body)
+        self.assertEqual(first.status_code, 503, first.text)
+        self.assertEqual(first.json()["code"], "DISPATCH_UNCERTAIN")
+        self._restart_adapter()
+        retried = self._post_dispatch(body)
+        self.assertEqual(retried.status_code, 503, retried.text)
+        self.assertEqual(retried.json()["code"], "DISPATCH_UNCERTAIN")
+        self.assertEqual(len(self.agentapi.sent_messages), 1)
+
+    def test_inflight_dispatch_replay_does_not_duplicate_or_change_live_attempt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        body = self._dispatch_fixture()
+        entered, release = threading.Event(), threading.Event()
+        original = self.agentapi.send_message
+        def slow_ack(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("offline test did not release send barrier")
+            return original(*args, **kwargs)
+        with patch.object(self.agentapi, "send_message", side_effect=slow_ack):
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                first = worker.submit(self._post_dispatch, body)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    duplicate = self._post_dispatch(body)
+                    self.assertEqual(duplicate.status_code, 503, duplicate.text)
+                    self.assertEqual(duplicate.json()["code"], "DISPATCH_UNCERTAIN")
+                    self.assertEqual(self.engine.get_attempt(body["attempt_id"])["status"], "RUNNING")
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5).status_code, 201)
+        self.assertEqual(self._post_dispatch(body).status_code, 200)
+        self.assertEqual(len(self.agentapi.sent_messages), 1)
+
+    def test_recheck_live_model_before_first_delivery(self):
+        body = self._dispatch_fixture()
+        for update in [
+            {"verifiedModel": "gemini-4-hydrogen-high", "verifiedEffort": "high"},
+            {"verifiedModel": "gemini-4-neon-medium", "verifiedEffort": "medium"},
+            {"verifiedModel": None, "verifiedEffort": None},
+        ]:
+            with self.subTest(update=update):
+                self.agentapi.metadata.update(update)
+                failed = self._post_dispatch(body)
+                self.assertEqual(failed.status_code, 403, failed.text)
+                self.assertEqual(failed.json()["code"], "SESSION_MISMATCH")
+                self.assertEqual(self.agentapi.grants, {})
+                self.assertEqual(self.agentapi.sent_messages, [])
+        self.agentapi.metadata.update(verifiedModel="gemini-4-neon-high", verifiedEffort="high")
+        fixed = self._post_dispatch(body)
+        self.assertEqual(fixed.status_code, 201, fixed.text)
+        self.assertEqual(len(self.agentapi.sent_messages), 1)
+
     def test_metadata_hint_without_private_writer_never_launches(self):
         task = self.engine.create_task(actor="owner", objective="offline")
         att = self.engine.dispatch_attempt(actor="owner", task_id=task["task_id"], dispatch_id="private-001")["attempt"]

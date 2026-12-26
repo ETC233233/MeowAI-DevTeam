@@ -12,11 +12,12 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { ReceiptJournal } from "./receipt-journal.mjs";
 
 export const name = "meowai-desktop-fusion";
 export const inject = ["sessionController", "permissionPresets"];
 
-const PLUGIN_VERSION = "1.3.0";
+const PLUGIN_VERSION = "1.4.0";
 const ALLOWED_PRESETS = new Set(["read-only", "workspace-write"]);
 
 function validateLoopbackHubUrl(rawUrl) {
@@ -56,6 +57,10 @@ function extractPublicAssistantText(waitResult) {
   const chunks = [];
   for (const rec of ordered) {
     const msg = rec?.message || rec?.data || rec;
+    // wait() is the public assistant-output API; defend against any
+    // accidentally included role/type metadata before retaining text.
+    if (msg?.role && msg.role !== "assistant") continue;
+    if (typeof rec?.type === "string" && /reasoning|thinking|user|system|tool/i.test(rec.type)) continue;
     const content = msg?.content;
     if (typeof content === "string" && content.trim()) {
       chunks.push(content.trim());
@@ -106,6 +111,36 @@ export function apply(ctx, config = {}) {
   const abortController = new AbortController();
   const activeJobs = new Map(); // dispatch_id -> { sessionId, controller }
   let stopped = false;
+  const journal = new ReceiptJournal(String(config.tokenFile || "").trim(), origin, loadBearerToken(config));
+  let hbTimer;
+  function releaseWhenStopped() {
+    if (stopped && activeJobs.size === 0) {
+      try { journal.close(); } catch { /* fail closed; a process restart may recover */ }
+    }
+  }
+  function stopPlugin() {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(hbTimer);
+    for (const state of activeJobs.values()) requestNativeCancel(state);
+    abortController.abort();
+    releaseWhenStopped();
+  }
+  function persist(state, fields) {
+    if (stopped) throw new Error("Plugin stopped");
+    const next = { ...state.record, ...fields };
+    try { journal.save(next); }
+    catch (error) { stopPlugin(); throw error; }
+    state.record = next;
+  }
+  function done(state) {
+    // Drop public output from the journal only after the Hub's terminal
+    // acknowledgement. The retained tombstone forbids stale re-delivery.
+    const next = { dispatch_id: state.record.dispatch_id, phase: "DONE" };
+    try { journal.save(next); }
+    catch (error) { stopPlugin(); throw error; }
+    state.record = next;
+  }
 
   const log = (level, msg) => {
     try {
@@ -117,7 +152,11 @@ export function apply(ctx, config = {}) {
 
   async function hubFetch(path, { method = "GET", body = undefined, timeoutMs = 30000 } = {}) {
     const token = loadBearerToken(config);
-    if (!token) throw new Error("MeowAI scoped tokenFile missing or empty");
+    if (!journal.matches(token)) {
+      stopPlugin();
+      throw new Error("Desktop journal scope changed; operator reconciliation required");
+    }
+    if (stopped) throw new Error("Plugin stopped");
     const reqAbort = new AbortController();
     const timer = setTimeout(() => reqAbort.abort(), timeoutMs);
     const onStop = () => reqAbort.abort();
@@ -170,6 +209,8 @@ export function apply(ctx, config = {}) {
             "prompt",
             "wait",
             "cancel",
+            "durable_receipts",
+            "prompt_acceptance",
           ],
           active_sessions: [...activeJobs.values()].map((j) => j.sessionId).filter(Boolean),
         },
@@ -182,11 +223,16 @@ export function apply(ctx, config = {}) {
 
   // A result is immutable once observed. Network failures must not turn a lost
   // acknowledgement into a second, contradictory terminal outcome.
-  async function deliverReceipt(body) {
+  async function deliverReceipt(state) {
+    const body = state.record.receipt;
     let backoff = 500;
     while (!stopped) {
       try {
-        await hubFetch("/api/v1/engine/desktop/complete", { method: "POST", body, timeoutMs: 20000 });
+        const reply = await hubFetch("/api/v1/engine/desktop/complete", { method: "POST", body, timeoutMs: 20000 });
+        // HTTP 200 with ok:false is a valid terminal task failure in this
+        // API; malformed HTTP responses are not acknowledgement.
+        if (typeof reply?.ok !== "boolean") throw new Error("Missing completion acknowledgement");
+        if (!stopped) done(state);
         return;
       } catch (err) {
         if (stopped) return;
@@ -219,10 +265,10 @@ export function apply(ctx, config = {}) {
     // infer quiescence from an absent reason, a timeout or an aborted observer.
     return result?.reason === "idle" && result.state?.running !== true &&
       (result.sessionId === undefined || result.sessionId === sid) &&
-      (result.state?.sessionId === undefined || result.state.sessionId === sid);
+      (result.state?.sessionId === undefined || result.state.sessionId === sid) && result.state?.active !== false;
   }
 
-  async function observeAfterStop(state) {
+  async function observeAfterStop(state, recovered = false) {
     let backoff = 500;
     while (!stopped) {
       requestNativeCancel(state);
@@ -230,7 +276,10 @@ export function apply(ctx, config = {}) {
         const evidence = await ctx.sessionController.wait(
           { sessionId: state.sessionId, timeoutMs: 10000, maxMessages: 1 }, abortController.signal,
         );
-        if (observedIdle(evidence, state.sessionId)) return true;
+        // Harness wait may report idle from detached/cold history. That
+        // cannot prove that an interrupted native execution actually stopped.
+        if (!stopped && observedIdle(evidence, state.sessionId) &&
+            (!recovered || (evidence.state?.active === true && evidence.state?.running === false))) return true;
       } catch (err) {
         if (!stopped) log("debug", `awaiting native stop for ${state.sessionId}: ${err?.message || err}`);
       }
@@ -240,125 +289,184 @@ export function apply(ctx, config = {}) {
     return false;
   }
 
-  async function runDesktopJob(job) {
-    const dispatchId = String(job.dispatch_id || "");
-    if (!dispatchId || activeJobs.has(dispatchId)) return;
-    const worktreePath = String(job.worktree_path || "").trim();
-    const jobAbort = new AbortController();
-    const onGlobalStop = () => jobAbort.abort();
-    abortController.signal.addEventListener("abort", onGlobalStop, { once: true });
-    const state = { sessionId: "", controller: jobAbort, promptAttempted: false, cancelling: false, finalized: false };
-    activeJobs.set(dispatchId, state);
-
-    let sessionId = "";
-    let selectedProvider = String(job.provider || "deepseek-account");
-    let selectedModel = String(job.dsh_model || "deepseek-flash");
-    let selectedEffort = String(job.effort || "low");
-    let acknowledged = false;
-    let receiptBody;
-
+  function newState(record) {
+    const state = { record, sessionId: record.ack?.external_session_id || "", controller: new AbortController(),
+      promptAttempted: ["PROMPT_INTENT", "ACCEPTED"].includes(record.phase),
+      cancelling: false, finalized: record.phase === "RECEIPT" };
+    state.onGlobalStop = () => state.controller.abort();
+    abortController.signal.addEventListener("abort", state.onGlobalStop, { once: true });
+    if (record.cancelled) state.controller.abort();
+    activeJobs.set(record.dispatch_id, state);
+    return state;
+  }
+  function finishState(state) {
+    abortController.signal.removeEventListener("abort", state.onGlobalStop);
+    activeJobs.delete(state.record.dispatch_id);
+    releaseWhenStopped();
+  }
+  async function reportAccepted(state) {
+    if (!state.record.accepted || stopped) return;
     try {
-      if (!worktreePath || !existsSync(worktreePath)) {
-        throw new Error(`Assigned worktree_path does not exist: ${worktreePath}`);
-      }
+      await hubFetch("/api/v1/engine/desktop/accepted", { method: "POST", timeoutMs: 8000,
+        body: { dispatch_id: state.record.dispatch_id, external_session_id: state.sessionId } });
+    } catch {
+      // Best effort: the durable accepted bit remains available on restart.
+      // Neither this endpoint nor any recovery ACK can authorize a prompt.
+      log("warn", `acceptance report pending for ${state.record.dispatch_id}`);
+    }
+  }
+  async function sealAndDeliver(state, result) {
+    if (stopped) return;
+    const ack = state.record.ack || {
+      dispatch_id: state.record.dispatch_id, external_session_id: "",
+      selected_provider: "", selected_model: "", selected_effort: "",
+    };
+    // Never retain raw exception strings or request data. The only result
+    // text is the provider's existing public assistant output. Do not
+    // persist the bearer token even if an assistant happens to echo it.
+    if (typeof result.final_message === "string") {
+      result = { ...result, final_message: result.final_message.split(journal.token).join("[redacted]") };
+    }
+    persist(state, { phase: "RECEIPT", receipt: { ...ack, ...result } });
+    state.finalized = true;
+    await deliverReceipt(state);
+  }
 
-      // 1. Always create a brand-new native desktop session strictly bound to the assigned worktree_path
-      const created = await ctx.sessionController.create({ cwd: worktreePath });
-      sessionId = String(created?.sessionId || "");
-      if (!sessionId) throw new Error("sessionController.create returned empty sessionId");
-      state.sessionId = sessionId;
-
-      // 2. Give it a crisp visible title in the DeepSeek Desktop sidebar
-      if (job.title) {
-        try {
-          await ctx.sessionController.rename({ sessionId, title: String(job.title).slice(0, 120) });
-        } catch (err) {
-          log("warn", `rename failed for ${sessionId}: ${err?.message || err}`);
+  async function recoverAck(state) {
+    let backoff = 500;
+    while (!stopped) {
+      try {
+        const reply = await hubFetch("/api/v1/engine/desktop/ack", { method: "POST",
+          body: { ...state.record.ack, recovery_only: true }, timeoutMs: 10000 });
+        if (reply?.status !== "IDEMPOTENT" || reply?.launch_allowed !== false ||
+            reply?.external_session_id !== state.sessionId || reply?.dispatch_id !== state.record.dispatch_id) {
+          log("warn", "ACK recovery response did not confirm the original binding");
+          return "unknown";
+        }
+        persist(state, { phase: "ACKED" });
+        return "bound";
+      } catch (err) {
+        if (stopped) return "unknown";
+        if (err?.status === 409 && err.code === "ACK_NOT_BOUND") return "unbound";
+        if (err?.status && err.status !== 429 && err.status < 500) {
+          log("warn", "ACK recovery rejected; retain execution for reconciliation");
+          return "unknown";
         }
       }
-
-      // 3. Explicitly select model & reasoningEffort for this session
-      const sel = await ctx.sessionController.selectModel({
-        sessionId,
-        provider: selectedProvider,
-        model: selectedModel,
-        reasoningEffort: selectedEffort,
-      });
-      if (sel?.selected?.provider) selectedProvider = String(sel.selected.provider);
-      if (sel?.selected?.model) selectedModel = String(sel.selected.model);
-      if (sel?.selected?.reasoningEffort) selectedEffort = String(sel.selected.reasoningEffort);
-
-      // 4. Resolve live agent and enforce + verify exact read-only / workspace-write preset BEFORE prompt
-      const target = await ctx.sessionController.resolveAgent(sessionId);
-      if (!target?.agent?.session) throw new Error("resolveAgent could not bind live desktop session");
-      enforceExactPermissionPreset(ctx.permissionPresets, target.agent.session, job.permission_preset);
-
-      jobAbort.signal.throwIfAborted();
-      // 5. ACK to 8770 (validates attempt lease & cancellation state BEFORE starting execution!)
-      await hubFetch("/api/v1/engine/desktop/ack", {
-        method: "POST",
-        body: {
-          dispatch_id: dispatchId,
-          external_session_id: sessionId,
-          selected_provider: selectedProvider,
-          selected_model: selectedModel,
-          selected_effort: selectedEffort,
-        },
-        timeoutMs: 10000,
-      });
-
-      acknowledged = true;
-      jobAbort.signal.throwIfAborted();
-      state.promptAttempted = true; // A lost prompt reply does not prove the prompt was rejected.
-      // 6. Send prompt into the live desktop session (streams visibly inside DeepSeek Desktop!)
-      const receipt = await ctx.sessionController.prompt(
-        {
-          sessionId,
-          requestId: dispatchId,
-          mode: "queue",
-          content: [{ type: "text", text: String(job.prompt || "") }],
-        },
-        abortController.signal,
-      );
-      if (receipt?.accepted !== true) {
-        throw new Error("sessionController.prompt was not accepted");
-      }
-      jobAbort.signal.throwIfAborted();
-
-      // 7. Await turn completion natively via sessionController.wait
-      const timeoutMs = Math.max(30_000, Math.min(3_600_000, Number(job.timeout_ms) || 600_000));
-      const waitRes = await ctx.sessionController.wait(
-        { sessionId, timeoutMs, maxMessages: 30 },
-        jobAbort.signal,
-      );
-      if (!observedIdle(waitRes, sessionId)) {
-        throw new Error(`native wait unconfirmed: ${String(waitRes?.reason || "unknown")}`);
-      }
-      receiptBody = {
-        outcome: jobAbort.signal.aborted ? "CANCELLED" : "COMPLETED",
-        native_stop_confirmed: true,
-        final_message: jobAbort.signal.aborted ? "" : extractPublicAssistantText(waitRes),
-      };
-    } catch (err) {
-      const detail = String(err?.message || err || "unknown desktop fusion error").slice(0, 800);
-      if (!stopped && !acknowledged) {
-        // No prompt was attempted. If an ACK response was lost, the hub must
-        // reject FAILED_NOT_STARTED against its own prior ACK record.
-        receiptBody = { outcome: "FAILED_NOT_STARTED", error_detail: detail };
-      } else if (!stopped && await observeAfterStop(state)) {
-        receiptBody = { outcome: jobAbort.signal.aborted ? "CANCELLED" : "FAILED",
-          native_stop_confirmed: true, error_detail: detail };
-      }
-    } finally {
-      state.finalized = true;
-      if (receiptBody && !stopped) {
-        await deliverReceipt({ dispatch_id: dispatchId, external_session_id: sessionId,
-          selected_provider: selectedProvider, selected_model: selectedModel, selected_effort: selectedEffort,
-          ...receiptBody });
-      }
-      abortController.signal.removeEventListener("abort", onGlobalStop);
-      activeJobs.delete(dispatchId);
+      await delay(backoff, undefined, { signal: abortController.signal }).catch(() => {});
+      backoff = Math.min(backoff * 2, 30000);
     }
+    return "unknown";
+  }
+
+  async function recoverExecution(state, recovered) {
+    if (stopped || state.record.phase === "DONE") return;
+    if (state.record.phase === "RECEIPT") {
+      await reportAccepted(state);
+      await deliverReceipt(state);
+      return;
+    }
+    if (state.record.phase === "CLAIMED") {
+      await sealAndDeliver(state, { outcome: "FAILED_NOT_STARTED", error_detail: "Desktop launch interrupted before ACK" });
+      return;
+    }
+    if (state.record.phase === "ACK_PENDING") {
+      const ack = await recoverAck(state);
+      if (ack === "unknown") return;
+      if (ack === "unbound") {
+        await sealAndDeliver(state, { outcome: "FAILED_NOT_STARTED", error_detail: "Hub confirmed desktop ACK was not bound" });
+        return;
+      }
+    }
+    await reportAccepted(state);
+    if (!stopped && await observeAfterStop(state, recovered)) {
+      await sealAndDeliver(state, {
+        outcome: state.controller.signal.aborted ? "CANCELLED" : "FAILED",
+        native_stop_confirmed: true,
+        error_detail: recovered ? "Native session quiescent after interrupted plugin execution" :
+          "Native session quiescent after interrupted launch or wait",
+      });
+    }
+  }
+
+  async function runDesktopJob(job) {
+    const dispatchId = String(job.dispatch_id || "");
+    if (stopped || !dispatchId || dispatchId.length > 128 || journal.records.has(dispatchId) || activeJobs.has(dispatchId)) return;
+    const state = newState({ dispatch_id: dispatchId, phase: "CLAIMED" });
+    const worktreePath = String(job.worktree_path || "").trim();
+    try {
+      // Commit a tombstone before even allocating a session. A crash before
+      // any ACK has no execution side effect and may only report not-started.
+      persist(state, {});
+      if (!worktreePath || !existsSync(worktreePath)) throw new Error("Assigned worktree unavailable");
+      const created = await ctx.sessionController.create({ cwd: worktreePath });
+      if (stopped) return;
+      const sessionId = state.sessionId = String(created?.sessionId || "");
+      if (!sessionId) throw new Error("Native session identity missing");
+      if (job.title) {
+        try { await ctx.sessionController.rename({ sessionId, title: String(job.title).slice(0, 120) }); }
+        catch { log("warn", "Desktop session rename failed"); }
+      }
+      if (stopped) return;
+      let provider = String(job.provider || "deepseek-account");
+      let model = String(job.dsh_model || "deepseek-flash");
+      let effort = String(job.effort || "low");
+      const sel = await ctx.sessionController.selectModel({ sessionId, provider, model, reasoningEffort: effort });
+      if (sel?.selected?.provider) provider = String(sel.selected.provider);
+      if (sel?.selected?.model) model = String(sel.selected.model);
+      if (sel?.selected?.reasoningEffort) effort = String(sel.selected.reasoningEffort);
+      if (stopped) return;
+      const target = await ctx.sessionController.resolveAgent(sessionId);
+      if (stopped) return;
+      if (!target?.agent?.session) throw new Error("Native session identity unresolved");
+      enforceExactPermissionPreset(ctx.permissionPresets, target.agent.session, job.permission_preset);
+      state.controller.signal.throwIfAborted();
+      const ack = { dispatch_id: dispatchId, external_session_id: sessionId,
+        selected_provider: provider, selected_model: model, selected_effort: effort };
+      persist(state, { phase: "ACK_PENDING", ack });
+      const reply = await hubFetch("/api/v1/engine/desktop/ack", { method: "POST", body: ack, timeoutMs: 10000 });
+      if (stopped) return;
+      if (reply?.status !== "OK" || reply?.launch_allowed !== true ||
+          reply.dispatch_id !== dispatchId || reply.external_session_id !== sessionId) {
+        throw new Error("Hub did not authorize the first native launch");
+      }
+      persist(state, { phase: "ACKED" });
+      state.controller.signal.throwIfAborted();
+      // Durable intent BEFORE the only call to prompt. Recovery never
+      // repeats this call, including when the native reply was lost.
+      persist(state, { phase: "PROMPT_INTENT" });
+      state.promptAttempted = true;
+      const receipt = await ctx.sessionController.prompt({
+        sessionId, requestId: dispatchId, mode: "queue",
+        content: [{ type: "text", text: String(job.prompt || "") }],
+      }, abortController.signal);
+      if (stopped) return;
+      if (receipt?.accepted !== true) throw new Error("Native prompt acceptance unconfirmed");
+      persist(state, { phase: "ACCEPTED", accepted: true });
+      await reportAccepted(state);
+      if (stopped) return;
+      state.controller.signal.throwIfAborted();
+      const timeoutMs = Math.max(30_000, Math.min(3_600_000, Number(job.timeout_ms) || 600_000));
+      const waitRes = await ctx.sessionController.wait({ sessionId, timeoutMs, maxMessages: 30 }, state.controller.signal);
+      if (!observedIdle(waitRes, sessionId)) throw new Error("Native wait unconfirmed");
+      await sealAndDeliver(state, {
+        outcome: state.controller.signal.aborted ? "CANCELLED" : "COMPLETED",
+        native_stop_confirmed: true,
+        final_message: state.controller.signal.aborted ? "" : extractPublicAssistantText(waitRes),
+      });
+    } catch {
+      if (!stopped) {
+        try { await recoverExecution(state, false); }
+        catch { stopPlugin(); }
+      }
+    } finally { finishState(state); }
+  }
+
+  async function resumeJob(record) {
+    const state = newState(record);
+    try { await recoverExecution(state, true); }
+    catch { stopPlugin(); }
+    finally { finishState(state); }
   }
 
   async function pollLoop() {
@@ -374,7 +482,10 @@ export function apply(ctx, config = {}) {
           const did = String(c?.dispatch_id || "").trim();
           const active = activeJobs.get(did);
           if (active && !active.finalized && sid && active.sessionId === sid) {
-            if (!active.controller.signal.aborted) active.controller.abort();
+            if (!active.controller.signal.aborted) {
+              persist(active, { cancelled: true });
+              active.controller.abort();
+            }
             requestNativeCancel(active);
           }
         }
@@ -390,14 +501,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  for (const record of journal.records.values()) {
+    if (record.phase !== "DONE") void resumeJob(record);
+  }
   void sendHeartbeat();
-  const hbTimer = setInterval(() => void sendHeartbeat(), heartbeatIntervalMs);
+  hbTimer = setInterval(() => void sendHeartbeat(), heartbeatIntervalMs);
   void pollLoop();
-
-  ctx.effect(() => () => {
-    stopped = true;
-    clearInterval(hbTimer);
-    for (const state of activeJobs.values()) requestNativeCancel(state);
-    abortController.abort();
-  });
+  ctx.effect(() => stopPlugin);
 }

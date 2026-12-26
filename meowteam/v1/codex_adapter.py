@@ -145,6 +145,7 @@ def extract_codex_param_evidence(
 def _codex_turn_receipt(stdout: str, resume_id: str) -> tuple[str, str, bool]:
     """Read one exec --json turn. A process exit is not a turn-completion event."""
     thread_id, message = "", ""
+    explicit_final = False
     phase, valid, unique_thread = "initial", True, True
     for line in stdout.splitlines():
         if not line.strip():
@@ -176,7 +177,15 @@ def _codex_turn_receipt(stdout: str, resume_id: str) -> tuple[str, str, bool]:
             valid = valid and phase == "turn"
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                message = item["text"].strip()
+                # Newer exec events distinguish commentary/partial answers from
+                # terminal answers. Legacy clients omit phase; retain their
+                # last-message fallback, but never override an explicit final.
+                item_phase = item.get("phase")
+                if item_phase == "final_answer":
+                    explicit_final = True
+                    message = item["text"].strip()
+                elif item_phase is None and not explicit_final:
+                    message = item["text"].strip()
     if not unique_thread or (resume_id and thread_id != resume_id):
         thread_id = ""
     return thread_id, message, bool(thread_id and valid and phase == "completed")

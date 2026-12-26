@@ -362,10 +362,13 @@ class DesktopFusionBroker:
         with self._lock:
             if self._closed:
                 raise RuntimeError("desktop fusion broker is closed")
+            rec = self._clients.get(app_key)
+            can_start = bool(rec and rec.get("binding_id") == binding_id and not rec.get("_restored")
+                             and float(rec.get("expires_at") or 0) > self._now())
             jobs = [
                 self._public_job_view(j)
                 for j in self._jobs.values()
-                if j["client_app"] == app_key
+                if can_start and j["client_app"] == app_key
                 and j["state"] == "QUEUED"
                 and j["target_binding_id"] == binding_id
             ]
@@ -418,6 +421,32 @@ class DesktopFusionBroker:
             with self._lock:
                 self._waiters.get(key, set()).discard(entry)
 
+    @staticmethod
+    def _ack_tuple(external_session_id: str, selected_provider: str, selected_model: str,
+                   selected_effort: str) -> tuple[str, str, str, str]:
+        return (str(external_session_id or "").strip()[:128],
+                str(selected_provider or "").strip()[:64], str(selected_model or "").strip()[:128],
+                str(selected_effort or "").strip()[:32])
+
+    def recover_ack(self, *, client_app: str, binding_id: str, dispatch_id: str,
+                    external_session_id: str, selected_provider: str = "",
+                    selected_model: str = "", selected_effort: str = "") -> tuple[str, dict | None]:
+        """Read a durable, exact ACK after an uncertain transport response.
+
+        This must never give a caller permission to issue a new native prompt,
+        even if the original attempt is still active.
+        """
+        with self._lock:
+            job = self._jobs.get(dispatch_id)
+            if job is None or job["client_app"] != client_app or job["target_binding_id"] != binding_id:
+                return "NOT_FOUND", None
+            observed = self._ack_tuple(external_session_id, selected_provider, selected_model, selected_effort)
+            original = self._ack_tuple(job.get("external_session_id", ""), job.get("acked_selected_provider", ""),
+                                       job.get("acked_selected_model", ""), job.get("acked_selected_effort", ""))
+            if job.get("acked_at") is None or observed != original:
+                return "CONFLICT", deepcopy(job)
+            return "IDEMPOTENT", deepcopy(job)
+
     def ack_job(
         self,
         *,
@@ -441,8 +470,14 @@ class DesktopFusionBroker:
             if job["state"] in ("CANCELLED", "CANCELLED_SETTLED", "COMPLETED", "COMPLETING", "RECOVERING"):
                 return "CONFLICT", deepcopy(job)
             if job["state"] == "ACKED":
-                if job["external_session_id"] == clean_sid:
-                    return "IDEMPOTENT", deepcopy(job)
+                return self.recover_ack(
+                    client_app=app_key, binding_id=clean_bid, dispatch_id=dispatch_id,
+                    external_session_id=clean_sid, selected_provider=selected_provider,
+                    selected_model=selected_model, selected_effort=selected_effort,
+                )
+            rec = self._clients.get(app_key)
+            if (not rec or rec.get("binding_id") != clean_bid or rec.get("_restored")
+                    or float(rec.get("expires_at") or 0) <= now):
                 return "CONFLICT", deepcopy(job)
             job = dict(job)
             job["state"] = "ACKED"
@@ -454,6 +489,16 @@ class DesktopFusionBroker:
             job["acked_selected_effort"] = str(selected_effort or "").strip()[:32]
             self._replace_job(job)
             return "OK", deepcopy(job)
+
+    def may_launch(self, dispatch_id: str, *, client_app: str, binding_id: str) -> bool:
+        """Check current host ownership and the ACK fence in one broker lock."""
+        with self._lock:
+            job = self._jobs.get(dispatch_id)
+            rec = self._clients.get(client_app)
+            return bool(job and job["state"] == "ACKED" and not job.get("cancel_requested")
+                        and job["client_app"] == client_app and job["target_binding_id"] == binding_id
+                        and rec and rec.get("binding_id") == binding_id and not rec.get("_restored")
+                        and float(rec.get("expires_at") or 0) > self._now())
 
     def get_job(self, dispatch_id: str) -> dict[str, Any] | None:
         with self._lock:

@@ -106,21 +106,30 @@ def inspect_dispatch_execution_model(
     # Extract the complete ID before comparing so prefix collisions (e.g. `qa-1` vs `qa-10`) never match,
     # and NEVER fall back to timestamp windows when the marker is missing.
     start_idx = -1
+    end_idx = len(records)
     for i, rec in enumerate(records):
-        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
-            extracted = _DISPATCH_ID_MARKER_RE.findall(str(rec.get("content") or ""))
-            if did in extracted:
+        if rec.get("type") not in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            continue
+        extracted = _DISPATCH_ID_MARKER_RE.findall(str(rec.get("content") or ""))
+        if not extracted:
+            continue
+        if did in extracted:
+            if any(found != did for found in extracted) or i >= end_idx:
+                # Multiple incompatible turn scopes are not proof of a single dispatch.
+                return empty
+            if start_idx < 0:
                 start_idx = i
+        elif start_idx >= 0 and end_idx == len(records):
+            end_idx = i
 
     if start_idx < 0:
         return empty
 
     scoped_models: list[str] = []
-    for rec in records[start_idx + 1 :]:
-        if rec.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE"):
-            extracted = _DISPATCH_ID_MARKER_RE.findall(str(rec.get("content") or ""))
-            if extracted and any(found_id != did for found_id in extracted):
-                break
+    for rec in records[start_idx + 1 : end_idx]:
+        # A USER_INPUT model field or a system label is a *selection*, not execution.
+        if rec.get("type") != "PLANNER_RESPONSE":
+            continue
         mod = rec.get("model")
         if isinstance(mod, str) and mod.strip():
             scoped_models.append(mod.strip())

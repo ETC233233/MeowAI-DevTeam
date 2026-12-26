@@ -13,6 +13,8 @@
 
 以上均为计划。仅在对应前提满足时派发，G01-A 和 G01-B 需单独明确写入范围。每次验收追加日期、基线、实际环境、任务与尝试、证据位置、结论及未验证项。不要把一次通道成功推广到其他模型。业务项目接入另行授权。
 
+本次云端验证加强了独立复核：审批依赖当前候选的完整 SHA、执行尝试和原生模型/会话证据。不同应用标签、同一线程的不同会话名称、请求中的模型字段、旧批准或被退回的 SHA 均不能替代独立复核。历史复核若缺少原生证据，新版会拒绝合并，须重新取得合法执行和复核证据。共享账户池本身不等于同一模型；实际厂商远端调度身份仍需实机核实。
+
 ## 可重复的本机浏览器验收
 
 在仓库根目录、隔离的 Python 环境运行。浏览器测试额外依赖 Playwright。若系统已有 Chromium，可省略第二行并使用 `--chromium` 指定可执行文件。
@@ -32,8 +34,14 @@ python tests/workbench_browser.py
 ### 升级要求
 
 1. 升级前暂停新派单，核对实际客户端会话、执行记录和预算对账，确认没有尚未结束或尚待结算的执行。保存现有 Hub 数据库一致性备份及桌面配置；不能为升级而强制释放仍可能运行的任务。
-2. Hub 与 `integrations/deepseek-desktop-plugin/meowai-desktop-fusion.mjs`（1.3.0）须同时升级。核对现有 Cordis overlay 中 `meowai-desktop-fusion` 的模块绝对路径；若需要重指向本次升级检出，先用 `scripts/install_deepseek_desktop_plugin.py` 指定实际 `--cordis-patch` 与已有作用域令牌的 `--token-file`，进行默认 dry-run。确认路径、备份与修改范围后，才由部署者加入 `--apply` 写入；保留其他插件，不默认清理实验条目。
+2. Hub 与 `integrations/deepseek-desktop-plugin/meowai-desktop-fusion.mjs`（1.4.0）须同时升级。核对现有 Cordis overlay 中 `meowai-desktop-fusion` 的模块绝对路径；若需要重指向本次升级检出，先用 `scripts/install_deepseek_desktop_plugin.py` 指定实际 `--cordis-patch` 与已有作用域令牌的 `--token-file`，进行默认 dry-run。确认路径、备份与修改范围后，才由部署者加入 `--apply` 写入；保留其他插件，不默认清理实验条目。
 3. 重启 Hub 与 DeepSeek Harness Desktop 后，通过获准的 `GET /api/v1/engine/desktop/status` 核对正确绑定、最新心跳、在线状态及 `clients.deepseek_harness.plugin_version`。仅看到在线不代表任务执行成功；确认协议版本和无遗漏待对账项后才恢复派单。如果旧版本仍在线，先修复配置，不提交伪造的完成回执。
+
+### 会话绑定与接收回执
+
+`POST /api/v1/engine/desktop/ack` 绑定派单、原生会话、provider、model、effort。只有首次明确返回 `status: OK` 且 `launch_allowed: true` 才允许提交提示。重复 ACK、过期或取消的执行返回 409（`ACK_REPLAY_ONLY` 或对应错误），不得再次启动。恢复时只能用完全相同的 ACK 加 `recovery_only: true`；若原绑定存在则返回 `IDEMPOTENT` 与 `launch_allowed: false`，未绑定返回 `ACK_NOT_BOUND`，绑定参数改变拒绝。旧版客户端不会遵守这一启动契约，必须同步升级。
+
+原生 `prompt` 明确返回 `accepted: true` 后，插件向 `POST /api/v1/engine/desktop/accepted` 发送派单 ID 和原生会话 ID。绑定或接收请求产生独立审计事件，**不等于原生模型已开始推理**，不能因为这两类回执把派单显示成运行中。接收回执丢失时只允许补报，不能重新 prompt。旧的绑定在允许的范围内仍可对原执行完成对账，但不再获得新的启动权限。
 
 ### 完成协议
 
@@ -41,7 +49,9 @@ python tests/workbench_browser.py
 
 原生停止后，若费用证据迟到或结算仍在处理中，Hub 返回 409 `COST_EVIDENCE_MISSING`、`BUDGET_SETTLEMENT_PENDING` 或 `COMPLETION_IN_FLIGHT`。插件按退避重试同一份完成回执；如果已观察并提交停止证据，但 Hub 暂未能记录，该回执也可以原样重试 `STOP_CONFIRMATION_REQUIRED`。未确认停止的回执不能借此补造证明。重试不再次发送模型提示或替换结果；已结算的相同回执应收到 `ALREADY_COMPLETED`。取消后只允许停止及费用结算，不得再提交候选代码或 QA 结果。缺少证据时不能将未知费用当成零。
 
-当前取消通知与完成重试涉及进程内状态；Hub 或插件进程重启时的持久化恢复仍需独立验收。不能以心跳消失或待执行列表为空替代该验收，也不能自行清除未确认执行或预扣。
+插件无需额外配置，在现有 tokenFile 邻近创建 `<tokenFile>.desktop-journal`，保存同一派单的原 ACK、提示提交意图、必要的未送达公开最终回执与防重标记；不保存任务提示、原始推理、凭据或完整运行日志。保留该目录，升级或 token 轮换前先处理未完成对账记录；不可通过删除日志让未知任务重新执行。在 POSIX 上检查目录与收据的所有者权限。Windows 需要 tokenFile 的私有继承 ACL 以及支持原子硬链接的 NTFS 目录；本轮未验证实际 Windows ACL，不能据此宣布实机放行。
+
+Hub 将原绑定、必要的预扣引用、取消和完成回执摘要持久化；进程退出后恢复原状态和同一回执，未 ACK 的派单在重启后冻结，不重新发送。收到经原预扣释放证明的未启动回包且 Owner 已请求停后释放时，才可将原执行撤回。插件恢复也不得再次发送同一派单的提示；不以心跳消失、待执行列表为空、冷历史显示 idle 或未读 ACK 代替停机证明。保留不确定执行及预扣，直到对账。真实设备上的跨进程恢复、权限和费用证据仍待实机验收。
 
 ### 离线回归
 

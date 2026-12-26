@@ -3,7 +3,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, readFile, readdir, stat } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,7 +52,12 @@ async function setup(t, options = {}) {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
-    if (req.url.endsWith("/ack") && options.ack) { options.ack(res, send, body); return; }
+    if (req.url.endsWith("/ack")) {
+      if (options.ack) { options.ack(res, send, body); return; }
+      send(res, 200, {ok:true, status:body.recovery_only ? "IDEMPOTENT" : "OK", launch_allowed: !body.recovery_only,
+        dispatch_id:body.dispatch_id, external_session_id:body.external_session_id});
+      return;
+    }
     if (req.url.endsWith("/complete")) {
       posts.push(body);
       if (options.complete) { options.complete(res, send, posts.length, body); return; }
@@ -73,7 +80,13 @@ async function setup(t, options = {}) {
       cancel: async req => { cancels.push(req); return options.cancel?.(req); },
     },
   };
-  apply(ctx, { tokenFile, hubUrl: "http://127.0.0.1:" + server.address().port });
+  const config = { tokenFile, hubUrl: "http://127.0.0.1:" + server.address().port };
+  apply(ctx, config);
+  const restart = async () => {
+    dispose();
+    await until(() => readdirSync(tokenFile + ".desktop-journal").some(n => n.endsWith(".released")));
+    apply(ctx, config);
+  };
   t.after(async () => {
     dispose();
     const closed = once(server, "close");
@@ -82,7 +95,7 @@ async function setup(t, options = {}) {
     await closed;
     await rm(dir, { recursive: true, force: true });
   });
-  return { posts, prompts, cancels, waits, enqueue, dispose,
+  return { posts, prompts, cancels, waits, enqueue, dispose, restart,
     cancelFrame: { cancels: [{ dispatch_id: "d1", session_id: "s1" }] } };
 }
 
@@ -168,7 +181,7 @@ test("a lost prompt acceptance is not proof of failure to start", async t => {
   assert.equal(f.posts[0].native_stop_confirmed, true);
 });
 test("an ACK refusal cannot send a prompt or assert a native stop", async t => {
-  const f = await setup(t, { ack: (r, send) => send(r, 409, {detail:"expired"}) });
+  const f = await setup(t, { ack: (r, send, body) => send(r, 409, body.recovery_only ? {code:"ACK_NOT_BOUND"} : {detail:"expired"}) });
   await until(() => f.posts.length);
   assert.equal(f.prompts.length, 0);
   assert.equal(f.waits.length, 0);
@@ -191,7 +204,7 @@ test("confirmed native idle receipt retries if the hub cannot yet record stop ev
 });
 test("an unconfirmed not-started receipt cannot retry STOP_CONFIRMATION_REQUIRED", async t => {
   const f = await setup(t, {
-    ack: (r, send) => send(r, 409, {detail:"expired"}),
+    ack: (r, send, body) => send(r, 409, body.recovery_only ? {code:"ACK_NOT_BOUND"} : {detail:"expired"}),
     complete: (r, send) => send(r, 409, {code:"STOP_CONFIRMATION_REQUIRED"}),
   });
   await until(() => f.posts.length === 1);
@@ -200,4 +213,235 @@ test("an unconfirmed not-started receipt cannot retry STOP_CONFIRMATION_REQUIRED
   assert.equal(f.posts[0].outcome, "FAILED_NOT_STARTED");
   assert.equal(f.posts[0].native_stop_confirmed, undefined);
   assert.equal(f.prompts.length, 0);
+});
+
+test("duplicate ACK is binding evidence only, never a new native launch permission", async t => {
+  const calls = [];
+  const f = await setup(t, { ack: (r, send, body) => {
+    calls.push(body);
+    if (!body.recovery_only) return send(r, 409, {code:"ACK_REPLAY_ONLY", launch_allowed:false});
+    send(r, 200, {ok:true, status:"IDEMPOTENT", launch_allowed:false,
+      dispatch_id:body.dispatch_id, external_session_id:body.external_session_id});
+  } });
+  await until(() => f.posts.length === 1);
+  assert.equal(f.prompts.length, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].recovery_only, true);
+  assert.equal(f.posts[0].outcome, "FAILED");
+});
+
+async function crashFixture(t, options = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "meow-plugin-crash-"));
+  const tokenFile = join(dir, "fixture-token");
+  const secret = "fixture-scope-token-omit";
+  await writeFile(tokenFile, secret);
+  const journalDir = tokenFile + ".desktop-journal";
+  const job = {
+    dispatch_id: "dispatch-crash", worktree_path: dir, permission_preset: "read-only",
+    prompt: "request-prompt-must-not-be-retained", title: "unpersisted-title",
+  };
+  const acks = [], acceptances = [], completions = [], children = [];
+  const queue = [];
+  const send = (res, status, data) => {
+    res.writeHead(status, {"Content-Type":"application/json"}); res.end(JSON.stringify(data));
+  };
+  const server = createServer(async (req, res) => {
+    if (req.headers.authorization !== "Bearer " + secret) return send(res, 403, {});
+    if (req.url.includes("/queue?")) {
+      // Deliberately replay the same dispatch after each process restart.
+      if (queue.length) return send(res, 200, {jobs:[queue.shift()]});
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (req.url.endsWith("/ack")) {
+      acks.push(body);
+      if (options.ack) return options.ack(res, send, acks.length, body);
+      return send(res, 200, {ok:true, status:body.recovery_only ? "IDEMPOTENT" : "OK", launch_allowed:!body.recovery_only,
+        dispatch_id:body.dispatch_id, external_session_id:body.external_session_id});
+    }
+    if (req.url.endsWith("/accepted")) acceptances.push(body);
+    if (req.url.endsWith("/complete")) {
+      completions.push(body);
+      if (options.complete) return options.complete(res, send, completions.length, body);
+    }
+    return send(res, 200, {ok:true});
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const launch = mode => {
+    queue.push(job);
+    const child = fork(new URL("./fixtures/deepseek_desktop_recovery_child.mjs", import.meta.url),
+      [tokenFile, "http://127.0.0.1:" + server.address().port, mode], { stdio:["ignore","ignore","ignore","ipc"] });
+    const events = [];
+    child.on("message", e => events.push(e));
+    children.push(child);
+    return { child, events, seen: event => events.some(e => e.event === event) };
+  };
+  const kill = async target => {
+    const child = target.child;
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exiting = once(child, "exit");
+    child.kill("SIGKILL");
+    await exiting;
+  };
+  const readRecord = () => {
+    if (!existsSync(journalDir)) return null;
+    const name = readdirSync(journalDir).find(n => n.startsWith("dispatch-") && n.endsWith(".json"));
+    return name ? JSON.parse(readFileSync(join(journalDir,name),"utf8")).data : null;
+  };
+  t.after(async () => {
+    for (const child of children) await kill({child});
+    const closed = once(server, "close"); server.close(); server.closeAllConnections(); await closed;
+    await rm(dir,{recursive:true,force:true});
+  });
+  return { launch, kill, readRecord, acks, acceptances, completions, journalDir, tokenFile, secret, job };
+}
+
+test("killed process replays sealed receipt after response loss; tombstone prevents a third launch", async t => {
+  const f = await crashFixture(t, { complete: (r, send, n) => {
+    if (n === 1) return; // Hub response lost after receiving the sealed body.
+    send(r, 200, {ok:true,outcome:"ALREADY_COMPLETED"});
+  } });
+  const p1 = f.launch("normal");
+  await until(() => f.completions.length === 1);
+  assert.equal(f.readRecord().phase,"RECEIPT");
+  assert.equal(p1.events.filter(e => e.event === "prompt").length,1);
+  assert.equal(f.readRecord().receipt.final_message,"public-final-answer");
+  const raw = (await Promise.all((await readdir(f.journalDir)).map(name => readFile(join(f.journalDir,name),"utf8")))).join("\n");
+  if (process.platform !== "win32") {
+    assert.equal((await stat(f.journalDir)).mode & 0o777,0o700);
+    for(const name of await readdir(f.journalDir)) assert.equal((await stat(join(f.journalDir,name))).mode & 0o777,0o600);
+  }
+  for (const banned of [f.job.prompt, f.job.title, f.secret, "raw-reasoning-must-not-be-retained"]) {
+    assert.equal(raw.includes(banned),false);
+  }
+  await f.kill(p1);
+  const p2 = f.launch("normal");
+  await until(() => f.completions.length === 2 && f.readRecord().phase === "DONE");
+  assert.deepEqual(f.completions[1],f.completions[0]);
+  assert.deepEqual(f.acceptances[1],f.acceptances[0]);
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(p2.seen("wait"),false);
+  assert.equal("receipt" in f.readRecord(),false);
+  await f.kill(p2);
+  const p3 = f.launch("normal");
+  await until(() => p3.seen("ready"));
+  await delay(100);
+  assert.equal(f.completions.length,2);
+  assert.equal(p3.seen("create"),false);
+  assert.equal(p3.seen("prompt"),false);
+});
+
+test("killed process with lost ACK only recovers original tuple, never prompts", async t => {
+  const f = await crashFixture(t,{ack: (r,send,n,body) => {
+    if (n === 1) return;
+    send(r,200,{ok:true,status:"IDEMPOTENT",launch_allowed:false,dispatch_id:body.dispatch_id,external_session_id:body.external_session_id});
+  }});
+  const p1=f.launch("normal");
+  await until(() => f.acks.length===1);
+  assert.equal(f.readRecord().phase,"ACK_PENDING");
+  assert.equal(p1.seen("prompt"),false);
+  await f.kill(p1);
+  const p2=f.launch("normal");
+  await until(() => f.completions.length===1);
+  assert.deepEqual(f.acks[1],{...f.acks[0],recovery_only:true});
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(f.acceptances.length,0);
+  assert.equal(f.completions[0].outcome,"FAILED");
+  assert.equal(f.completions[0].native_stop_confirmed,true);
+});
+
+test("native prompt reply lost at process death does not permit replay or cold-history completion", async t => {
+  const f=await crashFixture(t);
+  const p1=f.launch("prompt-hang");
+  await until(() => p1.seen("prompt"));
+  assert.equal(f.readRecord().phase,"PROMPT_INTENT");
+  await f.kill(p1);
+  const p2=f.launch("cold-then-live");
+  await until(() => p2.events.filter(e=>e.event==="wait").length===2);
+  assert.equal(f.completions.length,0);
+  assert.equal(f.acceptances.length,0);
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.deepEqual(p2.events.find(e=>e.event==="cancel")?.data,{sessionId:"native-session-a"});
+  p2.child.send("live-idle");
+  await until(() => f.completions.length===1);
+  assert.equal(f.completions[0].outcome,"FAILED");
+  assert.equal(f.completions[0].native_stop_confirmed,true);
+});
+
+test("accepted reply persisted before crash; restarting replays only acceptance and safe stop", async t => {
+  const f=await crashFixture(t);
+  const p1=f.launch("wait-hang");
+  await until(() => p1.seen("wait"));
+  assert.equal(f.readRecord().phase,"ACCEPTED");
+  assert.equal(f.acceptances.length,1);
+  await f.kill(p1);
+  const p2=f.launch("normal");
+  await until(() => f.completions.length===1);
+  assert.deepEqual(f.acceptances[1],f.acceptances[0]);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(p2.seen("create"),false);
+  assert.equal(f.completions[0].outcome,"FAILED");
+});
+
+test("a second process cannot take over the live journal even with the same token", async t => {
+  const f=await crashFixture(t);
+  const p1=f.launch("wait-hang");
+  await until(() => p1.seen("wait"));
+  const p2=f.launch("normal");
+  await until(() => p2.seen("startup_error"));
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(f.completions.length,0);
+});
+
+test("interrupted ACK without a hub binding can only release as not-started", async t => {
+  const f=await crashFixture(t,{ack:(r,send,n,body)=>{
+    if(n===1)return;
+    assert.equal(body.recovery_only,true);
+    send(r,409,{code:"ACK_NOT_BOUND"});
+  }});
+  const p1=f.launch("normal");
+  await until(()=>f.acks.length===1);
+  await f.kill(p1);
+  const p2=f.launch("normal");
+  await until(()=>f.completions.length===1);
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(p2.seen("wait"),false);
+  assert.equal(f.completions[0].outcome,"FAILED_NOT_STARTED");
+  assert.equal(f.completions[0].native_stop_confirmed,undefined);
+});
+
+test("unload and reload within one process recovers the same accepted native session", async t => {
+  const f=await setup(t,{wait:(n,sig)=> n===1 ?
+    new Promise((_,reject)=>sig.addEventListener("abort",()=>reject(sig.reason),{once:true})) :
+    {...okIdle,state:{active:true,running:false}} });
+  await until(()=>f.waits.length===1);
+  await f.restart();
+  await until(()=>f.posts.length===1);
+  assert.equal(f.prompts.length,1);
+  assert.equal(f.posts[0].outcome,"FAILED");
+  assert.equal(f.posts[0].native_stop_confirmed,true);
+});
+
+test("token rotation cannot silently abandon or replay the original dispatch journal", async t => {
+  const f=await crashFixture(t);
+  const p1=f.launch("wait-hang");
+  await until(()=>p1.seen("wait"));
+  const before=f.readRecord();
+  await f.kill(p1);
+  await writeFile(f.tokenFile,"rotated-fixture-scope-token");
+  const p2=f.launch("normal");
+  await until(()=>p2.seen("startup_error"));
+  assert.deepEqual(f.readRecord(),before);
+  assert.equal(p2.seen("create"),false);
+  assert.equal(p2.seen("prompt"),false);
+  assert.equal(f.acks.length,1);
+  assert.equal(f.completions.length,0);
 });

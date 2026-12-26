@@ -627,7 +627,8 @@ class V1ControlEngine:
         if with_attempt:
             query = """
                 SELECT tasks.*, a.model_id AS last_model_id, a.status AS last_attempt_status,
-                       a.updated_at AS last_attempt_at, a.failure_reason AS last_failure_reason
+                       a.updated_at AS last_attempt_at, a.failure_reason AS last_failure_reason,
+                       a.cancel_requested AS last_cancel_requested
                 FROM tasks LEFT JOIN attempts a ON a.attempt_id = COALESCE(tasks.active_attempt_id, (
                     SELECT attempt_id FROM attempts WHERE task_id=tasks.task_id
                     ORDER BY created_at DESC, rowid DESC LIMIT 1
@@ -642,6 +643,59 @@ class V1ControlEngine:
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [self._task_dict(r) for r in rows]
+
+    def record_desktop_session_receipt(self, *, task_id: str, attempt_id: str, dispatch_id: str,
+                                       external_session_id: str, selected_provider: str = "",
+                                       selected_model: str = "", selected_effort: str = "",
+                                       phase: str) -> dict[str, Any]:
+        """Record a native session binding or accepted prompt, not a claim of running or completion."""
+        event_type = {"BOUND": "attempt.desktop_session_bound",
+                      "ACCEPTED": "attempt.desktop_prompt_accepted"}.get(phase)
+        if event_type is None:
+            raise EngineError(422, "INVALID_REQUEST", "unknown desktop receipt phase")
+        details = {
+            "entrypoint": "deepseek_harness_desktop",
+            "external_session_id": _clean_text(external_session_id, "external_session_id", max_len=128),
+            "selected_provider": str(selected_provider or "").strip()[:64],
+            "selected_model": str(selected_model or "").strip()[:128],
+            "selected_effort": str(selected_effort or "").strip()[:32],
+            "execution_status": "desktop_session_bound" if phase == "BOUND" else "desktop_prompt_accepted",
+        }
+        with self._tx() as conn:
+            att = conn.execute(
+                "SELECT a.*,t.active_attempt_id FROM attempts a JOIN tasks t ON t.task_id=a.task_id "
+                "WHERE a.task_id=? AND a.attempt_id=? AND a.dispatch_id=?",
+                (task_id, attempt_id, dispatch_id),
+            ).fetchone()
+            if att is None or att["client_entrypoint"] != "deepseek_harness_desktop":
+                raise EngineError(403, "SESSION_MISMATCH", "desktop receipt does not match a managed dispatch")
+            previous = conn.execute(
+                "SELECT event_id,payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                "AND event_type=? LIMIT 1", (task_id, attempt_id, dispatch_id, event_type),
+            ).fetchone()
+            if previous:
+                if json.loads(previous["payload_summary"]) != details:
+                    raise EngineError(409, "IDEMPOTENCY_CONFLICT", "desktop receipt changed")
+                return {"outcome": "DUPLICATE", "event_id": previous["event_id"]}
+            if (att["active_attempt_id"] != attempt_id or att["status"] not in ("QUEUED", "DISPATCHING", "RUNNING")
+                    or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()):
+                raise EngineError(409, "INVALID_STATE", "desktop receipt arrived after cancellation or expiry")
+            if phase == "ACCEPTED":
+                bound = conn.execute(
+                    "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+                    "AND event_type='attempt.desktop_session_bound' LIMIT 1", (task_id, attempt_id, dispatch_id),
+                ).fetchone()
+                if not bound:
+                    raise EngineError(409, "ACK_REQUIRED", "native prompt receipt requires a durable session binding")
+                expected = {**details, "execution_status": "desktop_session_bound"}
+                if json.loads(bound["payload_summary"]) != expected:
+                    raise EngineError(409, "SESSION_MISMATCH", "native prompt receipt does not match the session binding")
+            event_id = self._append_event(
+                conn, event_type=event_type, source="deepseek_adapter", payload_summary=details,
+                task_id=task_id, attempt_id=attempt_id, session_id=att["session_id"],
+                dispatch_id=dispatch_id, evidence_ref=f"dsh-desktop://{external_session_id}",
+            )
+            return {"outcome": "RECORDED", "event_id": event_id}
 
     def list_events(self, *, task_id: str | None = None, after_seq: int = 0, limit: int = 100,
                     latest: bool = False) -> list[dict[str, Any]]:
@@ -1150,12 +1204,34 @@ class V1ControlEngine:
         ).fetchone()
         return json.loads(prior[0]) if prior else {}
 
+    @staticmethod
+    def _invalidated_candidate(conn, task_id, sha):
+        # Returning/reopening a candidate revokes that exact SHA for this task permanently.
+        # Looking only at the newest return lets a later iteration resurrect an older rejection.
+        return bool(conn.execute(
+            "SELECT 1 FROM events WHERE task_id=? AND event_type='task.reopened' "
+            "AND json_extract(payload_summary,'$.invalidated_commit_sha')=? LIMIT 1", (task_id, sha),
+        ).fetchone())
+
+    @staticmethod
+    def _qa_dispatch_binding(conn, att):
+        row = conn.execute(
+            "SELECT payload_summary FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
+            "AND event_type='qa.dispatched' ORDER BY seq LIMIT 1",
+            (att["task_id"], att["attempt_id"], att["dispatch_id"]),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
     def review_constraints(self, task) -> dict:
         """Only a scoped reviewer verdict can require rework. No new queue or launch authority."""
         with self._lock:
             executor = self._last_return(self._conn, task["task_id"]).get("rework_executor")
             rejected = passed = started = False
             if task["verified_attempt_id"]:
+                candidate = self._conn.execute(
+                    "SELECT * FROM attempts WHERE task_id=? AND attempt_id=?",
+                    (task["task_id"], task["verified_attempt_id"]),
+                ).fetchone()
                 rows = self._conn.execute(
                     "SELECT e.event_type,e.payload_summary, EXISTS (SELECT 1 FROM events b "
                     "WHERE b.task_id=e.task_id AND b.dispatch_id=e.dispatch_id AND b.attempt_id=e.attempt_id "
@@ -1164,26 +1240,54 @@ class V1ControlEngine:
                     "(e.source='codex_cli_adapter' AND a.pool_id='work_codex' "
                     "AND a.client_entrypoint='codex_cli_exec') AS managed_codex, "
                     "(e.source='deepseek_adapter' AND a.pool_id='deepseek' "
-                    "AND a.client_entrypoint IN ('deepseek_harness_headless', 'deepseek_harness_desktop')) AS managed_deepseek FROM events e "
+                    "AND a.client_entrypoint IN ('deepseek_harness_headless', 'deepseek_harness_desktop')) AS managed_deepseek,"
+                    "a.attempt_id FROM events e "
                     "JOIN attempts a ON a.attempt_id=e.attempt_id AND a.dispatch_id=e.dispatch_id "
                     "WHERE e.task_id=? AND a.task_id=e.task_id AND a.commit_sha=? "
                     "AND e.event_type IN ('qa.dispatched','qa.passed','qa.failed') ORDER BY e.seq",
                     (task["task_id"], task["verified_commit_sha"]),
                 ).fetchall()
-                for event, payload, trusted, managed_codex, managed_deepseek in rows:
-                    if event == "qa.dispatched":
-                        started, passed = True, False
-                        continue
+                for event, payload, trusted, managed_codex, managed_deepseek, reviewer_id in rows:
                     data = json.loads(payload)
+                    if event == "qa.dispatched":
+                        if "reviewed_attempt_id" not in data or data["reviewed_attempt_id"] == task["verified_attempt_id"]:
+                            started, passed = True, False
+                        continue
                     verification = data.get("model_verification", {})
                     reviewed = verification.get("reviewed_attempt_id")
                     if reviewed == task["verified_attempt_id"]:
-                        rejected |= event == "qa.failed"
-                        passed |= event == "qa.passed" and (
+                        authoritative = bool(candidate and verification.get("executor_family")
+                                             == normalize_observed_model_family(candidate["model_id"])
+                                             and verification.get("sha_matched") is True
+                                             and verification.get("target_commit_sha") == task["verified_commit_sha"]) and (
                             (bool(trusted) and bool(data.get("writer")))
                             or (bool(managed_codex) and verification.get("managed_adapter") == "codex_cli_adapter")
                             or (bool(managed_deepseek) and verification.get("managed_adapter") == "deepseek_adapter")
                         )
+                        if authoritative:
+                            reviewer = self._conn.execute("SELECT * FROM attempts WHERE attempt_id=?",
+                                                          (reviewer_id,)).fetchone()
+                            authoritative = bool(
+                                reviewer and reviewer["status"] == ("VERIFIED" if event == "qa.passed" else "FAILED")
+                                and normalize_observed_model_family(reviewer["observed_model"])
+                                == normalize_observed_model_family(verification.get("observed_model"))
+                                and normalize_observed_model_family(reviewer["observed_model"])
+                                != verification["executor_family"]
+                            )
+                            # A later correction/revocation of adapter observations cannot leave
+                            # a previously successful verdict authorized for merge.
+                            if authoritative and managed_codex:
+                                authoritative = bool(self._matched_codex_params(self._conn, reviewer) and
+                                    self._current_stop_proof(self._conn, reviewer, adapter="codex_cli_adapter"))
+                            elif authoritative and managed_deepseek:
+                                authoritative = bool(self._matched_deepseek_params(self._conn, reviewer) and
+                                    self._current_stop_proof(self._conn, reviewer, adapter="deepseek_harness_adapter"))
+                            if authoritative and candidate["pool_id"] == "work_codex":
+                                authoritative = self._matched_codex_params(self._conn, candidate)
+                            elif authoritative and candidate["pool_id"] == "deepseek":
+                                authoritative = self._matched_deepseek_params(self._conn, candidate)
+                        rejected |= event == "qa.failed" and authoritative
+                        passed |= event == "qa.passed" and authoritative
         return {"executor": executor, "rejected": rejected, "passed": passed, "started": started}
 
     def _recover_dispatch_tx(self, conn, existing, intent: DispatchIntent) -> dict[str, Any]:
@@ -1578,12 +1682,14 @@ class V1ControlEngine:
         now = self._now()
         now_iso = _iso_from_ts(now)
         reject_info: tuple[int, str, str] | None = None
+        original_executor_attempt_id: str | None = None
         original_executor_model: str | None = None
         original_executor_ext_ref: str | None = None
 
         with self._lock:
             t_pre = self._conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if t_pre is not None and t_pre["verified_attempt_id"]:
+                original_executor_attempt_id = t_pre["verified_attempt_id"]
                 orig_att = self._conn.execute(
                     "SELECT model_id, session_id FROM attempts WHERE attempt_id=?",
                     (t_pre["verified_attempt_id"],),
@@ -1658,6 +1764,8 @@ class V1ControlEngine:
                             "attempt": self._attempt_dict(existing),
                         }
                     reject_info = (409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload")
+                elif original_executor_attempt_id != task_row["verified_attempt_id"]:
+                    reject_info = (409, "QA_BINDING_STALE", "verified candidate changed before QA was admitted")
                 elif (cur_qa_prof := self.profiles.get(profile.model_id)) is None or cur_qa_prof.status != "ACTIVE":
                     reject_info = (403, "MODEL_PAUSED", f"QA model {profile.model_id} is paused")
                 elif (cur_qa_ceil := (cur_qa_prof.max_effort_ceiling or "").strip().lower()) and (
@@ -1790,6 +1898,7 @@ class V1ControlEngine:
                                 "model_id": profile.model_id,
                                 "effort": resolved_effort,
                                 "target_commit_sha": effective_sha,
+                                "reviewed_attempt_id": task_row["verified_attempt_id"],
                                 "original_executor_model": original_executor_model,
                                 "override_id": used_override_id,
                             },
@@ -2395,8 +2504,63 @@ class V1ControlEngine:
                     and checkout.get("workspace_path") == att["workspace_path"] and checkout.get("base_sha") == sha
                     and worktree_manager.review_matches(att["workspace_path"], sha, repo_git_dir=checkout["repo_git_dir"]))
 
+    @staticmethod
+    def _native_execution_ref(att):
+        """Official adapter receipts identify the native session, independently of model aliases."""
+        ref = str(att["param_evidence_ref"] or "").partition("#")[0]
+        if ref.startswith(("codex-rollout://", "dsh-session://", "dsh-desktop://")):
+            # Headless and desktop DeepSeek refer to the same native session namespace.
+            return ref.replace("dsh-desktop://", "dsh-session://", 1)
+        return ""
+
+    def _qa_executor_evidence(self, conn, att, candidate, reviewer_family, brain_dir):
+        """Determine the builder's *observed* model and require a distinct native execution.
+
+        A model label at dispatch or a worker's self-reported parameters are not
+        evidence of the builder's execution. Use the trusted adapter receipt or exact
+        Antigravity dispatch transcript, not a sibling alias/account declaration.
+        """
+        reviewer_family = normalize_observed_model_family(reviewer_family)
+        raw_family = normalize_observed_model_family(candidate["observed_model"])
+        matched = False
+        basis = ""
+        if candidate["pool_id"] == "work_codex":
+            matched = self._matched_codex_params(conn, candidate)
+            basis = "codex_cli_adapter"
+        elif candidate["pool_id"] == "deepseek":
+            matched = self._matched_deepseek_params(conn, candidate)
+            basis = "deepseek_harness_adapter"
+        else:
+            builder = self._writer_binding(conn, candidate)
+            obs = inspect_dispatch_execution_model(
+                brain_dir=brain_dir, conversation_id=str(builder["external_session_ref"] or ""),
+                dispatch_id=candidate["dispatch_id"],
+            ) if builder else {}
+            families = {
+                normalize_observed_model_family(parse_observed_antigravity_model(model)[0])
+                for model in obs.get("observed_models", [])
+            }
+            if reviewer_family in families:
+                raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran within the original builder dispatch")
+            if len(families) == 1:
+                raw_family = next(iter(families))
+                matched = bool(obs.get("evidence_found"))
+                basis = "antigravity_dispatch_transcript"
+        if raw_family == reviewer_family:
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
+        if not matched or raw_family == "UNKNOWN" or raw_family != normalize_observed_model_family(candidate["model_id"]):
+            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "QA requires independently observed original builder model")
+        dev_ref, qa_ref = self._native_execution_ref(candidate), self._native_execution_ref(att)
+        if (candidate["pool_id"] == att["pool_id"] and att["pool_id"] in ("work_codex", "deepseek")
+                and (not dev_ref or not qa_ref)):
+            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "same-pool QA requires distinct native adapter session receipts")
+        if ((dev_ref and dev_ref == qa_ref) or
+                (candidate["session_id"] and candidate["session_id"] == att["session_id"])):
+            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA must use a native session distinct from the original builder")
+        return {"executor_family": raw_family, "executor_identity_basis": basis}
+
     def _verify_codex_qa_report(
-        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
+        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager, brain_dir,
     ) -> dict[str, Any]:
         if att["pool_id"] != "work_codex" or att["client_entrypoint"] != "codex_cli_exec":
             raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "QA attempt was not admitted for managed Codex CLI")
@@ -2420,13 +2584,7 @@ class V1ControlEngine:
         stopped = self._current_stop_proof(conn, att, adapter="codex_cli_adapter")
         if not self._matched_codex_params(conn, att) or not stopped:
             raise EngineError(409, "QA_EVIDENCE_PENDING", "managed Codex QA requires matched parameters and confirmed exit")
-        executor_model = normalize_observed_model_family(candidate["observed_model"])
-        if executor_model == normalize_observed_model_family(att["observed_model"]):
-            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
-        if (candidate["param_verification_status"] != "MATCHED" or executor_model == "UNKNOWN"
-                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))
-                or (candidate["pool_id"] == "deepseek" and not self._matched_deepseek_params(conn, candidate))):
-            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex QA requires matched original execution parameters")
+        executor_evidence = self._qa_executor_evidence(conn, att, candidate, att["observed_model"], brain_dir)
         findings = body.get("findings")
         if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
                 or any(not isinstance(item, str) or not item.strip() for item in findings)
@@ -2437,6 +2595,7 @@ class V1ControlEngine:
         ):
             raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed Codex QA requires a clean checkout of the verified SHA")
         return {
+            **executor_evidence,
             "managed_adapter": "codex_cli_adapter",
             "reviewed_attempt_id": candidate["attempt_id"],
             "target_commit_sha": expected_sha,
@@ -2446,7 +2605,7 @@ class V1ControlEngine:
         }
 
     def _verify_deepseek_qa_report(
-        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager,
+        self, conn, att, candidate, event_type, body, reported_sha, expected_sha, worktree_manager, brain_dir,
     ) -> dict[str, Any]:
         if att["pool_id"] != "deepseek" or att["client_entrypoint"] not in (
             "deepseek_harness_headless",
@@ -2473,13 +2632,7 @@ class V1ControlEngine:
         stopped = self._current_stop_proof(conn, att, adapter="deepseek_harness_adapter")
         if not self._matched_deepseek_params(conn, att) or not stopped:
             raise EngineError(409, "QA_EVIDENCE_PENDING", "managed DeepSeek QA requires matched parameters and confirmed exit")
-        executor_model = normalize_observed_model_family(candidate["observed_model"])
-        if executor_model == normalize_observed_model_family(att["observed_model"]):
-            raise EngineError(403, "SELF_REVIEW_FORBIDDEN", "QA reviewer ran the same model as the original executor")
-        if (candidate["param_verification_status"] != "MATCHED" or executor_model == "UNKNOWN"
-                or (candidate["pool_id"] == "work_codex" and not self._matched_codex_params(conn, candidate))
-                or (candidate["pool_id"] == "deepseek" and not self._matched_deepseek_params(conn, candidate))):
-            raise EngineError(409, "EXECUTOR_EVIDENCE_MISMATCH", "managed DeepSeek QA requires matched original execution parameters")
+        executor_evidence = self._qa_executor_evidence(conn, att, candidate, att["observed_model"], brain_dir)
         findings = body.get("findings")
         if (body.get("verdict") != event_type[3:] or not isinstance(findings, list)
                 or any(not isinstance(item, str) or not item.strip() for item in findings)
@@ -2490,6 +2643,7 @@ class V1ControlEngine:
         ):
             raise EngineError(409, "QA_CHECKOUT_MISMATCH", "managed DeepSeek QA requires a clean checkout of the verified SHA")
         return {
+            **executor_evidence,
             "managed_adapter": "deepseek_adapter",
             "reviewed_attempt_id": candidate["attempt_id"],
             "target_commit_sha": expected_sha,
@@ -2641,9 +2795,9 @@ class V1ControlEngine:
                             reject_info = (409, "EXECUTOR_EVIDENCE_MISMATCH", "managed Codex submission requires matched execution parameters")
                         elif not sha:
                             reject_info = (422, "INVALID_REQUEST", "SUBMITTED report requires commit_sha")
-                        elif (writer or source == "codex_cli_adapter") and (
-                            not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
-                                         or sha == self._last_return(conn, task_id).get("invalidated_commit_sha")):
+                        elif self._invalidated_candidate(conn, task_id, sha) or (
+                            (writer or source in ("codex_cli_adapter", "deepseek_adapter"))
+                            and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)):
                             reject_info = (409, "INVALID_CANDIDATE", "须提交本次执行的新完整 SHA")
                         elif att["status"] not in ("DISPATCHING", "RUNNING", "RECONCILING"):
                             reject_info = (409, "INVALID_STATE", f"cannot submit from {att['status']}")
@@ -2683,7 +2837,19 @@ class V1ControlEngine:
                     elif ev_type in ("QA_PASSED", "QA_FAILED"):
                         expected_family = str(att["model_id"]).strip().lower()
                         requested_effort = str(att["effort"]).strip().lower()
-                        if expected_family not in self.profiles.qa_route_models:
+                        review_dispatch = self._qa_dispatch_binding(conn, att)
+                        review_task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                        if not review_dispatch:
+                            reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "only a dedicated QA dispatch may issue a verdict")
+                        elif (not review_task or review_task["active_attempt_id"] != attempt_id
+                              or att["cancel_requested"] or (att["lease_expires_at"] or 0) <= self._now()):
+                            reject_info = (409, "INVALID_STATE", "cancelled, expired or inactive QA cannot issue a verdict")
+                        elif (review_dispatch.get("reviewed_attempt_id") != review_task["verified_attempt_id"]
+                              or review_dispatch.get("target_commit_sha") != att["commit_sha"]
+                              or (review_task["verified_attempt_id"] and
+                                  (review_task["status"] != "VERIFIED" or review_task["verified_commit_sha"] != att["commit_sha"]))):
+                            reject_info = (409, "QA_BINDING_STALE", "QA was not dispatched for the current candidate attempt and SHA")
+                        elif expected_family not in self.profiles.qa_route_models:
                             reject_info = (
                                 403,
                                 "FORBIDDEN_ROLE_TRANSITION",
@@ -2727,7 +2893,7 @@ class V1ControlEngine:
                                     try:
                                         qa_model_verification = self._verify_codex_qa_report(
                                             conn, att, candidate, ev_type, body, reported_sha,
-                                            expected_sha, worktree_manager,
+                                            expected_sha, worktree_manager, effective_brain_dir,
                                         )
                                     except EngineError as exc:
                                         reject_info = (exc.status, exc.code, exc.detail)
@@ -2750,7 +2916,7 @@ class V1ControlEngine:
                                     try:
                                         qa_model_verification = self._verify_deepseek_qa_report(
                                             conn, att, candidate, ev_type, body, reported_sha,
-                                            expected_sha, worktree_manager,
+                                            expected_sha, worktree_manager, effective_brain_dir,
                                         )
                                     except EngineError as exc:
                                         reject_info = (exc.status, exc.code, exc.detail)
@@ -2863,64 +3029,73 @@ class V1ControlEngine:
                                             ),
                                         )
                                     else:
-                                        effort_deviation = bool(observed_efforts) and any(
-                                            e != requested_effort for e in observed_efforts
-                                        )
-                                        qa_model_verification = {
-                                            "evidence_found": True,
-                                            "scope_matched_by": obs.get("scope_matched_by"),
-                                            "step_count": obs.get("step_count", 0),
-                                            "expected_family": expected_family,
-                                            "requested_effort": requested_effort,
-                                            "session_trust_level": srow["trust_level"],
-                                            "target_commit_sha": expected_sha or reported_sha,
-                                            "sha_matched": True,
-                                            "observed_models": observed_models,
-                                            "observed_families": observed_families,
-                                            "observed_efforts": observed_efforts,
-                                            "observed_model": obs.get("primary_model"),
-                                            "observed_family": obs.get("primary_family"),
-                                            "observed_effort": obs.get("primary_effort"),
-                                            "family_matched": True,
-                                            "effort_deviation": effort_deviation,
-                                        }
+                                        executor_evidence = {}
                                         if candidate:
-                                            qa_model_verification["reviewed_attempt_id"] = candidate["attempt_id"]
-                                        param_st = "DEVIATED" if effort_deviation else "MATCHED"
-                                        obs_m_val = str(obs.get("primary_model") or "UNKNOWN")
-                                        obs_e_val = str(obs.get("primary_effort") or "UNKNOWN")
-                                        if ev_type == "QA_PASSED":
-                                            conn.execute(
-                                                """
-                                                UPDATE attempts
-                                                SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
-                                                    observed_model=?, observed_effort=?, param_verification_status=?,
-                                                    task_progress_at=?, updated_at=?
-                                                WHERE attempt_id=?
-                                                """,
-                                                (reported_sha, evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
+                                            try:
+                                                executor_evidence = self._qa_executor_evidence(
+                                                    conn, att, candidate, expected_family, effective_brain_dir)
+                                            except EngineError as exc:
+                                                reject_info = (exc.status, exc.code, exc.detail)
+                                        if reject_info is None:
+                                            effort_deviation = bool(observed_efforts) and any(
+                                                e != requested_effort for e in observed_efforts
                                             )
-                                            conn.execute(
-                                                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                                                (now_iso, task_id, attempt_id),
-                                            )
-                                        else:
-                                            reason = str(body.get("summary") or body.get("reason") or "qa_review_failed")
-                                            conn.execute(
-                                                """
-                                                UPDATE attempts
-                                                SET status='FAILED', commit_sha=?, failure_reason=?,
-                                                    evidence_ref=COALESCE(?, evidence_ref),
-                                                    observed_model=?, observed_effort=?, param_verification_status=?,
-                                                    task_progress_at=?, updated_at=?
-                                                WHERE attempt_id=?
-                                                """,
-                                                (reported_sha, reason[:500], evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
-                                            )
-                                            conn.execute(
-                                                "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
-                                                (now_iso, task_id, attempt_id),
-                                            )
+                                            qa_model_verification = {
+                                                **executor_evidence,
+                                                "evidence_found": True,
+                                                "scope_matched_by": obs.get("scope_matched_by"),
+                                                "step_count": obs.get("step_count", 0),
+                                                "expected_family": expected_family,
+                                                "requested_effort": requested_effort,
+                                                "session_trust_level": srow["trust_level"],
+                                                "target_commit_sha": expected_sha or reported_sha,
+                                                "sha_matched": True,
+                                                "observed_models": observed_models,
+                                                "observed_families": observed_families,
+                                                "observed_efforts": observed_efforts,
+                                                "observed_model": obs.get("primary_model"),
+                                                "observed_family": obs.get("primary_family"),
+                                                "observed_effort": obs.get("primary_effort"),
+                                                "family_matched": True,
+                                                "effort_deviation": effort_deviation,
+                                            }
+                                            if candidate:
+                                                qa_model_verification["reviewed_attempt_id"] = candidate["attempt_id"]
+                                            param_st = "DEVIATED" if effort_deviation else "MATCHED"
+                                            obs_m_val = str(obs.get("primary_model") or "UNKNOWN")
+                                            obs_e_val = str(obs.get("primary_effort") or "UNKNOWN")
+                                            if ev_type == "QA_PASSED":
+                                                conn.execute(
+                                                    """
+                                                    UPDATE attempts
+                                                    SET status='VERIFIED', commit_sha=?, evidence_ref=COALESCE(?, evidence_ref),
+                                                        observed_model=?, observed_effort=?, param_verification_status=?,
+                                                        task_progress_at=?, updated_at=?
+                                                    WHERE attempt_id=?
+                                                    """,
+                                                    (reported_sha, evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
+                                                )
+                                                conn.execute(
+                                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                                    (now_iso, task_id, attempt_id),
+                                                )
+                                            else:
+                                                reason = str(body.get("summary") or body.get("reason") or "qa_review_failed")
+                                                conn.execute(
+                                                    """
+                                                    UPDATE attempts
+                                                    SET status='FAILED', commit_sha=?, failure_reason=?,
+                                                        evidence_ref=COALESCE(?, evidence_ref),
+                                                        observed_model=?, observed_effort=?, param_verification_status=?,
+                                                        task_progress_at=?, updated_at=?
+                                                    WHERE attempt_id=?
+                                                    """,
+                                                    (reported_sha, reason[:500], evidence_ref, obs_m_val, obs_e_val, param_st, now, now_iso, attempt_id),
+                                                )
+                                                conn.execute(
+                                                    "UPDATE tasks SET active_attempt_id=NULL, updated_at=? WHERE task_id=? AND active_attempt_id=?",
+                                                    (now_iso, task_id, attempt_id),
+                                                )
                     elif ev_type == "CANCELLED":
                         reason = str(body.get("reason") or "confirmed_cancelled")
                         conn.execute(
@@ -3090,7 +3265,8 @@ class V1ControlEngine:
             "SELECT * FROM events WHERE task_id=? AND attempt_id=? AND dispatch_id=? "
             "AND event_type IN ('attempt.stop_confirmed','attempt.stop_unconfirmed',"
             "'attempt.reconciled_running','client.progress','client.accepted',"
-            "'attempt.session_attached','bridge.writer_bound') ORDER BY seq DESC LIMIT 1",
+            "'attempt.session_attached','bridge.writer_bound','attempt.desktop_session_bound',"
+            "'attempt.desktop_prompt_accepted') ORDER BY seq DESC LIMIT 1",
             (att["task_id"], att["attempt_id"], att["dispatch_id"]),
         ).fetchone()
         if (not ev or ev["event_type"] != "attempt.stop_confirmed"
@@ -3193,6 +3369,8 @@ class V1ControlEngine:
                 raise EngineError(404, "NOT_FOUND", "attempt not found")
             if att["status"] != "RECONCILING":
                 raise EngineError(409, "INVALID_STATE", f"attempt is {att['status']}, not RECONCILING")
+            if obs == "SUBMITTED" and (att["client_entrypoint"] == "mcp_readonly" or self._qa_dispatch_binding(conn, att)):
+                raise EngineError(403, "FORBIDDEN_ROLE_TRANSITION", "read-only attempts cannot submit a candidate")
             if obs == "SUBMITTED" and (att["cancel_requested"] or (att["lease_expires_at"] or 0) <= now):
                 raise EngineError(409, "INVALID_STATE", "cancelled or expired execution cannot submit")
             if (source == "owner" and obs in ("FAILED", "CANCELLED") and att["cancel_requested"]
@@ -3227,6 +3405,8 @@ class V1ControlEngine:
                 )
             elif obs == "SUBMITTED":
                 sha = _clean_text(commit_sha, "commit_sha", max_len=64)
+                if self._invalidated_candidate(conn, att["task_id"], sha):
+                    raise EngineError(409, "INVALID_CANDIDATE", "returned candidate SHA is invalid")
                 conn.execute(
                     "UPDATE attempts SET status='SUBMITTED', commit_sha=?, evidence_ref=?, updated_at=? WHERE attempt_id=?",
                     (sha, evidence_ref, now_iso, attempt_id),
@@ -3299,6 +3479,12 @@ class V1ControlEngine:
             att = conn.execute("SELECT * FROM attempts WHERE attempt_id=? AND task_id=?", (attempt_id, task_id)).fetchone()
             if task is None or att is None:
                 reject_info = (404, "NOT_FOUND", "task or attempt not found")
+            elif att["client_entrypoint"] == "mcp_readonly" or self._qa_dispatch_binding(conn, att):
+                reject_info = (403, "FORBIDDEN_ROLE_TRANSITION", "read-only attempts cannot be verified as candidates")
+            elif task["active_attempt_id"] != attempt_id:
+                reject_info = (409, "INVALID_STATE", "only the active candidate attempt can be verified")
+            elif self._invalidated_candidate(conn, task_id, sha):
+                reject_info = (409, "INVALID_CANDIDATE", "returned candidate SHA is invalid")
             elif att["status"] != "SUBMITTED":
                 reject_info = (409, "INVALID_STATE", f"attempt must be SUBMITTED before verification, got {att['status']}")
             elif att["cancel_requested"]:

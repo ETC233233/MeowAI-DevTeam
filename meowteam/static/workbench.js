@@ -16,7 +16,7 @@ const idle = t => ["OPEN", "VERIFIED"].includes(t.status) && !t.active_attempt_i
 
 let csrf = "", view = "board", overview, selected = "", detail, draft, dirty = false;
 let refreshId = 0, detailId = 0, writing = false, polling = false, noticeTimer;
-let configured, candidate, releaseTarget, chatId = 0;
+let configured, candidate, candidateReady = false, releaseTarget, chatId = 0;
 const releasable = ["DISPATCHING", "RUNNING", "RECONCILING", "SUBMITTED"];
 
 function el(tag, text, cls) {
@@ -220,7 +220,7 @@ async function refresh() {
     } else if (view === "clients") {
       if (!data.local_only) await loadClients(id);
     } else if (view === "approval") {
-      approvals();
+      await approvals(id);
     } else {
       timeline($("audit"), data.events, true);
     }
@@ -249,12 +249,23 @@ setInterval(async () => {
 
 const states = {
   RUNNING:["运行中","good"], DISPATCHING:["派发中","good"], QUEUED:["排队中","good"],
-  RECONCILING:["待核对","warn"], SUBMITTED:["待验证","warn"], FAILED:["失败","bad"],
+  WAITING_STOP:["等待停止确认","warn"], RECONCILING:["待核对","warn"], SUBMITTED:["待验证","warn"], FAILED:["失败","bad"],
   CANCELLED:["已取消","quiet"], READONLY:["只读完成","good"], OPEN:["待派发",""],
   VERIFIED:["已验证",""], MERGED:["已合并","good"], CLOSED:["已关闭","quiet"], FROZEN:["已冻结","warn"]
 };
+function stopPending(a) {
+  if (!a || !releasable.includes(a.status)) return false;
+  // Current task details carry the authoritative cancellation flag.
+  // Older overview responses can still expose a recent owner/engine cancel event.
+  return Boolean(a.cancel_requested ?? overview?.events.some(event =>
+    event.attempt_id === a.attempt_id && event.event_type === "attempt.cancel_requested"));
+}
+function attemptStatus(a) {
+  return stopPending(a) ? "WAITING_STOP" : a.status;
+}
 function status(t) {
-  if (t.active_attempt_id) return t.last_attempt_status || "DISPATCHING";
+  if (t.active_attempt_id) return attemptStatus({attempt_id:t.active_attempt_id,
+    status:t.last_attempt_status || "DISPATCHING", cancel_requested:t.last_cancel_requested});
   if (t.status !== "OPEN") return t.status;
   if (t.dispatch_frozen) return "FROZEN";
   if (t.last_failure_reason === "readonly_completed_slot_released") return "READONLY";
@@ -363,9 +374,12 @@ function timeline(container, events, audit = false) {
   container.replaceChildren(...nodes);
 }
 
-function renderPipeline(task, attempt, key, review) {
+function renderPipeline(task, attempt, key, review, events) {
   let step = 0, hint = "选择模型并派单后，工作台会跟踪执行进度。";
-  if (task.status === "MERGED") {
+  if (key === "WAITING_STOP") {
+    step = task.status === "VERIFIED" ? 3 : 1;
+    hint = "已进入取消或待核对流程，槽位仍被占用。确认执行端停止并完成释放前，不可重新派发。";
+  } else if (task.status === "MERGED") {
     step = 5;
     hint = "已完成合并审批。";
   } else if (task.status === "VERIFIED") {
@@ -385,6 +399,16 @@ function renderPipeline(task, attempt, key, review) {
       key === "RUNNING" ? "AI 正在执行任务。" : "本次执行已结束，请查看执行记录。";
   } else if (attempt && task.active_attempt_id) {
     hint = "正在向选定模型派发。";
+  }
+  if (key === "DISPATCHING" && attempt && task.active_attempt_id) {
+    const desktopReceipt = [...events].reverse().find(event => event.attempt_id === attempt.attempt_id &&
+      event.dispatch_id === attempt.dispatch_id &&
+      ["attempt.desktop_session_bound", "attempt.desktop_prompt_accepted"].includes(event.event_type));
+    if (desktopReceipt?.event_type === "attempt.desktop_prompt_accepted") {
+      hint = "原生客户端已接收任务提示，尚未确认执行进度。";
+    } else if (desktopReceipt?.event_type === "attempt.desktop_session_bound") {
+      hint = "已绑定原生会话，等待客户端接收任务提示。";
+    }
   }
   if (overview.local_only && task.status === "OPEN") {
     hint = task.active_attempt_id ? "这里仅显示上次记录，请回到执行实例核对进度。" : "任务已保存在本机。连接客户端后可在这里选择执行者。";
@@ -433,15 +457,15 @@ submit("release-form", async form => {
 
 function renderDetail({task:t, attempts, events, review}) {
   const a = attempts.find(item => item.attempt_id === t.active_attempt_id) || attempts[0];
-  const key = status({...t, last_attempt_status:a?.status, last_failure_reason:a?.failure_reason});
+  const key = status({...t, last_attempt_status:a?.status, last_failure_reason:a?.failure_reason, last_cancel_requested:a?.cancel_requested});
   $("empty").hidden = true;
   $("detail").hidden = false;
   $("summary").replaceChildren(badge(key), el("h2", t.objective),
     el("p", [nameOf(a?.model_id), t.repo_ref, t.base_sha, t.verify_cmd_id].filter(Boolean).join(" · ")),
     el("code", t.task_id));
-  renderPipeline(t, a, key, review);
+  renderPipeline(t, a, key, review, events);
   $("release-attempt").replaceChildren(...attempts.filter(item => !overview.local_only && releasable.includes(item.status))
-    .map(item => releaseButton({...item, objective:t.objective}, "停止并释放槽位")));
+    .map(item => releaseButton({...item, objective:t.objective}, stopPending(item) ? "核对并请求释放" : "请求停止并释放槽位")));
   if (t.close_reason || t.freeze_reason) $("summary").append(el("p", t.close_reason || t.freeze_reason));
   if (!dirty && draft?.updated_at !== t.updated_at) fillEditor(t);
   for (const input of $("editor").querySelectorAll("input,textarea")) input.readOnly = !canEdit(t);
@@ -472,7 +496,7 @@ function renderDetail({task:t, attempts, events, review}) {
   $("attempts").replaceChildren(...attempts.map(item => {
     const row = el("div", null, "attempt");
     const completed = item.failure_reason === "readonly_completed_slot_released";
-    row.append(badge(completed ? "READONLY" : item.status), `  ${nameOf(item.model_id)} · ${short(item.attempt_id)}`,
+    row.append(badge(completed ? "READONLY" : attemptStatus(item)), `  ${nameOf(item.model_id)} · ${short(item.attempt_id)}`,
       el("small", [stamp(item.updated_at), item.client_entrypoint, item.commit_sha, !completed && item.failure_reason,
         item.evidence_ref].filter(Boolean).join(" · ")));
     return row;
@@ -762,9 +786,9 @@ async function loadClients(version) {
       for (const attempt of overview.occupied_slots.filter(item =>
         item.pool_id === pool.pool_id || (pool.pool_id === "claude" && item.pool_id === id))) {
         const slot = el("div", null, "row spread");
-        const label = attempt.status === "RUNNING" ? "正在执行" : states[attempt.status][0];
+        const label = attemptStatus(attempt) === "RUNNING" ? "正在执行" : (states[attemptStatus(attempt)]?.[0] || attempt.status);
         slot.append(el("span", `${label} · ${attempt.objective}`));
-        if (releasable.includes(attempt.status)) slot.append(releaseButton(attempt, "释放"));
+        if (releasable.includes(attempt.status)) slot.append(releaseButton(attempt, stopPending(attempt) ? "核对并请求释放" : "请求停止"));
         box.append(slot);
       }
       return box;
@@ -897,21 +921,46 @@ $("read-chat").onclick = async () => {
   } catch (err) { notify(err.message, true); }
 };
 
-function approvals() {
-  const tasks = overview.tasks.filter(t => t.status === "VERIFIED");
-  if (candidate && !tasks.some(t => t.task_id === candidate.task_id && t.updated_at === candidate.updated_at && idle(t))) {
+function sameCandidate(t, prior) {
+  return prior && t?.status === "VERIFIED" && idle(t) &&
+    ["task_id", "updated_at", "verified_attempt_id", "verified_commit_sha", "verified_evidence_ref"]
+      .every(key => t[key] === prior[key]);
+}
+
+function hideMerge(message, clear = false) {
+  candidateReady = false;
+  $("merge").hidden = true;
+  $("merge-review").textContent = message;
+  $("merge").querySelector("button.primary").disabled = true;
+  for (const input of $("merge").querySelectorAll('input[type="password"]')) input.value = "";
+  if (clear) {
     candidate = null;
     $("merge").reset();
+  }
+}
+
+function reviewMessage(data, t) {
+  if (!sameCandidate(data.task, t)) return "候选状态或证据已改变，请重新选择";
+  if (data.review?.rejected === true) return "独立复核未通过，不能批准合并。";
+  if (data.review?.passed !== true) return "自动测试已通过，等待独立复核。";
+  return "";
+}
+
+async function approvals(version) {
+  const tasks = overview.tasks.filter(t => t.status === "VERIFIED");
+  if (candidate && !tasks.some(t => sameCandidate(t, candidate))) {
+    hideMerge("候选状态已改变，请重新选择", true);
     notify("候选状态已改变，请重新选择", true);
   }
-  $("merge").hidden = !candidate;
+  $("merge").hidden = !candidate || !candidateReady;
   const nodes = tasks.map(t => {
     const node = button(`${t.objective} · ${short(t.verified_commit_sha)}${idle(t) ? "" : " · 复核中"}`, () => {
       candidate = t;
+      hideMerge("正在核对独立复核与证据…");
       $("merge").reset();
       field($("merge"), "merged_sha").value = t.verified_commit_sha;
       $("binding").textContent = `任务 ${t.task_id}\n执行 ${t.verified_attempt_id}\n提交 ${t.verified_commit_sha}\n证据 ${t.verified_evidence_ref}`;
-      approvals();
+      refresh();
     }, candidate?.task_id === t.task_id ? "selected" : "");
     node.disabled = overview.local_only || !idle(t);
     return node;
@@ -925,17 +974,47 @@ function approvals() {
     return row;
   });
   $("overrides").replaceChildren(...(records.length ? records : [el("p","暂无放行记录","empty")]));
+  if (!candidate) return;
+  const target = candidate;
+  $("merge").querySelector("button.primary").disabled = true;
+  try {
+    const data = await api(taskPath(target.task_id));
+    if (version !== refreshId || candidate !== target || view !== "approval") return;
+    const reason = reviewMessage(data, target);
+    if (reason) {
+      hideMerge(reason, !sameCandidate(data.task, target));
+      return;
+    }
+    candidateReady = true;
+    $("merge-review").textContent = "独立复核已通过，请 Owner 核对提交和证据。";
+    $("merge").hidden = false;
+    $("merge").querySelector("button.primary").disabled = false;
+  } catch (err) {
+    if (version !== refreshId || candidate !== target || view !== "approval") return;
+    hideMerge("候选详情同步失败，暂不可审批");
+    throw err;
+  }
 }
 
 submit("merge", async form => {
   const t = candidate;
+  // Independently re-read the exact candidate before sending Owner credentials.
+  // The server still enforces live review, commit and evidence binding.
+  try {
+    if (!t || !candidateReady) throw new Error("尚未确认候选的独立复核");
+    const reason = reviewMessage(await api(taskPath(t.task_id)), t);
+    if (reason) throw new Error(reason);
+  } catch (err) {
+    hideMerge(err.message);
+    throw err;
+  }
   await ownerPost(form, `${taskPath(t.task_id)}/approve-merge`, {
     attempt_id:t.verified_attempt_id, commit_sha:t.verified_commit_sha, evidence_ref:t.verified_evidence_ref,
     reason:value(form,"reason"), merged_sha:value(form,"merged_sha"),
     execute_git_merge:field(form,"execute_git_merge").checked
   });
   const executed = field(form,"execute_git_merge").checked;
-  candidate = null;
+  hideMerge("已记录审批", true);
   form.reset();
   notify(executed ? "已在本地快进合并并记录审批" : "已记录合并审批");
 });

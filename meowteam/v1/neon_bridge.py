@@ -5,7 +5,6 @@ host channel. The stock CLI cannot provide that channel and stays disabled.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -167,12 +166,6 @@ def build_hydrogen_qa_prompt(
     )
 
 
-@dataclass
-class _DispatchRecord:
-    req_hash: str
-    response: dict[str, Any]
-
-
 class NeonBridgeAdapter:
     """Antigravity 8766 Bridge ClientAdapter supporting Neon (dev) and Hydrogen (dedicated QA) with L2+ binding."""
 
@@ -192,7 +185,6 @@ class NeonBridgeAdapter:
         self.agentapi: AgentApiProtocol = agentapi or RealAgentApiClient()
         self._clock = clock or time.time
         self.brain_dir = Path(brain_dir) if brain_dir is not None else _default_agy_brain_dir()
-        self._dispatches: dict[str, _DispatchRecord] = {}
 
     def _resolve_antigravity_model(self, model: str) -> str:
         cleaned = (model or "").strip().lower()
@@ -205,6 +197,44 @@ class NeonBridgeAdapter:
             "UNSUPPORTED",
             f"8766 bridge only supports gemini-neon and gemini-hydrogen, rejected {model!r}",
         )
+
+    def _verify_current_binding(self, session: dict[str, Any]) -> None:
+        """Confirm the same root and explicit model/effort just before first delivery."""
+        conv_id = session["external_session_ref"]
+        try:
+            meta = self.agentapi.get_conversation_metadata(conv_id)
+        except (OSError, TimeoutError) as exc:
+            raise EngineError(503, "UNAVAILABLE", "无法重新核实 Antigravity 会话") from exc
+        if not isinstance(meta, dict) or meta.get("rootConversationId") != conv_id:
+            raise EngineError(403, "SESSION_MISMATCH", "目标根会话无法重新核实")
+        raw_model, raw_effort = meta.get("verifiedModel"), meta.get("verifiedEffort")
+        family, model_effort = parse_observed_antigravity_model(raw_model if isinstance(raw_model, str) else None)
+        actual_effort = raw_effort.strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else model_effort
+        if (not family or family != session["verified_model"] or actual_effort != session["verified_effort"]
+                or (model_effort and model_effort != actual_effort)):
+            raise EngineError(403, "SESSION_MISMATCH", "目标会话模型或思考档位已变化，需重新核实绑定")
+
+    def _recover_delivery(self, *, task_id: str, attempt_id: str, dispatch_id: str,
+                          session_id: str, req_hash: str) -> dict[str, Any] | None:
+        # Reuse the persistent writer claim instead of the process-local cache. If
+        # a process died between delivery and receipt commit, recovery must HOLD,
+        # not send again or fabricate a successful ACK. The writer claim is atomic.
+        with self.engine._lock:
+            receipt = self.engine._conn.execute(
+                "SELECT task_id, attempt_id, session_id, event_type, payload_summary FROM events "
+                "WHERE dispatch_id=? AND source=? AND event_type IN ('bridge.writer_bound','bridge.delivery_ack') "
+                "ORDER BY seq DESC LIMIT 1", (dispatch_id, self.adapter_id)
+            ).fetchone()
+        if receipt is None:
+            return None
+        if (receipt["task_id"], receipt["attempt_id"], receipt["session_id"]) != (task_id, attempt_id, session_id):
+            raise EngineError(409, "IDEMPOTENCY_CONFLICT", "派单 ID 已绑定不同请求")
+        if receipt["event_type"] == "bridge.writer_bound":
+            raise EngineError(503, "DISPATCH_UNCERTAIN", "原派单已绑定执行者，但没有持久送达回执；禁止重新发送")
+        payload = json.loads(receipt["payload_summary"])
+        if payload.get("request_hash") != req_hash:
+            raise EngineError(409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload on bridge")
+        return {**payload["response"], "status": "ALREADY_ACCEPTED"}
 
     def bind_session(
         self,
@@ -329,17 +359,6 @@ class NeonBridgeAdapter:
                 "QA_ROUTE_ONLY",
                 f"dedicated QA route requires gemini-hydrogen (never falls back to {canonical_model})",
             )
-        session = self.engine.get_session(session_id)
-        private_delivery = getattr(self.agentapi, "deliver_report_grant", None)
-        if session["trust_level"] != "L3" or not callable(private_delivery):
-            raise EngineError(403, "PRIVATE_WRITER_UNAVAILABLE", "需要核实执行身份和独占凭据通道")
-        if str(session.get("requested_model") or "").strip().lower() != canonical_model:
-            raise EngineError(
-                403,
-                "SESSION_MISMATCH",
-                f"session is bound to {session.get('requested_model')}, cannot dispatch {canonical_model}",
-            )
-
         req_hash = _canonical_hash(
             {
                 "task_id": task_id,
@@ -355,11 +374,26 @@ class NeonBridgeAdapter:
                 "session_id": session_id,
             }
         )
-        prior = self._dispatches.get(dispatch_id)
-        if prior is not None:
-            if prior.req_hash == req_hash:
-                return {**prior.response, "status": "ALREADY_ACCEPTED"}
-            raise EngineError(409, "IDEMPOTENCY_CONFLICT", "dispatch_id reused with different payload on bridge")
+        binding = {
+            "task_id": task_id, "attempt_id": attempt_id, "dispatch_id": dispatch_id,
+            "session_id": session_id, "req_hash": req_hash,
+        }
+        recovered = self._recover_delivery(**binding)
+        if recovered is not None:
+            return recovered
+
+        session = self.engine.get_session(session_id)
+        private_delivery = getattr(self.agentapi, "deliver_report_grant", None)
+        if session["trust_level"] != "L3" or not callable(private_delivery):
+            raise EngineError(403, "PRIVATE_WRITER_UNAVAILABLE", "需要核实执行身份和独占凭据通道")
+        if str(session.get("requested_model") or "").strip().lower() != canonical_model:
+            raise EngineError(
+                403,
+                "SESSION_MISMATCH",
+                f"session is bound to {session.get('requested_model')}, cannot dispatch {canonical_model}",
+            )
+
+        self._verify_current_binding(session)
 
         # Verify attempt exists and attach session in V1ControlEngine
         att = self.engine.get_attempt(attempt_id)
@@ -368,12 +402,18 @@ class NeonBridgeAdapter:
         # A controller only knows the session ID. Never put credentials in the
         # controller response, a shared file, a prompt, the agent transcript or logs.
         token = secrets.token_urlsafe(32)
-        self.engine.attach_attempt_session(
-            attempt_id=attempt_id, dispatch_id=dispatch_id, session_id=session_id, source=self.adapter_id,
-            bridge_grant={"digest": hashlib.sha256(token.encode()).hexdigest(), "model": canonical_model,
-                          "effort": effort, "workspace": workspace_ref, "objective": objective,
-                          "base": base_sha, "qa": mode == "qa_readonly", "sha": target_commit_sha},
-        )
+        try:
+            self.engine.attach_attempt_session(
+                attempt_id=attempt_id, dispatch_id=dispatch_id, session_id=session_id, source=self.adapter_id,
+                bridge_grant={"digest": hashlib.sha256(token.encode()).hexdigest(), "model": canonical_model,
+                              "effort": effort, "workspace": workspace_ref, "objective": objective,
+                              "base": base_sha, "qa": mode == "qa_readonly", "sha": target_commit_sha},
+            )
+        except EngineError:
+            recovered = self._recover_delivery(**binding)
+            if recovered is not None:
+                return recovered
+            raise
 
         # The host keeps the credential outside the conversation.
         if mode == "qa_readonly":
@@ -428,7 +468,18 @@ class NeonBridgeAdapter:
             "verified_effort": session.get("verified_effort"),
             "verification_basis": session["verification_basis"],
         }
-        self._dispatches[dispatch_id] = _DispatchRecord(req_hash=req_hash, response=response)
+        try:
+            # Delivery ACK proves delivery only; client progress/turn completion
+            # is still subject to its own report and execution evidence.
+            with self.engine._tx() as conn:
+                self.engine._append_event(
+                    conn, event_type="bridge.delivery_ack", source=self.adapter_id,
+                    task_id=task_id, attempt_id=attempt_id, dispatch_id=dispatch_id, session_id=session_id,
+                    payload_summary={"request_hash": req_hash, "response": response},
+                )
+        except Exception:
+            self.engine.hold_uncertain_dispatch(attempt_id=attempt_id, dispatch_id=dispatch_id, source=self.adapter_id)
+            raise EngineError(503, "DISPATCH_UNCERTAIN", "送达回执无法落盘，需人工核对") from None
         return response
 
     def status(self, *, dispatch_id: str, task_id: str | None = None, attempt_id: str | None = None) -> dict[str, Any]:

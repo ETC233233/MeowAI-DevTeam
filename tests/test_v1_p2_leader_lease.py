@@ -405,7 +405,7 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             observed_model="gpt-6.2-sol",
             observed_effort="medium",
             observed_provider="openai",
-            evidence_ref="codex://ac09-dev",
+            evidence_ref="codex-rollout://sol-ac09-dev#line=4",
             source="codex_cli_adapter",
         )
         engine.submit_codex_worktree(
@@ -462,7 +462,7 @@ class P2LeaderLeaseAndMetricsTests(unittest.TestCase):
             "observed_model": "gpt-6.3-astra",
             "observed_effort": "high",
             "observed_provider": "openai",
-            "evidence_ref": "codex-session://astra-ac09-qa",
+            "evidence_ref": "codex-rollout://astra-ac09-qa#line=4",
         }
 
         async def _run():

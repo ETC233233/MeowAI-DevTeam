@@ -137,7 +137,7 @@ class P0CodexCallbacksTests(unittest.TestCase):
             dispatch_id=dispatch_id,
             observed_model=model,
             observed_effort=effort,
-            evidence_ref="codex-thread://qa-01",
+            evidence_ref=f"codex-rollout://fixture-{aid}#line=4",
             source="codex_cli_adapter",
         )
         cred = self.engine.issue_runner_stop_credential(
@@ -289,6 +289,44 @@ class P0CodexCallbacksTests(unittest.TestCase):
         constraints = self.engine.review_constraints(self.engine.get_task(tid))
         self.assertTrue(constraints["passed"])
         self.assertFalse(constraints["rejected"])
+        # An adapter can correct evidence after a previous verdict. Neither a stale
+        # pass nor an old Owner approval may override the new evidence state.
+        original = self.engine.get_attempt(_aid)
+        self.engine.record_attempt_param_evidence(
+            attempt_id=_aid, dispatch_id=original["dispatch_id"], observed_model=None,
+            observed_effort="medium", source="codex_cli_adapter",
+        )
+        self.assertFalse(self.engine.review_constraints(self.engine.get_task(tid))["passed"])
+        current_task = self.engine.get_task(tid)
+        with self.assertRaises(EngineError) as err:
+            self.engine.approve_merge(actor="owner", task_id=tid, attempt_id=_aid, commit_sha=sha,
+                evidence_ref=current_task["verified_evidence_ref"], merged_sha=sha, reason="fixture stale QA")
+        self.assertEqual(err.exception.code, "QA_REQUIRED")
+
+    def test_independent_model_labels_do_not_allow_the_same_native_codex_thread(self):
+        tid, aid, sha = self._produce_verified_candidate()
+        original = self.engine.get_attempt(aid)
+        self.engine.record_attempt_param_evidence(
+            attempt_id=aid, dispatch_id=original["dispatch_id"], observed_model="gpt-6.2-sol",
+            observed_effort="medium", evidence_ref="codex-rollout://shared-native-thread#line=4",
+            source="codex_cli_adapter",
+        )
+        qa = self.engine.dispatch_qa_review(actor="leader", task_id=tid, dispatch_id="same-native-thread",
+            target_commit_sha=sha, model="gpt-6.3-astra", effort="high")["attempt"]
+        wt = self.wt_mgr.prepare_attempt_worktree(repo_path=self.repo, task_id=tid, attempt_id=qa["attempt_id"], base_sha=sha)
+        self.engine.set_attempt_workspace(attempt_id=qa["attempt_id"], dispatch_id=qa["dispatch_id"],
+                                          workspace_path=str(wt.worktree_path), base_sha=sha)
+        self._record_codex_evidence(tid, qa["attempt_id"], qa["dispatch_id"], "gpt-6.3-astra", "high")
+        self.engine.record_attempt_param_evidence(attempt_id=qa["attempt_id"], dispatch_id=qa["dispatch_id"],
+            observed_model="gpt-6.3-astra", observed_effort="high", evidence_ref="codex-rollout://shared-native-thread#line=18",
+            source="codex_cli_adapter")
+        with self.assertRaises(EngineError) as err:
+            self.engine.receive_client_report(task_id=tid, attempt_id=qa["attempt_id"], dispatch_id=qa["dispatch_id"],
+                report_id="misleading-pass", event_type="QA_PASSED", commit_sha=sha,
+                payload={"verdict":"PASSED", "checked_sha":sha, "findings":[]}, source="codex_cli_adapter",
+                worktree_manager=self.wt_mgr)
+        self.assertEqual(err.exception.code, "SELF_REVIEW_FORBIDDEN")
+        self.assertFalse(self.engine.review_constraints(self.engine.get_task(tid))["passed"])
 
     def test_ac02_managed_codex_qa_failed_returns_candidate_to_original_executor(self) -> None:
         tid, _aid, sha = self._produce_verified_candidate()

@@ -8,6 +8,7 @@ import shutil
 import socket
 import sys
 import tempfile
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -209,6 +210,204 @@ def check_cockpit(browser, output):
         print("PASS assisted mode, no implicit dispatch, MCP summary, no dispatch on missing details, reconnect")
 
 
+def check_stop_receipts(browser, output):
+    # A real Hub, but no external runners. The adapter receipt is a scoped fixture.
+    with isolated_hub() as (app, client, owner):
+        engine = app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        tid = engine.create_task(actor="leader", objective="取消过程中应保留槽位")["task_id"]
+        attempt = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="browser-stop",
+                                          model="gemini-neon")["attempt"]
+        ids = {k: attempt[k] for k in ("task_id", "attempt_id", "dispatch_id")}
+        cred = engine.issue_runner_stop_credential(adapter_id="orchestrator", **ids)
+        page, errors = new_page(browser, str(client.base_url).rstrip("/"))
+        password = login(page, owner)
+        find = page.locator
+        expect(find("#summary")).to_contain_text("派发中")
+        # Fixture events match the desktop adapter's durable receipt contract.
+        for event_type, hint in (
+            ("attempt.desktop_session_bound", "等待客户端接收任务提示"),
+            ("attempt.desktop_prompt_accepted", "尚未确认执行进度"),
+        ):
+            with engine._tx() as conn:
+                engine._append_event(conn, **ids, event_type=event_type, source="deepseek_adapter",
+                                     payload_summary={"execution_status": event_type.removeprefix("attempt.")})
+            find("#refresh").click()
+            expect(find("#pipeline-hint")).to_contain_text(hint)
+            expect(find("#summary")).to_contain_text("派发中")
+            assert engine.get_attempt(ids["attempt_id"])["status"] == "DISPATCHING"
+        engine.receive_client_report(**ids, report_id="browser-progress", event_type="PROGRESS")
+        find("#refresh").click()
+        expect(find("#pipeline-hint")).to_contain_text("AI 正在执行任务")
+        stop = find("#release-attempt button")
+        expect(stop).to_be_visible()
+        stop.click()
+        dialog = find("#release-dialog")
+        expect(dialog).to_be_visible()
+        find("#release-back").click()
+        expect(dialog).to_be_hidden()
+        assert not engine.get_attempt(ids["attempt_id"])["cancel_requested"]
+
+        stop.click()
+        dialog.locator("[name=owner_password]").fill("incorrect-owner-password")
+        find("#release-confirm").click()
+        expect(find("#release-error")).to_be_visible()
+        assert not engine.get_attempt(ids["attempt_id"])["cancel_requested"]
+        dialog.locator("[name=owner_password]").fill(password)
+        find("#release-confirm").click()
+        expect(dialog).to_be_hidden()
+        expect(find("#notice")).to_contain_text("等待执行端确认")
+        expect(find("#sync")).to_contain_text("已同步")
+        assert engine.get_task(tid)["active_attempt_id"] == ids["attempt_id"]
+        assert engine.get_pool_state("gemini")["in_use_slots"] == 1
+        expect(find("#summary")).to_contain_text("等待停止")
+        expect(find("#pipeline-hint")).to_contain_text("槽位仍被占用")
+        expect(find("#tasks")).to_contain_text("等待停止")
+        expect(find("#attempts")).to_contain_text("等待停止")
+        expect(find("#dispatch")).to_be_hidden()
+        page.reload()
+        expect(find("#summary")).to_contain_text("等待停止")
+        find("[data-view=clients]").click()
+        expect(find("#client-cards")).to_contain_text("等待停止确认 · 取消过程中应保留槽位")
+        screenshot(page, output, "waiting-stop")
+
+        path = f'/api/v1/engine/attempts/{ids["attempt_id"]}/stop-confirmation'
+        response = client.post(path, headers={"X-Meow-Adapter-Token": cred["adapter_token"]}, json={
+            "dispatch_id": ids["dispatch_id"], "client_state": "RUNNING", "evidence_ref": "fixture://still-running"
+        })
+        response.raise_for_status()
+        find("#refresh").click()
+        expect(find("#sync")).to_contain_text("已同步")
+        expect(find("#client-cards")).to_contain_text("等待停止确认 · 取消过程中应保留槽位")
+        assert engine.get_pool_state("gemini")["in_use_slots"] == 1
+
+        response = client.post(path, headers={"X-Meow-Adapter-Token": cred["adapter_token"]}, json={
+            "dispatch_id": ids["dispatch_id"], "client_state": "STOPPED", "evidence_ref": "fixture://runner-exit"
+        })
+        response.raise_for_status()
+        assert engine.get_pool_state("gemini")["in_use_slots"] == 0
+        find("[data-view=board]").click()
+        expect(find("#sync")).to_contain_text("已同步")
+        expect(find("#summary")).to_contain_text("已取消")
+        expect(find("#attempts")).to_contain_text("已取消")
+        expect(find("#release-attempt button")).to_have_count(0)
+        assert engine.get_task(tid)["active_attempt_id"] is None
+        assert not errors, errors
+        page.close()
+        print("PASS Owner cancellation, rejected bad password, pending stop persists, only confirmed stop releases")
+
+
+def check_approval_receipts(browser, output):
+    with isolated_hub() as (app, client, owner):
+        engine = app.state.v1_engine
+        engine.set_pool_state(pool_id="gemini", availability="AVAILABLE", max_slots=1, ttl_seconds=600)
+        tid = engine.create_task(actor="leader", objective="候选需要独立复核",
+                                 repo_ref="fixture", base_sha="a"*40, verify_cmd_id="fixture")["task_id"]
+        attempt = engine.dispatch_attempt(actor="leader", task_id=tid, dispatch_id="browser-approval",
+                                          model="gemini-neon")["attempt"]
+        aid = attempt["attempt_id"]
+        sha = "b"*40
+        evidence = "fixture://verification"
+        engine.receive_client_report(task_id=tid, attempt_id=aid, dispatch_id="browser-approval",
+                                     report_id="browser-submit", event_type="SUBMITTED", commit_sha=sha)
+        engine.record_verification(actor="verifier", task_id=tid, attempt_id=aid, commit_sha=sha,
+                                   verify_cmd_id="fixture", exit_code=0, evidence_ref=evidence, log_summary="passed")
+        page, errors = new_page(browser, str(client.base_url).rstrip("/"))
+        password = login(page, owner)
+        find = page.locator
+        find("[data-view=approval]").click()
+        select = find("#candidates button").filter(has_text="候选需要独立复核")
+        select.click()
+        expect(find("#merge")).to_be_hidden(timeout=1500)
+        expect(find("#merge-review")).to_contain_text("等待独立复核")
+        assert not engine.list_approvals(task_id=tid)
+
+        # The API/engine integration suite separately validates scoped reviewer attestations.
+        # Simulate a verified review decision here to test UI handling, not reviewer identity.
+        review = {"passed": True, "rejected": False, "started": True, "executor": None}
+        with patch.object(engine, "review_constraints", return_value=review):
+            find("#refresh").click()
+            expect(find("#merge-review")).to_contain_text("独立复核已通过")
+            expect(find("#merge")).to_be_visible()
+            expect(find("#binding")).to_contain_text(evidence)
+            expect(find("#binding")).to_contain_text(sha)
+            find("#merge [name=reason]").fill("Owner fixture approval")
+            find("#merge [name=owner_password]").fill(password)
+            # Navigation and refresh must never submit approval implicitly.
+            find("[data-view=board]").click()
+            find("[data-view=approval]").click()
+            expect(find("#merge [name=owner_password]")).to_be_empty()
+            assert not engine.list_approvals(task_id=tid)
+            # A lost detail read must close the approval form, not leave old credentials live.
+            detail_route = f"**/api/v1/engine/tasks/{tid}"
+            page.route(detail_route, lambda route: route.abort())
+            find("#refresh").click()
+            expect(find("#sync")).to_contain_text("同步失败")
+            expect(find("#merge")).to_be_hidden()
+            assert not engine.list_approvals(task_id=tid)
+            page.unroute(detail_route)
+            find("#refresh").click()
+            expect(find("#merge")).to_be_visible()
+            expect(find("#merge [name=owner_password]")).to_be_empty()
+
+            # Hold an older, passing review detail response. A newer negative
+            # review must win even if the older response arrives last.
+            held = []
+            def hold_detail(route):
+                held.append((route, route.fetch()))
+            page.route(detail_route, hold_detail, times=1)
+            find("#refresh").click()
+            for _ in range(100):
+                if held:
+                    break
+                page.wait_for_timeout(20)
+            assert held, "older detail request was not captured"
+            review["rejected"] = True
+            find("#refresh").click()
+            expect(find("#merge-review")).to_contain_text("独立复核未通过")
+            expect(find("#merge")).to_be_hidden()
+            old_route, old_response = held.pop()
+            old_route.fulfill(response=old_response)
+            page.wait_for_timeout(100)
+            expect(find("#merge-review")).to_contain_text("独立复核未通过")
+            expect(find("#merge")).to_be_hidden()
+            assert not engine.list_approvals(task_id=tid)
+
+            review["rejected"] = False
+            find("#refresh").click()
+            expect(find("#merge")).to_be_visible()
+            find("#merge [name=reason]").fill("Owner fixture approval")
+            find("#merge [name=owner_password]").fill(password)
+            # If the decision changes just before clicking, the preflight
+            # checks the new negative verdict without submitting Owner creds.
+            review["rejected"] = True
+            posted = []
+            def inspect_post(route):
+                posted.append(route.request.method)
+                route.continue_()
+            page.route(detail_route + "/approve-merge", inspect_post)
+            find("#merge button.primary").click()
+            expect(find("#merge")).to_be_hidden()
+            expect(find("#notice")).to_contain_text("独立复核未通过")
+            assert not posted and not engine.list_approvals(task_id=tid)
+
+            review["rejected"] = False
+            find("#refresh").click()
+            expect(find("#merge")).to_be_visible()
+            find("#merge [name=reason]").fill("Owner fixture approval")
+            find("#merge [name=owner_password]").fill(password)
+            find("#merge button.primary").click()
+            expect(find("#notice")).to_contain_text("已记录合并审批")
+            assert posted == ["POST"]
+            approvals = engine.list_approvals(task_id=tid)
+            assert len(approvals) == 1 and approvals[0]["evidence_ref"] == evidence
+            assert approvals[0]["commit_sha"] == sha and approvals[0]["attempt_id"] == aid
+            expect(find("#merge")).to_be_hidden()
+        assert not errors, errors
+        page.close()
+        print("PASS Approval independent review gate, detail recheck, navigation has no side effects, pinned approval receipt")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screenshots", type=Path)
@@ -221,6 +420,8 @@ def main():
         try:
             check_board(browser, args.screenshots)
             check_cockpit(browser, args.screenshots)
+            check_stop_receipts(browser, args.screenshots)
+            check_approval_receipts(browser, args.screenshots)
         finally:
             browser.close()
 

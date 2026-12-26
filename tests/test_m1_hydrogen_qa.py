@@ -254,6 +254,10 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         neon_commit_sha = subprocess.run(["git", "-C", str(neon_wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         self.candidate_sha = neon_commit_sha
 
+        self._write_transcript_records("conv-neon-dev-01", [
+            {"type": "SYSTEM_MESSAGE", "content": "dispatch_id=" + neon_att["dispatch_id"]},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+        ])
         # Neon reports SUBMITTED -> Verifier runs automatically -> VERIFIED
         rep_neon = self.bridge.post(
             "/api/v1/bridge/report",
@@ -410,6 +414,26 @@ class M1HydrogenQaRouteTests(unittest.TestCase):
         self.assertIn("qa.passed", ev_types)
         pool = self.hub.get("/api/v1/engine/pools/gemini", headers=self._owner_headers()).json()
         self.assertEqual(pool["in_use_slots"], 0)
+
+    def test_transcript_repeated_dispatch_marker_cannot_hide_earlier_model_steps(self):
+        from meowteam.v1.qa_evidence import inspect_dispatch_execution_model
+        records = [
+            {"type": "SYSTEM_MESSAGE", "content": "dispatch_id=duplicate-marker"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high"},
+            {"type": "USER_INPUT", "content": "dispatch_id=duplicate-marker", "model": "gemini-4-hydrogen-medium"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+        ]
+        self._write_transcript_records("conv-repeat", records)
+        observed = inspect_dispatch_execution_model(brain_dir=self.brain_dir, conversation_id="conv-repeat",
+                                                    dispatch_id="duplicate-marker")
+        self.assertEqual(set(observed["observed_models"]), {"gemini-4-neon-high", "gemini-4-hydrogen-medium"})
+        self._write_transcript_records("conv-repeat", records + [
+            {"type": "SYSTEM_MESSAGE", "content": "dispatch_id=another-job"},
+            {"type": "SYSTEM_MESSAGE", "content": "dispatch_id=duplicate-marker"},
+            {"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium"},
+        ])
+        self.assertFalse(inspect_dispatch_execution_model(brain_dir=self.brain_dir, conversation_id="conv-repeat",
+                                                        dispatch_id="duplicate-marker")["evidence_found"])
 
     def _write_transcript_records(self, conv_id: str, records: list[dict]) -> None:
         log_dir = self.brain_dir / conv_id / ".system_generated" / "logs"

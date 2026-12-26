@@ -20,16 +20,16 @@ from meowteam.v1.mcp_v1 import CockpitHubClient
 MODEL = "gemini-neon"
 
 
-def register(client, owner, session, role, *, model=MODEL, permissions=()):
+def register(client, owner, session, role, *, model=MODEL, permissions=(), client_app="antigravity"):
     headers = {"Authorization": f"Bearer {owner}"}
-    identity = {"client_app": "antigravity", "model_id": model, "session_id": session}
+    identity = {"client_app": client_app, "model_id": model, "session_id": session}
     issued = client.post(
         "/api/v1/cockpit/mcp/bindings", headers=headers, json={**identity, "ttl_seconds": 3600}
     )
     issued.raise_for_status()
     binding = issued.json()
     reg = client.post("/api/hub/org/members", headers=headers, json={
-        "member_id": session, "name": session, "provider": "antigravity", "role": role,
+        "member_id": session, "name": session, "provider": "openai" if client_app == "chatgpt" else client_app, "role": role,
         "group_id": "meowai", "mcp_binding_id": binding["binding_id"],
         "client_kind": identity["client_app"], "model": model, "session_id": session,
         "permissions": list(permissions),
@@ -93,7 +93,7 @@ def stdio(port, binding, session):
         path.write_text(binding["mcp_token"], encoding="utf-8")
         path.chmod(0o600)
         with subprocess.Popen(
-            [sys.executable, "-m", "meowteam.v1.mcp_v1", "--client", "antigravity",
+            [sys.executable, "-m", "meowteam.v1.mcp_v1", "--client", binding["client_app"],
              "--model", binding["model_id"], "--session-id", session, "--port", str(port),
              "--token-file", str(path)],
             cwd=Path(__file__).resolve().parents[1],

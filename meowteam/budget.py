@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .quota_center import read_quota_center, sign_observation
+from .quota_center import increases_quota_fence, quota_admission_fence, read_quota_center, sign_observation
 from .deepseek_limits import MICRO, AccountPermit, HostEvent, LaunchScope, native_observation, verified_event, verified_grant
 
 DENY_CODES = (
@@ -196,6 +196,13 @@ CREATE TABLE IF NOT EXISTS account_bindings (
     confirmed_at REAL NOT NULL,
     revoked_at REAL
 );
+CREATE TABLE IF NOT EXISTS quota_watermarks (
+    pool TEXT PRIMARY KEY,
+    checked_at REAL NOT NULL,
+    units REAL,
+    expiry REAL,
+    scope TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_ledger_day ON ledger(kind, at);
 CREATE INDEX IF NOT EXISTS idx_reservations_day ON reservations(state, created_at);
 """
@@ -246,7 +253,7 @@ class BudgetGate:
         self.config = _merge_config(config)
         self._clock = clock
         self._collector_secret = bytes(collector_secret) if collector_secret else None
-        self._expected_pool_accounts = expected_pool_accounts
+        self._expected_pool_accounts = None if expected_pool_accounts is None else dict(expected_pool_accounts)
         self._host_key = native_host_key
         self._rate_id = native_rate_id
         self._claimant = uuid.uuid4().hex
@@ -260,6 +267,11 @@ class BudgetGate:
         with self._lock:
             self._conn.execute("PRAGMA busy_timeout = 30000")
             self._conn.executescript(_SCHEMA)
+        with self._transaction():
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(quota_watermarks)")}
+            for name, kind in (("units", "REAL"), ("expiry", "REAL"), ("scope", "TEXT")):
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE quota_watermarks ADD COLUMN {name} {kind}")
 
     # ------------------------------------------------------------------ API
 
@@ -431,7 +443,14 @@ class BudgetGate:
     def _launch_hash(self, pool: str, digest: str) -> str:
         accounts = self._expected_pool_accounts
         identity = (accounts is not None, (accounts or {}).get(pool), pool, digest)
-        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        # Collector authority is part of an unconsumed launch's scope. A
+        # key rotation must not activate any earlier pre-launch authorization.
+        # This v2 binding also deliberately fences old-format unclaimed
+        # reservations on upgrade; existing consumed receipts still settle
+        # or release using their own original proofs.
+        if self._collector_secret:
+            return sign_observation("budget/launch-binding-v2", {"identity": identity}, self._collector_secret)
+        return hashlib.sha256(b"budget/launch-binding-v2\0" + json.dumps(identity).encode()).hexdigest()
 
     def consume_launch(self, reservation_id: str, *, execution_id: str, model: str, launch_digest: str,
                        native: AccountPermit | None = None, scope: LaunchScope | None = None,
@@ -464,8 +483,9 @@ class BudgetGate:
             else:
                 group = self._read_observation("deepseek", now)
                 if group.get("status") != "snapshot":
-                    code = {"cooldown": "QUOTA_COOLDOWN", "exhausted": "QUOTA_EXHAUSTED"}.get(
-                        group.get("status"), "QUOTA_UNVERIFIED")
+                    code = {"cooldown": "QUOTA_COOLDOWN", "exhausted": "QUOTA_EXHAUSTED",
+                            "historical": "QUOTA_STALE", "unknown": "QUOTA_UNKNOWN",
+                            "invalid_ttl": "CONFIG_INVALID"}.get(group.get("status"), "QUOTA_UNVERIFIED")
                     return {"allow": False, "code": code}
                 available = self._available("deepseek", group)
                 checked = datetime.fromisoformat(group["checked_at"].replace("Z", "+00:00")).timestamp()
@@ -995,6 +1015,32 @@ class BudgetGate:
             data = {"groups": []}
         for group in data.get("groups", []):
             if group.get("id") == pool:
+                attested = group.get("attested_at")
+                if attested is not None:
+                    checked = datetime.fromisoformat(attested).timestamp()
+                    # Record the newest authenticated observation even when it
+                    # is exhausted or invalid, before admitting another run.
+                    # The pool watermark persists across account/key rotation,
+                    # restarts and independent budget connections.
+                    newest = self._conn.execute(
+                        "SELECT checked_at,units,expiry,scope FROM quota_watermarks WHERE pool=?", (pool,),
+                    ).fetchone()
+                    fence = quota_admission_fence(pool, group, checked)
+                    if newest is not None and (
+                            checked < newest["checked_at"] or (
+                                checked == newest["checked_at"] and increases_quota_fence(
+                                    (newest["units"], newest["expiry"], newest["scope"]), fence,
+                                    strict=self._expected_pool_accounts is not None))):
+                        return {**group, "status": "historical"}
+                    # An intervening unknown at the same stamp does not
+                    # erase an already recorded hard zero/cooldown.
+                    if newest is not None and checked == newest["checked_at"] and newest["units"] == 0 and fence[0] is None:
+                        fence = (0, newest["expiry"], newest["scope"])
+                    self._conn.execute(
+                        "INSERT INTO quota_watermarks(pool,checked_at,units,expiry,scope) VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(pool) DO UPDATE SET checked_at=excluded.checked_at, units=excluded.units, "
+                        "expiry=excluded.expiry, scope=excluded.scope", (pool, checked, *fence),
+                    )
                 return group
         return {
             "id": pool, "status": "unknown", "checked_at": None,

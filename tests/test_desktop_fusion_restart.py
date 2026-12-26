@@ -63,6 +63,23 @@ class JournalTests(TestCase):
         self.assertNotIn("private-prompt-fixture", stored)
         self.assertNotIn("private-active-session", stored)
 
+    def test_stale_host_cannot_start_new_jobs_after_binding_takeover(self):
+        broker = self.broker()
+        broker.record_heartbeat(client_app=APP, binding_id="original")
+        enqueue(broker, did="ack-known")
+        enqueue(broker, did="not-started")
+        ack = dict(client_app=APP, binding_id="original", dispatch_id="ack-known",
+                   external_session_id="previous-session", selected_provider="provider",
+                   selected_model="model", selected_effort="medium")
+        self.assertEqual(broker.ack_job(**ack)[0],"OK")
+        self.now += 60
+        self.assertTrue(broker.record_heartbeat(client_app=APP,binding_id="replacement")[0])
+        old_poll = asyncio.run(broker.poll_jobs(client_app=APP,binding_id="original"))
+        self.assertEqual(old_poll["jobs"],[])
+        self.assertEqual(broker.ack_job(**{**ack,"dispatch_id":"not-started","external_session_id":"fresh"})[0],"CONFLICT")
+        # An old binding may still reconcile a known original execution.
+        self.assertEqual(broker.recover_ack(**ack)[0],"IDEMPOTENT")
+
     def test_interrupted_completion_retry_and_cancel_survive_restart(self):
         b = self.broker()
         b.record_heartbeat(client_app=APP, binding_id="owner-binding")
@@ -166,6 +183,108 @@ class DesktopHTTPRestartTests(TestCase):
         self.assertEqual(result.json()["deepseek_dispatch"]["outcome"], "ACCEPTED_DESKTOP_FUSION")
         return client.app.state.desktop_fusion.get_job(key)
 
+    def test_ack_recovery_is_read_only_and_prompt_acceptance_is_not_running(self):
+        key = "receipt-protocol-1"
+        receipt = {"dispatch_id":key, "external_session_id":"native-receipt",
+                   "selected_model":"deepseek-v4.1-flash-1214","selected_effort":"medium",
+                   "selected_provider":"deepseek-account"}
+        accepted = {k: receipt[k] for k in ("dispatch_id", "external_session_id")}
+        with self.client() as client:
+            headers = self.native_binding(client)
+            job = self.dispatch(client, headers, key)
+            pending = client.post(DESKTOP+"/ack",headers=headers,json={**receipt,"recovery_only":True})
+            self.assertEqual((pending.status_code,pending.json()["code"]),(409,"ACK_NOT_BOUND"))
+            too_early = client.post(DESKTOP+"/accepted",headers=headers,json=accepted)
+            self.assertEqual(too_early.status_code,409)
+            ack = client.post(DESKTOP+"/ack",headers=headers,json=receipt)
+            self.assertEqual((ack.status_code,ack.json()["status"],ack.json()["launch_allowed"]),(200,"OK",True))
+            engine = client.app.state.v1_engine
+            self.assertEqual(engine.get_attempt(job["attempt_id"])["status"],"DISPATCHING")
+            changed = client.post(DESKTOP+"/ack",headers=headers,json={**receipt,"selected_effort":"high","recovery_only":True})
+            self.assertEqual((changed.status_code,changed.json()["code"]),(409,"ACK_CONFLICT"))
+            duplicate = client.post(DESKTOP+"/ack",headers=headers,json=receipt)
+            self.assertEqual((duplicate.status_code,duplicate.json()["code"],duplicate.json()["status"],duplicate.json()["launch_allowed"]),(409,"ACK_REPLAY_ONLY","IDEMPOTENT",False))
+            wrong = client.post(DESKTOP+"/accepted",headers=headers,json={**accepted,"external_session_id":"different"})
+            self.assertEqual(wrong.status_code,409)
+            for expected in ("RECORDED","DUPLICATE"):
+                result = client.post(DESKTOP+"/accepted",headers=headers,json=accepted)
+                self.assertEqual((result.status_code,result.json()["status"]),(200,expected))
+            self.assertEqual(engine.get_attempt(job["attempt_id"])["status"],"DISPATCHING")
+            events = engine.list_events(task_id=job["task_id"])
+            self.assertEqual(sum(r["event_type"]=="attempt.desktop_session_bound" for r in events),1)
+            self.assertEqual(sum(r["event_type"]=="attempt.desktop_prompt_accepted" for r in events),1)
+            engine.request_cancel(actor="owner", task_id=job["task_id"], attempt_id=job["attempt_id"],
+                                  dispatch_id=key, reason="receipt fixture")
+        with self.client() as client:
+            recovered = client.post(DESKTOP+"/ack",headers=headers,json={**receipt,"recovery_only":True})
+            self.assertEqual((recovered.status_code,recovered.json()["status"],recovered.json()["launch_allowed"]),
+                             (200,"IDEMPOTENT",False))
+            forbidden = client.post(DESKTOP+"/ack",headers=headers,json=receipt)
+            self.assertEqual(forbidden.status_code,409)
+
+    def test_overview_keeps_pending_cancel_after_recent_events_roll_over(self):
+        with self.client() as client:
+            headers = self.native_binding(client)
+            job = self.dispatch(client, headers, "cancel-window-fixture")
+            engine = client.app.state.v1_engine
+            engine.request_cancel(actor="owner",task_id=job["task_id"],attempt_id=job["attempt_id"],
+                                  dispatch_id=job["dispatch_id"],reason="keep slot")
+            # The overview returns the latest 60 events; the projection must
+            # still report the authoritative cancellation flag after eviction.
+            with engine._tx() as conn:
+                for i in range(65):
+                    engine._append_event(conn,event_type="fixture.noise",source="fixture",payload_summary={"seq":i})
+            response = client.get("/api/v1/engine/overview",headers=OWNER)
+            self.assertEqual(response.status_code,200,response.text)
+            data = response.json()
+            self.assertFalse(any(e["event_type"]=="attempt.cancel_requested" for e in data["events"]))
+            task = next(t for t in data["tasks"] if t["task_id"]==job["task_id"])
+            slot = next(a for a in data["occupied_slots"] if a["attempt_id"]==job["attempt_id"])
+            self.assertTrue(task["last_cancel_requested"])
+            self.assertTrue(slot["cancel_requested"])
+
+    def test_ack_does_not_authorize_terminal_transition(self):
+        key = "state-race-fixture"
+        with self.client() as client:
+            headers = self.native_binding(client)
+            job = self.dispatch(client, headers, key)
+            engine = client.app.state.v1_engine
+            original = engine.record_desktop_session_receipt
+            def terminal_after_bound(**kw):
+                result = original(**kw)
+                engine.fail_attempt(attempt_id=job["attempt_id"], dispatch_id=key, reason="synthetic terminal callback")
+                return result
+            with patch.object(engine, "record_desktop_session_receipt", side_effect=terminal_after_bound):
+                reply = client.post(DESKTOP+"/ack", headers=headers, json={
+                    "dispatch_id":key, "external_session_id":"native-race",
+                    "selected_model":"deepseek-v4.1-flash-1017", "selected_effort":"medium",
+                    "selected_provider":"deepseek-account",
+                })
+            self.assertEqual((reply.status_code, reply.json()["launch_allowed"]),(409,False))
+            self.assertEqual(engine.get_attempt(job["attempt_id"])["status"],"FAILED")
+
+    def test_crash_between_broker_ack_and_engine_event_is_recoverable_without_launch(self):
+        key = "receipt-protocol-2"
+        receipt = {"dispatch_id":key, "external_session_id":"native-receipt",
+                   "selected_model":"deepseek-v4.1-flash-1214","selected_effort":"medium",
+                   "selected_provider":"deepseek-account"}
+        with self.client() as client:
+            headers = self.native_binding(client)
+            job = self.dispatch(client, headers, key)
+            engine = client.app.state.v1_engine
+            # A broker ACK was persisted but the application died before its
+            # audit record and before sending the HTTP response.
+            with patch.object(engine, "record_desktop_session_receipt", side_effect=RuntimeError("fixture crash")):
+                with self.assertRaises(RuntimeError):
+                    client.post(DESKTOP+"/ack",headers=headers,json=receipt)
+            self.assertEqual(client.app.state.desktop_fusion.get_job(key)["state"],"ACKED")
+        with self.client() as client:
+            recovered = client.post(DESKTOP+"/ack",headers=headers,json={**receipt,"recovery_only":True})
+            self.assertEqual((recovered.status_code,recovered.json()["status"],recovered.json()["launch_allowed"]),
+                             (200,"IDEMPOTENT",False))
+            events = client.app.state.v1_engine.list_events(task_id=job["task_id"])
+            self.assertEqual(sum(r["event_type"]=="attempt.desktop_session_bound" for r in events),1)
+
     def test_http_ack_and_cancel_receipts_resume_with_no_relaunch(self):
         key = "restart-desktop-001"
         with self.client() as client:
@@ -237,6 +356,27 @@ class DesktopHTTPRestartTests(TestCase):
                 self.assertEqual(result.json()["outcome"],expected_outcome)
             self.assertAlmostEqual(client.app.state.gate.budget_view()["pools"]["deepseek"]["actual_committed"],0.01)
             self.assertEqual(client.app.state.desktop_fusion.get_job(key)["state"],"COMPLETED")
+
+    def test_verified_unstarted_release_after_restart_clears_explicit_stop_request(self):
+        key = "desktop-no-start-restart"
+        with self.client() as client:
+            headers = self.native_binding(client)
+            job = self.dispatch(client, headers, key)
+        with self.client() as client:
+            old_ack = client.post(DESKTOP+"/ack",headers=headers,json={
+                "dispatch_id":key,"external_session_id":"not-started","recovery_only":True})
+            self.assertEqual((old_ack.status_code,old_ack.json()["code"]),(409,"ACK_NOT_BOUND"))
+            cancel = client.post(f"/api/v1/engine/attempts/{job['attempt_id']}/cancel",headers=OWNER,
+                json={"task_id":job["task_id"],"dispatch_id":key,"reason":"stop and release","force_release":True})
+            self.assertEqual(cancel.status_code,200,cancel.text)
+            stopped = client.post(DESKTOP+"/complete",headers=headers,json={
+                "dispatch_id":key,"external_session_id":"not-started","outcome":"FAILED_NOT_STARTED"})
+            self.assertEqual((stopped.status_code,stopped.json()["outcome"]),(200,"CANCELLED_SETTLED"))
+            self.assertTrue(stopped.json()["budget_settled"])
+            self.assertEqual(client.app.state.gate.list_active_reservations(),[])
+            engine = client.app.state.v1_engine
+            self.assertEqual(engine.get_attempt(job["attempt_id"])["status"],"CANCELLED")
+            self.assertIsNone(engine.get_task(job["task_id"])["active_attempt_id"])
 
     def test_restart_unacknowledged_dispatch_preserves_reservation_and_no_new_ack(self):
         key = "restart-desktop-002"

@@ -28,6 +28,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from ..quota_center import (
     MAX_AGE_SECONDS,
+    POOL_IDENTITY_EXPECTATIONS,
+    ObservationSuperseded,
     REQUIRED_FIELDS,
     _parse_iso,
     _trusted_source,
@@ -53,12 +55,6 @@ DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
 SUPPORTED_DEEPSEEK_CURRENCIES = frozenset({"CNY"})
 MAX_DEEPSEEK_RESPONSE_BYTES = 65536
 
-POOL_IDENTITY_EXPECTATIONS: dict[str, tuple[str, str]] = {
-    "gemini": ("google_ai_pro", "antigravity"),
-    "antigravity_claude_gpt": ("google_ai_pro", "antigravity"),
-    "work_codex": ("openai_plus", "chatgpt"),
-    "deepseek": ("deepseek_api", "deepseek_harness"),
-}
 
 
 def default_antigravity_home() -> Path:
@@ -94,7 +90,7 @@ def build_signed_gemini_snapshot(
         raise ValueError("account_ref is required for verified gemini pool snapshot")
     if not _valid_metric_value(five_hour_pct, "%") or not _valid_metric_value(weekly_pct, "%"):
         raise ValueError("five_hour_pct and weekly_pct must be finite numbers in [0, 100]")
-    if type(ttl_seconds) not in (int, float) or not math.isfinite(ttl_seconds) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
+    if type(ttl_seconds) not in (int, float) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
         raise ValueError(f"ttl_seconds must be within (0, {MAX_AGE_SECONDS}]")
 
     now_dt = (checked_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -362,7 +358,7 @@ def collect_and_write_deepseek_observation(
     if not isinstance(account_ref, str) or not account_ref.strip():
         raise ValueError("account_ref is required for deepseek pool observation")
     clean_account_ref = account_ref.strip()
-    if type(ttl_seconds) not in (int, float) or not math.isfinite(ttl_seconds) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
+    if type(ttl_seconds) not in (int, float) or not (0 < ttl_seconds <= MAX_AGE_SECONDS):
         raise ValueError(f"ttl_seconds must be within (0, {MAX_AGE_SECONDS}]")
     if not isinstance(target_currency, str) or target_currency.strip().upper() not in SUPPORTED_DEEPSEEK_CURRENCIES:
         raise ValueError(
@@ -410,7 +406,11 @@ def collect_and_write_deepseek_observation(
             "error": err_msg,
             "error_code": err_code,
         }
-        signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, err_row, secret)
+        try:
+            signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, err_row, secret)
+        except ObservationSuperseded:
+            return {"ok": False, "persisted": False, "code": "QUOTA_STALE",
+                    "error": "quota observation superseded by a newer sample"}
         return {
             "ok": False,
             "persisted": True,
@@ -444,7 +444,11 @@ def collect_and_write_deepseek_observation(
             err_code = "QUOTA_UNKNOWN"
         row["error"] = err_msg
 
-    signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, row, secret)
+    try:
+        signed_row = update_signed_pool_observation(Path(observations_path), DEEPSEEK_POOL_ID, row, secret)
+    except ObservationSuperseded:
+        return {"ok": False, "persisted": False, "code": "QUOTA_STALE",
+                "error": "quota observation superseded by a newer sample"}
     out: dict[str, Any] = {
         "ok": bool(parsed["is_available"] and not missing_target),
         "persisted": True,
@@ -542,13 +546,13 @@ def validate_pool_snapshot_row(
     if checked_dt is None:
         return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": "snapshot missing valid ISO checked_at"}
     checked_ts = checked_dt.timestamp()
-    if checked_ts > now_ts + 5.0:
+    if checked_ts > now_ts + (0.0 if require_attested_identity else 5.0):
         return {"ok": False, "code": "QUOTA_INVALID_TTL", "detail": "snapshot checked_at is in the future"}
 
     ttl_seconds = float(MAX_AGE_SECONDS)
     if "ttl_seconds" in row:
         raw_ttl = row.get("ttl_seconds")
-        if type(raw_ttl) not in (int, float) or not math.isfinite(raw_ttl) or not (0 < raw_ttl <= MAX_AGE_SECONDS):
+        if type(raw_ttl) not in (int, float) or not (0 < raw_ttl <= MAX_AGE_SECONDS):
             return {"ok": False, "code": "QUOTA_INVALID_TTL", "detail": "invalid ttl_seconds in snapshot"}
         ttl_seconds = float(raw_ttl)
 
@@ -575,9 +579,9 @@ def validate_pool_snapshot_row(
             snapshot_expires_ts = min(snapshot_expires_ts, reset.timestamp())
 
     # 4. DeepSeek collector error / is_available flag checks & required metric fields validation
+    if row.get("error"):
+        return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": "collector error: unusable observation"}
     if pool_id == DEEPSEEK_POOL_ID:
-        if row.get("error"):
-            return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": f"collector error: {row.get('error')}"}
         if "is_available" in row and type(row.get("is_available")) is not bool:
             return {"ok": False, "code": "QUOTA_UNKNOWN", "detail": "invalid non-boolean is_available"}
 
