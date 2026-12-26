@@ -788,14 +788,14 @@ $("chat-model").onchange = () => {
 $("read-chat").onclick = async () => {
   const model = $("chat-model").value;
   if (!model) return notify("请先选择模型", true);
-  resetProgressToggle();
+  progressToggle.disabled = true;
   const version = ++chatId;
   try {
     const data = await api(`/api/v1/cockpit/messages?model_id=${encodeURIComponent(model)}`);
     if (version !== chatId) return;
     const conversation = data.conversation_id;
+    progressToggle.checked = Boolean(data.show_progress_summary);
     if (conversation && !data.read_only) {
-      progressToggle.checked = Boolean(data.show_progress_summary);
       progressToggle.disabled = false;
       progressToggle.onchange = async () => {
         progressToggle.disabled = true;
