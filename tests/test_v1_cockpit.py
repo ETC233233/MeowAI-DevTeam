@@ -540,6 +540,17 @@ class CockpitClosureTests(unittest.TestCase):
             headers=sess,
         )
         self.assertEqual(tog.status_code, 200)
+        other = self.hub.get(
+            "/api/v1/cockpit/messages?model_id=gpt-6.2-sol&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
+            headers=sess,
+        )
+        self.assertFalse(other.json()["show_progress_summary"])
+        mismatch = self.hub.post(
+            "/api/v1/cockpit/sessions/aaaa1111-bbbb-cccc-dddd-eeeeeeee0001/progress-summary",
+            json={"model_id": "gpt-6.2-sol", "enabled": False},
+            headers=sess,
+        )
+        self.assertEqual(mismatch.status_code, 409)
         m_on = self.hub.get(
             "/api/v1/cockpit/messages?model_id=gemini-neon&conversation_id=aaaa1111-bbbb-cccc-dddd-eeeeeeee0001",
             headers=sess,

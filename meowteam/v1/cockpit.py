@@ -1458,6 +1458,8 @@ class CockpitService:
                     """,
                     (cid, model_id, client_app, f"MCP 会话 {cid[:16]}", actor, flag, now_iso),
                 )
+            elif existing["model_id"] != model_id:
+                raise EngineError(409, "SESSION_MISMATCH", "该会话已绑定其他模型")
             else:
                 self.engine._conn.execute(
                     "UPDATE cockpit_selected_sessions SET show_progress_summary=? WHERE conversation_id=?",
@@ -1466,13 +1468,13 @@ class CockpitService:
             self.engine._conn.commit()
         return {"conversation_id": cid, "model_id": model_id, "show_progress_summary": bool(flag)}
 
-    def _session_shows_progress_summary(self, conversation_id: str) -> bool:
+    def _session_shows_progress_summary(self, conversation_id: str, model_id: str) -> bool:
         if not conversation_id:
             return False
         with self.engine._lock:
             row = self.engine._conn.execute(
-                "SELECT show_progress_summary FROM cockpit_selected_sessions WHERE conversation_id=?",
-                (conversation_id,),
+                "SELECT show_progress_summary FROM cockpit_selected_sessions WHERE conversation_id=? AND model_id=?",
+                (conversation_id, model_id),
             ).fetchone()
         return bool(row and int(row["show_progress_summary"]) == 1)
 
@@ -1925,7 +1927,7 @@ class CockpitService:
             if bindings:
                 resolved_conv = bindings[0]["session_id"]
 
-        show_summary = self._session_shows_progress_summary(resolved_conv)
+        show_summary = self._session_shows_progress_summary(resolved_conv, model_id)
         if client_app == "antigravity" and resolved_conv:
             event_source = "Antigravity 本地会话日志（只读）"
             summ = self.reader.summarize_conversation(resolved_conv, now=self._clock())

@@ -810,6 +810,9 @@ $("read-chat").onclick = async () => {
       const record = el("div", null, "record");
       record.append(el("small", [msg.sender, stamp(msg.created_at), delivery[msg.delivery_status]].filter(Boolean).join(" · ")),
         el("pre", msg.content || msg.progress_summary));
+      if (msg.content && msg.progress_summary && msg.content !== msg.progress_summary) {
+        record.append(el("small", "进度摘要"), el("pre", msg.progress_summary));
+      }
       const target = msg.reply_target;
       if (target?.verified && !target.paused) {
         const form = el("form", null, "row cockpit-recipient-bar");
